@@ -1,7 +1,7 @@
 //! Official BYOS (Bring Your Own Subscription) runtime adapters modeled on `t3code` & `orca`:
 //! - `AcpSubscriptionProvider`: Unified Agent Client Protocol (ACP) NDJSON JSON-RPC 2.0 over stdio
-//!   supporting Google Antigravity (`agy acp`), Kimi Code (`kimi acp`), Gemini CLI, Cursor, Copilot,
-//!   Kiro, or any custom ACP-compliant agent CLI.
+//!   supporting Google Antigravity (`agy acp`), Kimi Code (`kimi acp`), OpenCode (`opencode acp`),
+//!   Gemini CLI, Cursor, Copilot, Kiro, or any custom ACP-compliant agent CLI.
 //! - `CodexAppServerProvider`: Official OpenAI Codex `codex app-server` NDJSON JSON-RPC 2.0 over stdio
 //!   using the user's own `CODEX_HOME` (`codex login` / ChatGPT Plus/Pro/Business subscription).
 //! - `ClaudeCliProvider`: Official `claude` CLI streaming JSON runner (`--output-format stream-json`)
@@ -42,19 +42,52 @@ pub enum ByosKind {
     Codex,
     Kimi,
     Claude,
+    #[serde(rename = "opencode", alias = "open_code")]
+    OpenCode,
     CustomAcp,
 }
 
 impl ByosKind {
-    pub fn from_provider_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "sub:antigravity" | "antigravity" | "agy" => Some(Self::Antigravity),
-            "sub:codex" | "codex" | "codex-sub" => Some(Self::Codex),
-            "sub:kimi" | "kimi-sub" | "kimi-code" => Some(Self::Kimi),
-            "sub:claude" | "claude-sub" | "claude-cli" => Some(Self::Claude),
-            "sub:acp" | "acp" => Some(Self::CustomAcp),
-            _ => None,
+    /// Returns all built-in BYOS subscription drivers in canonical display order.
+    pub fn all_builtin() -> &'static [Self] {
+        &[
+            Self::Antigravity,
+            Self::Codex,
+            Self::Kimi,
+            Self::Claude,
+            Self::OpenCode,
+        ]
+    }
+
+    /// Parses a BYOS subscription target string such as `"sub:opencode"`,
+    /// `"sub:opencode/anthropic/claude-sonnet-4-5"`, `"opencode"`, or `"sub:kimi/<model>"`.
+    /// Returns the resolved [`ByosKind`] and an optional inline model override (preserving case).
+    pub fn parse_target(target: &str) -> Option<(Self, Option<String>)> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        let (raw_head, raw_model) = match trimmed.split_once('/') {
+            Some((head, rest)) => {
+                let model = rest.trim();
+                (head.trim(), (!model.is_empty()).then(|| model.to_string()))
+            }
+            None => (trimmed, None),
+        };
+        let kind = match raw_head.to_ascii_lowercase().as_str() {
+            "sub:antigravity" | "antigravity" | "agy" => Self::Antigravity,
+            "sub:codex" | "codex" | "codex-sub" => Self::Codex,
+            "sub:kimi" | "kimi-sub" | "kimi-code" => Self::Kimi,
+            "sub:claude" | "claude-sub" | "claude-cli" => Self::Claude,
+            "sub:opencode" | "opencode" | "opencode-sub" | "opencode-cli" => Self::OpenCode,
+            "sub:acp" | "acp" => Self::CustomAcp,
+            _ => return None,
+        };
+        Some((kind, raw_model))
+    }
+
+    pub fn from_provider_name(name: &str) -> Option<Self> {
+        Self::parse_target(name).map(|(kind, _)| kind)
     }
 
     pub fn provider_id(self) -> &'static str {
@@ -63,6 +96,7 @@ impl ByosKind {
             Self::Codex => "sub:codex",
             Self::Kimi => "sub:kimi",
             Self::Claude => "sub:claude",
+            Self::OpenCode => "sub:opencode",
             Self::CustomAcp => "sub:acp",
         }
     }
@@ -73,6 +107,7 @@ impl ByosKind {
             Self::Codex => "OpenAI Codex (ChatGPT Sub)",
             Self::Kimi => "Kimi Code (Kimi Sub)",
             Self::Claude => "Claude Code CLI (Sub*)",
+            Self::OpenCode => "OpenCode (Sub)",
             Self::CustomAcp => "Custom ACP Agent CLI",
         }
     }
@@ -83,8 +118,40 @@ impl ByosKind {
             Self::Codex => "codex",
             Self::Kimi => "kimi",
             Self::Claude => "claude",
+            Self::OpenCode => "opencode",
             Self::CustomAcp => "",
         }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Antigravity
+            | Self::Codex
+            | Self::Kimi
+            | Self::Claude
+            | Self::OpenCode
+            | Self::CustomAcp => "default",
+        }
+    }
+
+    /// Canonical `setup-mcp` bridge target identifier for this subscription harness.
+    pub fn mcp_target_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Kimi => "kimi",
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+            Self::CustomAcp => "antigravity",
+        }
+    }
+
+    /// Returns `true` when this BYOS driver speaks Agent Client Protocol (ACP) over stdio.
+    pub fn uses_acp(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity | Self::Kimi | Self::OpenCode | Self::CustomAcp
+        )
     }
 
     pub fn protocol_label(self) -> &'static str {
@@ -93,6 +160,7 @@ impl ByosKind {
             Self::Codex => "codex app-server (JSON-RPC)",
             Self::Kimi => "kimi acp (ACP JSON-RPC)",
             Self::Claude => "claude stream-json + MCP",
+            Self::OpenCode => "opencode acp (ACP JSON-RPC)",
             Self::CustomAcp => "ACP JSON-RPC stdio",
         }
     }
@@ -103,6 +171,7 @@ impl ByosKind {
             Self::Codex => "codex login",
             Self::Kimi => "kimi login",
             Self::Claude => "claude auth login",
+            Self::OpenCode => "opencode auth login",
             Self::CustomAcp => "<agent-cli> login",
         }
     }
@@ -120,6 +189,9 @@ impl ByosKind {
             }
             Self::Claude => {
                 "Note: Anthropic restricts using consumer Pro/Max subscriptions inside third-party agent harnesses. For full compliance with Claude Pro/Max, connect `arah-agent setup-mcp claude` inside native Claude Code, or use `ANTHROPIC_API_KEY`."
+            }
+            Self::OpenCode => {
+                "Official `opencode acp` protocol using your own OpenCode login (`opencode auth login`) + `arah-agent mcp`. You can also connect native OpenCode directly with `arah-agent setup-mcp opencode`."
             }
             Self::CustomAcp => {
                 "Official Agent Client Protocol (ACP) JSON-RPC stdio adapter for any installed ACP CLI (Gemini CLI, Cursor, Copilot, Kiro, etc.)."
@@ -265,6 +337,36 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn opencode_data_dir(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
+    match xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        Some(xdg) => xdg.join("opencode"),
+        None => home.join(".local").join("share").join("opencode"),
+    }
+}
+
+fn detect_opencode_credentials_in(
+    home: &Path,
+    xdg_data_home: Option<&Path>,
+    opencode_db: Option<&str>,
+) -> bool {
+    let data_dir = opencode_data_dir(home, xdg_data_home);
+    if let Some(db_env) = opencode_db
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ":memory:")
+    {
+        let p = Path::new(db_env);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            data_dir.join(p)
+        };
+        if resolved.is_file() {
+            return true;
+        }
+    }
+    data_dir.join("opencode.db").is_file() || data_dir.join("auth.json").is_file()
+}
+
 fn detect_cli_credentials_passively(kind: ByosKind) -> bool {
     let Some(home) = user_home_dir() else {
         return false;
@@ -298,6 +400,11 @@ fn detect_cli_credentials_passively(kind: ByosKind) -> bool {
                 || claude_dir.join("settings.json").is_file()
                 || home.join(".claude.json").is_file()
         }
+        ByosKind::OpenCode => {
+            let xdg = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+            let db_env = env::var("OPENCODE_DB").ok();
+            detect_opencode_credentials_in(&home, xdg.as_deref(), db_env.as_deref())
+        }
         ByosKind::CustomAcp => false,
     }
 }
@@ -320,14 +427,54 @@ pub fn probe_byos_cli(kind: ByosKind) -> ByosProbeReport {
     }
 }
 
-/// Strictly passive probe of all built-in BYOS subscription CLIs (`agy`, `codex`, `kimi`, `claude`).
+/// Strictly passive probe of all built-in BYOS subscription CLIs
+/// (`agy`, `codex`, `kimi`, `claude`, `opencode`).
 pub fn probe_all_byos_clis() -> Vec<ByosProbeReport> {
-    vec![
-        probe_byos_cli(ByosKind::Antigravity),
-        probe_byos_cli(ByosKind::Codex),
-        probe_byos_cli(ByosKind::Kimi),
-        probe_byos_cli(ByosKind::Claude),
-    ]
+    ByosKind::all_builtin()
+        .iter()
+        .copied()
+        .map(probe_byos_cli)
+        .collect()
+}
+
+/// Resolves the effective model override from `config.model` or an inline `sub:<kind>/<model>` target.
+fn resolve_effective_model(config: &ProviderConfig) -> Option<String> {
+    let cfg_model = config.model.trim();
+    if !cfg_model.is_empty() && cfg_model != "default" {
+        return Some(cfg_model.to_string());
+    }
+    ByosKind::parse_target(&config.name)
+        .and_then(|(_, model)| model)
+        .filter(|m| !m.is_empty() && m != "default")
+}
+
+/// Builds the official BYOS subscription `LlmProvider` for `kind` pinned to `workspace`
+/// and `mcp_injection`.
+pub fn build_byos_provider(
+    kind: ByosKind,
+    config: ProviderConfig,
+    workspace: PathBuf,
+    mcp_injection: Option<(String, Vec<String>)>,
+) -> Arc<dyn LlmProvider> {
+    match kind {
+        ByosKind::Antigravity | ByosKind::Kimi | ByosKind::OpenCode | ByosKind::CustomAcp => {
+            Arc::new(
+                AcpSubscriptionProvider::new(kind, config)
+                    .with_workspace(workspace)
+                    .with_mcp_injection(mcp_injection),
+            )
+        }
+        ByosKind::Codex => Arc::new(
+            CodexAppServerProvider::new(config)
+                .with_workspace(workspace)
+                .with_mcp_injection(mcp_injection),
+        ),
+        ByosKind::Claude => Arc::new(
+            ClaudeCliProvider::new(config)
+                .with_workspace(workspace)
+                .with_mcp_injection(mcp_injection),
+        ),
+    }
 }
 
 /// Resolves the `arah-agent` executable & args to inject as an MCP server into BYOS sessions,
@@ -520,11 +667,12 @@ fn format_byos_tool_output(raw: Option<String>) -> (Option<String>, Option<Strin
 }
 
 // ============================================================================
-// 1. Unified ACP Subscription Provider (`agy acp`, `kimi acp`, custom ACP)
+// 1. Unified ACP Subscription Provider (`agy acp`, `kimi acp`, `opencode acp`, custom ACP)
 // ============================================================================
 
 /// Native Rust Agent Client Protocol (ACP) NDJSON JSON-RPC 2.0 client over stdio.
-/// Drives official `agy acp` (Antigravity), `kimi acp` (Kimi Code), or any ACP agent CLI.
+/// Drives official `agy acp` (Antigravity), `kimi acp` (Kimi Code), `opencode acp` (OpenCode),
+/// or any ACP agent CLI.
 pub struct AcpSubscriptionProvider {
     kind: ByosKind,
     config: ProviderConfig,
@@ -563,7 +711,7 @@ impl AcpSubscriptionProvider {
         };
         if raw_bin.is_empty() {
             return Err(ArahError::Config(
-                "BYOS ACP provider requires `provider.cli_binary` (e.g. `agy`, `kimi`, `gemini`)"
+                "BYOS ACP provider requires `provider.cli_binary` (e.g. `agy`, `kimi`, `opencode`, `gemini`)"
                     .into(),
             ));
         }
@@ -579,7 +727,9 @@ impl AcpSubscriptionProvider {
             parts[1..].to_vec()
         } else {
             match self.kind {
-                ByosKind::Antigravity | ByosKind::Kimi => vec!["acp".to_string()],
+                ByosKind::Antigravity | ByosKind::Kimi | ByosKind::OpenCode => {
+                    vec!["acp".to_string()]
+                }
                 ByosKind::CustomAcp => Vec::new(),
                 _ => vec!["acp".to_string()],
             }
@@ -594,6 +744,38 @@ impl AcpSubscriptionProvider {
             args.push(gdir);
         }
         Ok((bin, args))
+    }
+
+    fn build_mcp_servers_payload(&self) -> Vec<Value> {
+        let mut mcp_servers = Vec::new();
+        if let Some((mcp_cmd, mcp_args)) = &self.mcp_injection {
+            // ACP stdio MCP server shape (no `type` field; verified against OpenCode ACP `supportedMcpServers`).
+            mcp_servers.push(json!({
+                "name": "arah-agent",
+                "command": mcp_cmd,
+                "args": mcp_args,
+                "env": []
+            }));
+        }
+        mcp_servers
+    }
+
+    fn build_session_config_options(&self) -> Vec<(&'static str, String)> {
+        let mut config_opts = Vec::new();
+        if let Some(model) = resolve_effective_model(&self.config) {
+            config_opts.push(("model", model));
+        }
+        let effort = self.config.reasoning_effort.trim();
+        if !effort.is_empty() && effort != "off" {
+            // OpenCode ACP advertises configId `"effort"` (`category: "thought_level"`);
+            // other ACP harnesses (Antigravity/Kimi) use `"thinking_level"`.
+            let effort_key = match self.kind {
+                ByosKind::OpenCode => "effort",
+                _ => "thinking_level",
+            };
+            config_opts.push((effort_key, effort.to_string()));
+        }
+        config_opts
     }
 
     fn is_safe_acp_permission(msg: &Value) -> bool {
@@ -620,6 +802,8 @@ impl AcpSubscriptionProvider {
             .strip_prefix("mcp__arah-agent__")
             .or_else(|| raw_name.strip_prefix("arah-agent:"))
             .or_else(|| raw_name.strip_prefix("arah-agent/"))
+            .or_else(|| raw_name.strip_prefix("arah-agent_"))
+            .or_else(|| raw_name.strip_prefix("arah_agent_"))
             .unwrap_or(&raw_name);
         matches!(
             tool,
@@ -723,6 +907,7 @@ impl LlmProvider for AcpSubscriptionProvider {
         // Disable background self-updaters so ACP handshakes never stall (per t3code/orca)
         cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         cmd.env("KIMI_CODE_NO_AUTO_UPDATE", "1");
+        cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
 
         let mut child = cmd.spawn().map_err(|e| {
             ArahError::Runtime(format!(
@@ -801,15 +986,7 @@ impl LlmProvider for AcpSubscriptionProvider {
         }
 
         // 2. ACP session/new (injecting `arah-agent mcp` so the subscription CLI can use Arah/Demotic tools!)
-        let mut mcp_servers = Vec::new();
-        if let Some((mcp_cmd, mcp_args)) = &self.mcp_injection {
-            mcp_servers.push(json!({
-                "name": "arah-agent",
-                "command": mcp_cmd,
-                "args": mcp_args,
-                "env": []
-            }));
-        }
+        let mcp_servers = self.build_mcp_servers_payload();
         write_ndjson_line(
             &mut stdin,
             &json!({
@@ -870,14 +1047,7 @@ impl LlmProvider for AcpSubscriptionProvider {
         // 3. Optional model / reasoning_effort config options (awaited synchronously so responses
         // never leak into the prompt stream; unsupported configIds are tolerated cleanly).
         let mut next_id: i64 = 3;
-        let mut config_opts: Vec<(&str, &str)> = Vec::new();
-        if !self.config.model.trim().is_empty() && self.config.model != "default" {
-            config_opts.push(("model", self.config.model.trim()));
-        }
-        if !self.config.reasoning_effort.trim().is_empty() && self.config.reasoning_effort != "off"
-        {
-            config_opts.push(("thinking_level", self.config.reasoning_effort.trim()));
-        }
+        let config_opts = self.build_session_config_options();
         for (cfg_id, cfg_val) in config_opts {
             let cid = next_id;
             next_id += 1;
@@ -1335,8 +1505,8 @@ impl LlmProvider for CodexAppServerProvider {
             "sandbox": sandbox_mode,
             "approvalPolicy": approval_policy
         });
-        if !self.config.model.trim().is_empty() && self.config.model != "default" {
-            thread_params["model"] = Value::String(self.config.model.clone());
+        if let Some(model) = resolve_effective_model(&self.config) {
+            thread_params["model"] = Value::String(model);
         }
         write_ndjson_line(
             &mut stdin,
@@ -1728,9 +1898,9 @@ impl LlmProvider for ClaudeCliProvider {
             args.push("stream-json".into());
             args.push("--verbose".into());
             args.push("--include-partial-messages".into());
-            if !self.config.model.trim().is_empty() && self.config.model != "default" {
+            if let Some(model) = resolve_effective_model(&self.config) {
                 args.push("--model".into());
-                args.push(self.config.model.clone());
+                args.push(model);
             }
             if !self.config.reasoning_effort.trim().is_empty()
                 && self.config.reasoning_effort != "off"
@@ -1925,5 +2095,262 @@ impl LlmProvider for ClaudeCliProvider {
             thinking_signature: None,
             usage: TokenUsage::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_target_parsing_and_aliases() {
+        assert_eq!(
+            ByosKind::parse_target("sub:opencode"),
+            Some((ByosKind::OpenCode, None))
+        );
+        assert_eq!(
+            ByosKind::parse_target("opencode"),
+            Some((ByosKind::OpenCode, None))
+        );
+        assert_eq!(
+            ByosKind::parse_target("opencode-cli"),
+            Some((ByosKind::OpenCode, None))
+        );
+        assert_eq!(
+            ByosKind::parse_target("opencode-sub"),
+            Some((ByosKind::OpenCode, None))
+        );
+        assert_eq!(
+            ByosKind::parse_target("sub:opencode/anthropic/claude-sonnet-4-5"),
+            Some((
+                ByosKind::OpenCode,
+                Some("anthropic/claude-sonnet-4-5".to_string())
+            ))
+        );
+        assert_eq!(
+            ByosKind::parse_target("  SUB:OPENCODE/OpenAI/GPT-5  "),
+            Some((ByosKind::OpenCode, Some("OpenAI/GPT-5".to_string())))
+        );
+        assert_eq!(
+            ByosKind::parse_target("sub:opencode/"),
+            Some((ByosKind::OpenCode, None))
+        );
+        assert_eq!(
+            ByosKind::from_provider_name("sub:opencode"),
+            Some(ByosKind::OpenCode)
+        );
+        assert_eq!(
+            ByosKind::from_provider_name("sub:opencode/anthropic/claude-sonnet-4-5"),
+            Some(ByosKind::OpenCode)
+        );
+        assert!(is_byos_provider_name("sub:opencode"));
+        assert!(is_byos_provider_name("opencode"));
+        assert!(is_byos_provider_name("sub:opencode/openai/gpt-5"));
+        assert!(!is_byos_provider_name("openrouter/anthropic/claude-sonnet"));
+        assert!(!is_byos_provider_name("openai"));
+        assert_eq!(ByosKind::parse_target(""), None);
+    }
+
+    #[test]
+    fn opencode_metadata_login_and_serde() {
+        let kind = ByosKind::OpenCode;
+        assert_eq!(kind.provider_id(), "sub:opencode");
+        assert_eq!(kind.display_name(), "OpenCode (Sub)");
+        assert_eq!(kind.default_binary(), "opencode");
+        assert_eq!(kind.default_model(), "default");
+        assert_eq!(kind.mcp_target_name(), "opencode");
+        assert_eq!(kind.protocol_label(), "opencode acp (ACP JSON-RPC)");
+        assert_eq!(kind.login_command(), "opencode auth login");
+        assert!(kind.uses_acp());
+        assert!(kind.compliance_note().contains("opencode acp"));
+        assert!(kind.compliance_note().contains("opencode auth login"));
+        assert!(kind.compliance_note().contains("setup-mcp opencode"));
+        assert!(!kind.compliance_note().contains('\u{2014}'));
+
+        assert!(ByosKind::all_builtin().contains(&ByosKind::OpenCode));
+        let probes = probe_all_byos_clis();
+        let oc = probes
+            .iter()
+            .find(|p| p.kind == ByosKind::OpenCode)
+            .expect("probe_all_byos_clis must include OpenCode");
+        assert_eq!(oc.provider_id, "sub:opencode");
+        assert_eq!(oc.binary_name, "opencode");
+        assert_eq!(oc.login_command, "opencode auth login");
+
+        let serialized = serde_json::to_string(&kind).expect("serialize ByosKind::OpenCode");
+        assert_eq!(serialized, "\"opencode\"");
+        let rt: ByosKind =
+            serde_json::from_str("\"opencode\"").expect("deserialize opencode variant");
+        assert_eq!(rt, ByosKind::OpenCode);
+        let alias_rt: ByosKind =
+            serde_json::from_str("\"open_code\"").expect("deserialize open_code alias");
+        assert_eq!(alias_rt, ByosKind::OpenCode);
+    }
+
+    #[test]
+    fn opencode_passive_credential_detection_checks_db_and_legacy_auth() {
+        let home = tempfile::tempdir().expect("temp home");
+        assert!(!detect_opencode_credentials_in(home.path(), None, None));
+
+        // Legacy OpenCode v1 auth.json under ~/.local/share/opencode
+        let data_dir = home.path().join(".local").join("share").join("opencode");
+        fs::create_dir_all(&data_dir).expect("mkdir data dir");
+        let auth_json = data_dir.join("auth.json");
+        fs::write(&auth_json, "{}").expect("write auth.json");
+        assert!(detect_opencode_credentials_in(home.path(), None, None));
+        fs::remove_file(&auth_json).expect("rm auth.json");
+        assert!(!detect_opencode_credentials_in(home.path(), None, None));
+
+        // OpenCode v2 SQLite credential store opencode.db
+        let db_file = data_dir.join("opencode.db");
+        fs::write(&db_file, b"").expect("write opencode.db");
+        assert!(detect_opencode_credentials_in(home.path(), None, None));
+
+        // XDG_DATA_HOME takes precedence over ~/.local/share
+        let xdg = tempfile::tempdir().expect("temp xdg");
+        assert!(!detect_opencode_credentials_in(
+            home.path(),
+            Some(xdg.path()),
+            None
+        ));
+        let xdg_oc = xdg.path().join("opencode");
+        fs::create_dir_all(&xdg_oc).expect("mkdir xdg opencode");
+        fs::write(xdg_oc.join("custom.db"), b"").expect("write custom.db");
+        assert!(!detect_opencode_credentials_in(
+            home.path(),
+            Some(xdg.path()),
+            Some(":memory:")
+        ));
+        assert!(detect_opencode_credentials_in(
+            home.path(),
+            Some(xdg.path()),
+            Some("custom.db")
+        ));
+    }
+
+    #[test]
+    fn opencode_acp_launch_config_options_and_mcp_injection() {
+        let cfg = ProviderConfig {
+            name: "sub:opencode/anthropic/claude-sonnet-4-5".to_string(),
+            model: "default".to_string(),
+            reasoning_effort: "high".to_string(),
+            cli_binary: String::new(),
+            ..ProviderConfig::default()
+        };
+        let ws = PathBuf::from("/tmp/opencode-ws");
+        let provider = AcpSubscriptionProvider::new(ByosKind::OpenCode, cfg)
+            .with_workspace(ws.clone())
+            .with_mcp_injection(Some((
+                "/usr/local/bin/arah-agent".to_string(),
+                vec![
+                    "--profile".to_string(),
+                    "arah".to_string(),
+                    "--workspace".to_string(),
+                    "/tmp/opencode-ws".to_string(),
+                    "mcp".to_string(),
+                ],
+            )));
+
+        // OpenCode ACP launches as `opencode acp` (workspace is passed via current_dir & session/new cwd)
+        let (bin, args) = provider.resolve_launch().expect("resolve opencode launch");
+        assert_eq!(bin, "opencode");
+        assert_eq!(args, vec!["acp".to_string()]);
+
+        // Session config options extract inline model and use OpenCode's `"effort"` configId
+        let opts = provider.build_session_config_options();
+        assert_eq!(
+            opts,
+            vec![
+                ("model", "anthropic/claude-sonnet-4-5".to_string()),
+                ("effort", "high".to_string()),
+            ]
+        );
+
+        // ACP session/new mcpServers uses stdio format without a `"type"` field
+        let mcp_servers = provider.build_mcp_servers_payload();
+        assert_eq!(mcp_servers.len(), 1);
+        assert_eq!(mcp_servers[0]["name"], "arah-agent");
+        assert_eq!(mcp_servers[0]["command"], "/usr/local/bin/arah-agent");
+        assert_eq!(mcp_servers[0]["args"][4], "mcp");
+        assert_eq!(mcp_servers[0]["env"], json!([]));
+        assert!(mcp_servers[0].get("type").is_none());
+
+        // Custom cli_binary override preserves explicit command and arguments
+        let custom_cfg = ProviderConfig {
+            name: "sub:opencode".to_string(),
+            model: "openai/gpt-5".to_string(),
+            cli_binary: "/opt/bin/opencode --standalone acp".to_string(),
+            ..ProviderConfig::default()
+        };
+        let custom_provider = AcpSubscriptionProvider::new(ByosKind::OpenCode, custom_cfg);
+        let (cbin, cargs) = custom_provider
+            .resolve_launch()
+            .expect("resolve custom opencode launch");
+        assert_eq!(cbin, "/opt/bin/opencode");
+        assert_eq!(cargs, vec!["--standalone".to_string(), "acp".to_string()]);
+        assert_eq!(
+            custom_provider.build_session_config_options(),
+            vec![("model", "openai/gpt-5".to_string())]
+        );
+
+        // Other ACP kinds retain `"thinking_level"`
+        let agy_cfg = ProviderConfig {
+            name: "sub:antigravity".to_string(),
+            model: "default".to_string(),
+            reasoning_effort: "medium".to_string(),
+            ..ProviderConfig::default()
+        };
+        let agy_provider = AcpSubscriptionProvider::new(ByosKind::Antigravity, agy_cfg);
+        assert_eq!(
+            agy_provider.build_session_config_options(),
+            vec![("thinking_level", "medium".to_string())]
+        );
+
+        // build_byos_provider factory wires OpenCode cleanly
+        let _built = build_byos_provider(ByosKind::OpenCode, ProviderConfig::default(), ws, None);
+    }
+
+    #[test]
+    fn opencode_acp_permission_guard_allows_readonly_and_rejects_writes() {
+        let readonly_req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {
+                    "kind": "other",
+                    "name": "arah-agent_vfs_read"
+                },
+                "options": [
+                    { "optionId": "once", "kind": "allow_once", "name": "Allow once" },
+                    { "optionId": "always", "kind": "allow_always", "name": "Always allow" },
+                    { "optionId": "reject", "kind": "reject_once", "name": "Reject" }
+                ]
+            }
+        });
+        let reply = AcpSubscriptionProvider::handle_acp_server_request(&readonly_req)
+            .expect("reply for readonly mcp tool");
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "once");
+
+        let edit_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {
+                    "kind": "edit",
+                    "name": "arah-agent_vfs_read"
+                },
+                "options": [
+                    { "optionId": "once", "kind": "allow_once", "name": "Allow once" },
+                    { "optionId": "reject", "kind": "reject_once", "name": "Reject" }
+                ]
+            }
+        });
+        let edit_reply = AcpSubscriptionProvider::handle_acp_server_request(&edit_req)
+            .expect("reply for edit tool");
+        assert_eq!(edit_reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(edit_reply["result"]["outcome"]["optionId"], "reject");
     }
 }

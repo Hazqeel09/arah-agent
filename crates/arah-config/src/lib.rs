@@ -161,6 +161,26 @@ fn default_auto_refine_gate_timeout_s() -> f64 {
     120.0
 }
 
+fn default_auto_compact_in_frontier() -> bool {
+    true
+}
+
+fn default_auto_compact_cap_tokens() -> usize {
+    200_000
+}
+
+fn default_goal_max_rounds() -> usize {
+    20
+}
+
+fn default_goal_stall_limit() -> usize {
+    2
+}
+
+fn default_subagent_default_max_turns() -> usize {
+    24
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoopConfig {
@@ -197,7 +217,7 @@ pub struct LoopConfig {
     pub auto_refine_gate_timeout_s: f64,
     /// Keep `tools[]` prefix tiny & byte-identical in `frontier` tier via `tool_search` + `tool_invoke`.
     pub progressive_tool_disclosure: bool,
-    /// Append compact FreeHand-style per-turn resource/cache/cost/tape meter at tail.
+    /// Append compact per-turn operational telemetry meter at tail.
     pub emit_resource_meter: bool,
     /// Expose cryptographically guarded `working_context.json` + `.last_good.json` rollback.
     pub enable_self_editable_context: bool,
@@ -205,9 +225,23 @@ pub struct LoopConfig {
     pub enable_call_trace: bool,
     /// Hard cumulative USD spend cap per run (`0.0` = unlimited).
     pub max_cost_usd: f64,
-    /// Whether automatic threshold compaction runs in `frontier` tier (FreeHand recommends `false`,
-    /// letting frontier models self-manage context unless HTTP 413 overflow forces compaction).
+    /// Whether automatic persistent threshold compaction runs in `frontier` tier (defaults to `true`
+    /// so frontier models never suffer context anxiety or hit late-context degradation).
+    #[serde(default = "default_auto_compact_in_frontier")]
     pub auto_compact_in_frontier: bool,
+    /// Upper cap on proactive auto-compaction trigger window (default `200_000` tokens so 1M-context
+    /// models stay fast and sharp instead of waiting until 800k tokens).
+    #[serde(default = "default_auto_compact_cap_tokens")]
+    pub auto_compact_cap_tokens: usize,
+    /// Maximum autonomous continuation rounds for durable `/goal` runs (validated within 1..=100).
+    #[serde(default = "default_goal_max_rounds")]
+    pub goal_max_rounds: usize,
+    /// Consecutive zero-progress rounds before pausing/stopping an active `/goal` (validated within 1..=10).
+    #[serde(default = "default_goal_stall_limit")]
+    pub goal_stall_limit: usize,
+    /// Default turn cap for spawned child subagents (validated within 1..=200).
+    #[serde(default = "default_subagent_default_max_turns")]
+    pub subagent_default_max_turns: usize,
 }
 
 impl Default for LoopConfig {
@@ -235,7 +269,11 @@ impl Default for LoopConfig {
             enable_self_editable_context: true,
             enable_call_trace: true,
             max_cost_usd: 0.0,
-            auto_compact_in_frontier: false,
+            auto_compact_in_frontier: default_auto_compact_in_frontier(),
+            auto_compact_cap_tokens: default_auto_compact_cap_tokens(),
+            goal_max_rounds: default_goal_max_rounds(),
+            goal_stall_limit: default_goal_stall_limit(),
+            subagent_default_max_turns: default_subagent_default_max_turns(),
         }
     }
 }
@@ -279,6 +317,9 @@ pub fn resolve_harness_tier(
                 | "kimi-code"
                 | "claude-sub"
                 | "claude-cli"
+                | "opencode"
+                | "opencode-sub"
+                | "opencode-cli"
                 | "acp"
         )
     {
@@ -289,6 +330,21 @@ pub fn resolve_harness_tier(
     }
     let m = model.trim().to_ascii_lowercase();
     let leaf = m.rsplit(['/', ':']).next().unwrap_or(&m);
+    let is_deepseek_frontier = m.contains("deepseek-flash")
+        || m.contains("deepseek-v4")
+        || m.contains("deepseek-chat")
+        || m.contains("deepseek-reasoner");
+    if is_deepseek_frontier
+        && !m.contains("mini")
+        && !m.contains("nano")
+        && !m.contains("7b")
+        && !m.contains("8b")
+        && !m.contains("14b")
+        && !m.contains("32b")
+        && !m.contains("distill")
+    {
+        return "frontier";
+    }
     if m.contains("haiku")
         || m.contains("mini")
         || m.contains("nano")
@@ -317,6 +373,8 @@ pub fn resolve_harness_tier(
         || m.contains("deepseek-reasoner")
         || m.contains("deepseek-v3.2")
         || m.contains("deepseek-v4")
+        || m.contains("deepseek-flash")
+        || m.contains("deepseek-chat")
         || m.contains("kimi-k2")
     {
         return "frontier";
@@ -1089,6 +1147,38 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
             "<validate>",
         ));
     }
+    if cfg.loop_cfg.auto_compact_cap_tokens < 256 {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.auto_compact_cap_tokens",
+            "must be >= 256",
+            "<validate>",
+        ));
+    }
+    if !(1..=100).contains(&cfg.loop_cfg.goal_max_rounds) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.goal_max_rounds",
+            "must be within [1, 100]",
+            "<validate>",
+        ));
+    }
+    if !(1..=10).contains(&cfg.loop_cfg.goal_stall_limit) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.goal_stall_limit",
+            "must be within [1, 10]",
+            "<validate>",
+        ));
+    }
+    if !(1..=200).contains(&cfg.loop_cfg.subagent_default_max_turns) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.subagent_default_max_turns",
+            "must be within [1, 200]",
+            "<validate>",
+        ));
+    }
     let dd_norm = cfg.arah.donor_digest_mode.trim().to_ascii_lowercase();
     if !matches!(dd_norm.as_str(), "eager" | "parallel" | "on_access") {
         diags.push(Diagnostic::new(
@@ -1709,6 +1799,98 @@ mod tests {
             bad.diagnostics
                 .iter()
                 .any(|d| d.key == "loop.auto_refine_gate_timeout_s")
+        );
+    }
+
+    #[test]
+    fn iter1_loop_defaults_validation_and_deepseek_flash_frontier_tier() {
+        let cfg = Config::default();
+        assert!(cfg.loop_cfg.auto_compact_in_frontier);
+        assert_eq!(cfg.loop_cfg.auto_compact_cap_tokens, 200_000);
+        assert_eq!(cfg.loop_cfg.goal_max_rounds, 20);
+        assert_eq!(cfg.loop_cfg.goal_stall_limit, 2);
+        assert_eq!(cfg.loop_cfg.subagent_default_max_turns, 24);
+
+        let bad = load_config(&LoadOptions {
+            profile: Some("core".into()),
+            cli_overrides: vec![
+                "loop.goal_max_rounds=101".into(),
+                "loop.goal_stall_limit=0".into(),
+                "loop.subagent_default_max_turns=250".into(),
+                "loop.auto_compact_cap_tokens=64".into(),
+            ],
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(!bad.ok());
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.goal_max_rounds")
+        );
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.goal_stall_limit")
+        );
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.subagent_default_max_turns")
+        );
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.auto_compact_cap_tokens")
+        );
+
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-flash"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-v4"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-chat"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-reasoner"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "gemini", "gemini-flash-lite"),
+            "guided"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "gemini", "gemini-1.5-flash-8b"),
+            "guided"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "openai", "gpt-5-mini"),
+            "guided"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "openai", "gpt-5-nano"),
+            "guided"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "opencode", "default"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "opencode-sub", "default"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "opencode-cli", "default"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "sub:opencode", "default"),
+            "frontier"
         );
     }
 }

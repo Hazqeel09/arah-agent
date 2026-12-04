@@ -163,6 +163,7 @@ version = "0.5.1"
 dependencies = [
  "arah-config",
  "arah-kernel",
+ "arah-runtime",
  "arah-tape",
  "arah-types",
  "async-trait",

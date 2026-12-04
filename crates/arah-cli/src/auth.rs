@@ -113,6 +113,18 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         curated_models: &["default", "sonnet", "opus"],
     },
     ProviderPreset {
+        id: "sub:opencode",
+        display_name: "OpenCode (Sub · opencode acp)",
+        auth_mode: AuthMode::ByosSubscription,
+        auth_badge: "BYOS Sub",
+        default_api_base: "",
+        default_model: "default",
+        default_env_key: "",
+        dashboard_url: "https://opencode.ai",
+        description: "Use your OpenCode subscription via official `opencode acp` (`opencode auth login` + `arah-agent setup-mcp opencode`)",
+        curated_models: &["default"],
+    },
+    ProviderPreset {
         id: "openrouter",
         display_name: "OpenRouter",
         auth_mode: AuthMode::OpenRouterPkce,
@@ -251,10 +263,15 @@ pub fn find_preset(id: &str) -> Option<&'static ProviderPreset> {
         "antigravity" | "agy" => "sub:antigravity",
         "codex" | "codex-sub" => "sub:codex",
         "kimi-sub" | "kimi-code" => "sub:kimi",
-        "claude" | "claude-sub" => "sub:claude",
+        "claude" | "claude-sub" | "claude-cli" => "sub:claude",
+        "opencode" | "opencode-sub" | "opencode-cli" => "sub:opencode",
         other => other,
     };
-    PROVIDER_PRESETS.iter().find(|p| p.id == alias)
+    if let Some(preset) = PROVIDER_PRESETS.iter().find(|p| p.id == alias) {
+        return Some(preset);
+    }
+    ByosKind::from_provider_name(&lower)
+        .and_then(|kind| PROVIDER_PRESETS.iter().find(|p| p.id == kind.provider_id()))
 }
 
 /// Passively auto-detects an immediately usable provider from exported shell environment keys
@@ -1557,7 +1574,7 @@ pub async fn run_interactive_login_with_context<W: Write>(
 
         let mut sel = SelectorState::new(
             "Connect Subscription (BYOS) or API Provider",
-            "Top: use your existing Antigravity/Codex/Kimi/Claude plan via official ACP/CLI + MCP · Below: OpenRouter PKCE & direct API keys",
+            "Top: use your existing Antigravity/Codex/Kimi/Claude/OpenCode plan via official ACP/CLI + MCP · Below: OpenRouter PKCE & direct API keys",
             items,
             true,
         );
@@ -1679,11 +1696,11 @@ fn clear_auth_status<W: Write>(writer: &mut W) {
     let _ = writer.flush();
 }
 
-/// Official BYOS subscription connection flow (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`):
+/// Official BYOS subscription connection flow (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`, `sub:opencode`):
 /// - Strictly passive CLI & auth probe (zero OAuth token spoofing!)
 /// - Shows clear compliance guidance (especially Anthropic's consumer sub rule!)
 /// - Lets user either activate the official ACP/CLI driver inside `arah-agent` OR install the
-///   official `arah-agent mcp` bridge + Arah `SKILL.md` into Antigravity / Claude / Codex / Kimi!
+///   official `arah-agent mcp` bridge + Arah `SKILL.md` into Antigravity / Claude / Codex / Kimi / OpenCode!
 async fn login_byos_interactive<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -1735,6 +1752,7 @@ async fn login_byos_interactive<W: Write>(
         ByosKind::Codex => "codex",
         ByosKind::Kimi => "kimi",
         ByosKind::Claude => "claude",
+        ByosKind::OpenCode => "opencode",
         ByosKind::CustomAcp => "antigravity",
     };
 
@@ -3102,4 +3120,34 @@ pub async fn run_interactive_model_picker<W: Write>(
         return Ok(Some(cfg));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_byos_preset_and_aliases_resolve_cleanly() {
+        let preset = find_preset("sub:opencode").expect("sub:opencode preset must exist");
+        assert_eq!(preset.id, "sub:opencode");
+        assert_eq!(preset.auth_mode, AuthMode::ByosSubscription);
+        assert_eq!(preset.default_model, "default");
+        assert!(preset.description.contains("opencode acp"));
+        assert!(preset.description.contains("opencode auth login"));
+        assert!(preset.description.contains("arah-agent setup-mcp opencode"));
+        assert!(!preset.display_name.contains('—') && !preset.display_name.contains("--"));
+        assert!(!preset.description.contains('—') && !preset.description.contains("--"));
+
+        for alias in [
+            "opencode",
+            "opencode-sub",
+            "opencode-cli",
+            "OPENCODE",
+            "sub:opencode/anthropic/claude-sonnet-4-5",
+        ] {
+            let resolved = find_preset(alias).unwrap_or_else(|| panic!("alias '{alias}' failed"));
+            assert_eq!(resolved.id, "sub:opencode");
+        }
+        assert_eq!(ByosKind::OpenCode.mcp_target_name(), "opencode");
+    }
 }

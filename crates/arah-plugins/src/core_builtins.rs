@@ -13,13 +13,17 @@ use serde_json::{Value, json};
 
 use arah_config::Config;
 use arah_core::{
-    ContinualHarness, EntryKind, EntryScope, HashlineEditOp, HashlineEditor, InternalVFS,
-    SubagentSupervisor, ToolExecutionPipeline, ToolSpec, TtsrEngine, TtsrRuleSpec, TtsrSeverity,
-    build_provider, compute_line_tag,
+    ContinualHarness, EntryKind, EntryScope, GoalCriterion, GoalRecord, GoalStatus, GoalStore,
+    GuardVerdict, HashlineEditOp, HashlineEditor, InternalVFS, LlmProvider, SubagentState,
+    SubagentSupervisor, SwarmCoordinator, SwarmEntryKind, SwarmWorkerRole, ToolExecutionPipeline,
+    ToolSpec, TtsrEngine, TtsrRuleSpec, TtsrSeverity, build_provider, compute_line_tag,
+    current_swarm_actor, current_workspace_override, make_swarm_protocol_guard,
+    status_snapshot_to_json,
 };
 use arah_kernel::{KernelContext, Plugin};
 use arah_runtime::{
     ComputeDriver, ComputeWatchdog, LocalComputeDriver, MultiVenvKernelPool, OrchestrationDAG,
+    WorkerKernel, default_python_executable, swarm_worktree::canonicalize_within_root,
 };
 use arah_tape::{
     NodeSpec, TapeExecutor, TapeGraphIR, TapeNodeRunner, TapeStore, verify_tape_graph,
@@ -28,6 +32,9 @@ use arah_types::{
     ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, ToolCallRequest,
     Variance,
 };
+
+/// Live provider factory closure allowing child subagents to pick up runtime `/login` / `/model` / BYOS changes.
+pub type ProviderFactory = Arc<dyn Fn() -> Result<Arc<dyn LlmProvider>> + Send + Sync>;
 
 /// Shared base services registered by the host app in `"default"` realm.
 pub struct CoreServices {
@@ -41,6 +48,100 @@ pub struct CoreServices {
     pub dag: Arc<OrchestrationDAG>,
     pub continual: Arc<RwLock<ContinualHarness>>,
     pub subagents: Arc<SubagentSupervisor>,
+    pub goal_store: Arc<RwLock<GoalStore>>,
+    pub provider_factory: Option<ProviderFactory>,
+    pub default_python_override: Option<PathBuf>,
+    pub swarm: Option<Arc<SwarmCoordinator>>,
+}
+
+fn effective_workspace(svc: &CoreServices) -> PathBuf {
+    current_workspace_override().unwrap_or_else(|| svc.workspace.clone())
+}
+
+fn resolve_candidate_against(base: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+fn validate_path_for_active_actor(svc: &CoreServices, raw_path: &str) -> Result<()> {
+    if let Some(actor_ctx) = current_swarm_actor() {
+        let base = effective_workspace(svc);
+        let cand = resolve_candidate_against(&base, raw_path);
+        let _ = canonicalize_within_root(&actor_ctx.worktree_root, &cand)?;
+    }
+    Ok(())
+}
+
+fn evaluate_extra_worktree_guard(svc: &CoreServices, req: &ToolCallRequest) -> GuardVerdict {
+    let Some(actor_ctx) = current_swarm_actor() else {
+        return GuardVerdict::Allow;
+    };
+    let base = effective_workspace(svc);
+    match req.name.as_str() {
+        "shell_run" => {
+            if let Some(raw_cwd) = req
+                .arguments
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cand = resolve_candidate_against(&base, raw_cwd);
+                if let Err(err) = canonicalize_within_root(&actor_ctx.worktree_root, &cand) {
+                    return GuardVerdict::Block(format!(
+                        "worktree containment denied for worker '{}' on shell_run cwd '{raw_cwd}': {err}",
+                        actor_ctx.actor
+                    ));
+                }
+            }
+        }
+        "grep_search" | "glob_find" => {
+            for key in ["subdir", "path"] {
+                if let Some(raw_sub) = req
+                    .arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cand = resolve_candidate_against(&base, raw_sub);
+                    if let Err(err) = canonicalize_within_root(&actor_ctx.worktree_root, &cand) {
+                        return GuardVerdict::Block(format!(
+                            "worktree containment denied for worker '{}' on {} {key} '{raw_sub}': {err}",
+                            actor_ctx.actor, req.name
+                        ));
+                    }
+                }
+            }
+        }
+        "batch_read" => {
+            if let Some(reqs) = req.arguments.get("requests").and_then(Value::as_array) {
+                for item in reqs {
+                    if let Some(raw_path) = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let cand = resolve_candidate_against(&base, raw_path);
+                        if let Err(err) = canonicalize_within_root(&actor_ctx.worktree_root, &cand)
+                        {
+                            return GuardVerdict::Block(format!(
+                                "worktree containment denied for worker '{}' on batch_read path '{raw_path}': {err}",
+                                actor_ctx.actor
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    GuardVerdict::Allow
 }
 
 pub struct CoreBuiltinsPlugin;
@@ -82,6 +183,36 @@ impl Plugin for CoreBuiltinsPlugin {
     async fn mount(&self, ctx: &KernelContext, config: &Config) -> Result<()> {
         let svc = ctx.require::<CoreServices>("core.services", true)?;
         let pipe = Arc::clone(&svc.pipeline);
+        let worktree_kernels: Arc<
+            tokio::sync::Mutex<BTreeMap<(PathBuf, String), Arc<WorkerKernel>>>,
+        > = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+
+        // Monotonic swarm.protocol_guard: enforces role isolation, read-only verifier/explorer
+        // immutability, symlink-aware worktree path containment, and SQLite exclusive file leases
+        // across every tool call (including tool_invoke).
+        if let Some(swarm) = &svc.swarm
+            && !pipe
+                .guard_ids()
+                .iter()
+                .any(|id| id == "swarm.protocol_guard")
+        {
+            let inner_guard = make_swarm_protocol_guard(Arc::clone(swarm.dag()));
+            let svc_guard = Arc::clone(&svc);
+            pipe.add_monotonic_guard(
+                "swarm.protocol_guard",
+                Arc::new(move |req| {
+                    let inner_fut = inner_guard(req);
+                    let extra = evaluate_extra_worktree_guard(&svc_guard, req);
+                    Box::pin(async move {
+                        let base_verdict = inner_fut.await?;
+                        if matches!(base_verdict, GuardVerdict::Block(_)) {
+                            return Ok(base_verdict);
+                        }
+                        Ok(extra)
+                    })
+                }),
+            )?;
+        }
 
         // 1. vfs_read (supports line/byte slicing capped strictly below 128 KiB spill threshold!)
         {
@@ -223,6 +354,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 2. hashline_read
         {
+            let svc_ref = Arc::clone(&svc);
             let ed = Arc::clone(&svc.editor);
             pipe.register_tool(
                 ToolSpec {
@@ -243,11 +375,13 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let path = args.get("path").and_then(Value::as_str).ok_or_else(|| {
                             ArahError::Edit("hashline_read requires 'path'".into())
                         })?;
+                        validate_path_for_active_actor(&svc_ref, path)?;
                         let s = args
                             .get("start_line")
                             .and_then(Value::as_u64)
@@ -256,11 +390,17 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("end_line")
                             .and_then(Value::as_u64)
                             .and_then(|v| usize::try_from(v).ok());
-                        let tagged = ed
+                        let mut guard = ed
                             .lock()
-                            .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?
-                            .read_tagged(path, s, e)?;
-                        Ok(json!({ "path": path, "tagged": tagged }))
+                            .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?;
+                        let tagged = guard.read_tagged(path, s, e)?;
+                        let file_tag = guard.seen_file_tag(path);
+                        let eff_ws = effective_workspace(&svc_ref);
+                        let display_path = Path::new(path)
+                            .strip_prefix(&eff_ws)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| path.to_string());
+                        Ok(json!({ "path": display_path, "tagged": tagged, "file_tag": file_tag }))
                     })
                 }),
             )?;
@@ -268,24 +408,26 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 3. hashline_edit
         {
+            let svc_ref = Arc::clone(&svc);
             let ed = Arc::clone(&svc.editor);
             let enforce_seen = config.security.enforce_seen_lines_on_edit;
             pipe.register_tool(
                 ToolSpec {
                     name: "hashline_edit".into(),
-                    description: "Apply stale-anchor-verified Hashline edits atomically and return unified diff.".into(),
+                    description: "Apply stale-anchor-verified Hashline edits atomically and return unified diff, updated file_tag, and updated_anchors for follow-up edits without re-reading.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "path": { "type": "string", "description": "Workspace-relative file path" },
+                            "file_tag": { "type": "string", "description": "Optional 4-hex whole-file tag from hashline_read, write_file, or a prior hashline_edit (verifies the file unchanged and allows omitting per-line start_tag)" },
                             "edits": {
                                 "type": "array",
-                                "description": "Non-overlapping line-range edits anchored by [N#TAG] tags from hashline_read or grep_search",
+                                "description": "Non-overlapping line-range edits anchored by [N#TAG] tags from hashline_read/grep_search or top-level file_tag",
                                 "items": {
                                     "type": "object",
                                     "properties": {
                                         "start_line": { "type": "integer", "description": "1-based start line number" },
-                                        "start_tag": { "type": "string", "description": "4-hex BLAKE2s tag for start_line" },
+                                        "start_tag": { "type": "string", "description": "4-hex BLAKE2s tag for start_line (optional only when top-level file_tag verifies the file)" },
                                         "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line (defaults to start_line)" },
                                         "end_tag": { "type": "string", "description": "Optional 4-hex tag for end_line" },
                                         "new_lines": {
@@ -294,7 +436,7 @@ impl Plugin for CoreBuiltinsPlugin {
                                             "description": "Replacement lines (empty array deletes the span)"
                                         }
                                     },
-                                    "required": ["start_line", "start_tag", "new_lines"]
+                                    "required": ["start_line", "new_lines"]
                                 }
                             }
                         },
@@ -304,20 +446,27 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let path = args
                             .get("path")
                             .and_then(Value::as_str)
                             .ok_or_else(|| ArahError::Edit("hashline_edit requires 'path'".into()))?;
+                        validate_path_for_active_actor(&svc_ref, path)?;
                         let edits_val = args
                             .get("edits")
                             .ok_or_else(|| ArahError::Edit("hashline_edit requires 'edits'".into()))?;
+                        let file_tag = args
+                            .get("file_tag")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
                         let ops: Vec<HashlineEditOp> = serde_json::from_value(edits_val.clone())?;
                         let out = ed
                             .lock()
                             .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?
-                            .apply_edits(path, &ops, enforce_seen)?;
+                            .apply_edits_with_file_tag(path, &ops, file_tag, enforce_seen)?;
                         Ok(serde_json::to_value(out)?)
                     })
                 }),
@@ -326,6 +475,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 3b. write_file (atomic workspace-contained creation/overwrite populating seen_lines)
         {
+            let svc_ref = Arc::clone(&svc);
             let ed = Arc::clone(&svc.editor);
             pipe.register_tool(
                 ToolSpec {
@@ -344,12 +494,14 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let path = args
                             .get("path")
                             .and_then(Value::as_str)
                             .ok_or_else(|| ArahError::Edit("write_file requires 'path'".into()))?;
+                        validate_path_for_active_actor(&svc_ref, path)?;
                         let content = args
                             .get("content")
                             .and_then(Value::as_str)
@@ -362,7 +514,27 @@ impl Plugin for CoreBuiltinsPlugin {
                             .lock()
                             .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?
                             .write_file_atomic(path, content, create_parents)?;
-                        Ok(serde_json::to_value(out)?)
+                        let hint = "Pass file_tag (or [N#TAG] from hashline_read) to hashline_edit without re-reading.";
+                        if out.is_new_file {
+                            Ok(json!({
+                                "path": out.path,
+                                "created": true,
+                                "lines_before": out.lines_before,
+                                "lines_after": out.lines_after,
+                                "file_tag": out.file_tag,
+                                "hint": hint,
+                            }))
+                        } else {
+                            Ok(json!({
+                                "path": out.path,
+                                "created": false,
+                                "lines_before": out.lines_before,
+                                "lines_after": out.lines_after,
+                                "diff": out.diff,
+                                "file_tag": out.file_tag,
+                                "hint": hint,
+                            }))
+                        }
                     })
                 }),
             )?;
@@ -370,6 +542,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 3c. batch_read (concurrency-safe multi-file Hashline read in 1 tool turn)
         {
+            let svc_ref = Arc::clone(&svc);
             let ed = Arc::clone(&svc.editor);
             pipe.register_tool(
                 ToolSpec {
@@ -397,12 +570,23 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let reqs = args
                             .get("requests")
                             .and_then(Value::as_array)
                             .ok_or_else(|| ArahError::Edit("batch_read requires 'requests' array".into()))?;
+                        let eff_ws = effective_workspace(&svc_ref);
+                        for item in reqs {
+                            let path = item
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !path.trim().is_empty() {
+                                validate_path_for_active_actor(&svc_ref, path)?;
+                            }
+                        }
                         let mut guard = ed
                             .lock()
                             .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?;
@@ -420,9 +604,16 @@ impl Plugin for CoreBuiltinsPlugin {
                                 .get("end_line")
                                 .and_then(Value::as_u64)
                                 .and_then(|v| usize::try_from(v).ok());
+                            let display_path = Path::new(path)
+                                .strip_prefix(&eff_ws)
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_else(|_| path.to_string());
                             match guard.read_tagged(path, s, e) {
-                                Ok(tagged) => results.push(json!({"path": path, "ok": true, "tagged": tagged})),
-                                Err(err) => results.push(json!({"path": path, "ok": false, "error": err.to_string()})),
+                                Ok(tagged) => {
+                                    let file_tag = guard.seen_file_tag(path);
+                                    results.push(json!({"path": display_path, "ok": true, "tagged": tagged, "file_tag": file_tag}));
+                                }
+                                Err(err) => results.push(json!({"path": display_path, "ok": false, "error": err.to_string()})),
                             }
                         }
                         Ok(json!({ "files": results }))
@@ -433,7 +624,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 3d. grep_search (native Rust concurrency-safe regex search returning & recording Hashline-ready [N#TAG] hits)
         {
-            let ws = svc.workspace.clone();
+            let svc_ref = Arc::clone(&svc);
             let ed = Arc::clone(&svc.editor);
             pipe.register_tool(
                 ToolSpec {
@@ -453,7 +644,7 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
-                    let ws = ws.clone();
+                    let svc_ref = Arc::clone(&svc_ref);
                     let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let pat = args
@@ -473,21 +664,43 @@ impl Plugin for CoreBuiltinsPlugin {
                             .and_then(|v| usize::try_from(v).ok())
                             .unwrap_or(100)
                             .clamp(1, 500);
-                        let search_root = match args.get("subdir").and_then(Value::as_str) {
-                            Some(sub) if !sub.trim().is_empty() => {
-                                let cand = fs::canonicalize(ws.join(sub))?;
-                                if !cand.starts_with(&ws) {
-                                    return Err(ArahError::Security("grep_search subdir escapes workspace".into()));
+                        let ws_raw = effective_workspace(&svc_ref);
+                        let ws = fs::canonicalize(&ws_raw).unwrap_or(ws_raw);
+                        let actor_ctx = current_swarm_actor();
+                        let raw_sub = args
+                            .get("subdir")
+                            .or_else(|| args.get("path"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let search_root = match raw_sub {
+                            Some(sub) => {
+                                let cand = resolve_candidate_against(&ws, sub);
+                                let validated = if let Some(ref actor) = actor_ctx {
+                                    canonicalize_within_root(&actor.worktree_root, &cand)?
+                                } else {
+                                    canonicalize_within_root(&ws, &cand)?
+                                };
+                                if !validated.exists() {
+                                    return Err(ArahError::Runtime(format!(
+                                        "grep_search subdir does not exist: '{sub}'"
+                                    )));
                                 }
-                                cand
+                                validated
                             }
-                            _ => ws.clone(),
+                            None => {
+                                if let Some(ref actor) = actor_ctx {
+                                    canonicalize_within_root(&actor.worktree_root, &ws)?
+                                } else {
+                                    ws.clone()
+                                }
+                            }
                         };
 
                         let mut matches = Vec::new();
                         let mut seen_records: Vec<(String, usize, String)> = Vec::new();
                         let mut truncated = false;
-                        walk_workspace_files(&search_root, &mut |path| {
+                        let mut scan_file = |path: &Path| {
                             if matches.len() >= max_matches {
                                 truncated = true;
                                 return;
@@ -513,8 +726,8 @@ impl Plugin for CoreBuiltinsPlugin {
                             let rel = path
                                 .strip_prefix(&ws)
                                 .unwrap_or(path)
-                                .display()
-                                .to_string();
+                                .to_string_lossy()
+                                .replace('\\', "/");
                             for (idx, line) in text.lines().enumerate() {
                                 if re.is_match(line) {
                                     let lineno = idx + 1;
@@ -533,7 +746,12 @@ impl Plugin for CoreBuiltinsPlugin {
                                     }
                                 }
                             }
-                        });
+                        };
+                        if search_root.is_file() {
+                            scan_file(&search_root);
+                        } else {
+                            walk_workspace_files(&search_root, &mut scan_file);
+                        }
                         if let Ok(mut guard) = ed.lock() {
                             for (rel, lineno, tag) in seen_records {
                                 let _ = guard.record_seen_line(&rel, lineno, &tag);
@@ -552,7 +770,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 3e. glob_find (native Rust concurrency-safe file finder skipping build/vcs dirs)
         {
-            let ws = svc.workspace.clone();
+            let svc_ref = Arc::clone(&svc);
             pipe.register_tool(
                 ToolSpec {
                     name: "glob_find".into(),
@@ -561,6 +779,7 @@ impl Plugin for CoreBuiltinsPlugin {
                         "type": "object",
                         "properties": {
                             "pattern": { "type": "string" },
+                            "subdir": { "type": "string", "description": "Optional workspace-relative subdirectory to search" },
                             "max_results": { "type": "integer" }
                         },
                         "required": ["pattern"]
@@ -569,7 +788,7 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
-                    let ws = ws.clone();
+                    let svc_ref = Arc::clone(&svc_ref);
                     Box::pin(async move {
                         let pat = args
                             .get("pattern")
@@ -582,9 +801,41 @@ impl Plugin for CoreBuiltinsPlugin {
                             .and_then(|v| usize::try_from(v).ok())
                             .unwrap_or(200)
                             .clamp(1, 1000);
+                        let ws_raw = effective_workspace(&svc_ref);
+                        let ws = fs::canonicalize(&ws_raw).unwrap_or(ws_raw);
+                        let actor_ctx = current_swarm_actor();
+                        let raw_sub = args
+                            .get("subdir")
+                            .or_else(|| args.get("path"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let search_root = match raw_sub {
+                            Some(sub) => {
+                                let cand = resolve_candidate_against(&ws, sub);
+                                let validated = if let Some(ref actor) = actor_ctx {
+                                    canonicalize_within_root(&actor.worktree_root, &cand)?
+                                } else {
+                                    canonicalize_within_root(&ws, &cand)?
+                                };
+                                if !validated.exists() {
+                                    return Err(ArahError::Runtime(format!(
+                                        "glob_find subdir does not exist: '{sub}'"
+                                    )));
+                                }
+                                validated
+                            }
+                            None => {
+                                if let Some(ref actor) = actor_ctx {
+                                    canonicalize_within_root(&actor.worktree_root, &ws)?
+                                } else {
+                                    ws.clone()
+                                }
+                            }
+                        };
                         let mut paths = Vec::new();
                         let mut truncated = false;
-                        walk_workspace_files(&ws, &mut |path| {
+                        walk_workspace_files(&search_root, &mut |path| {
                             if paths.len() >= max_results {
                                 truncated = true;
                                 return;
@@ -616,7 +867,10 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 4. python_repl
         {
+            let svc_ref = Arc::clone(&svc);
             let workers = Arc::clone(&svc.workers);
+            let wt_kernels = Arc::clone(&worktree_kernels);
+            let default_py = svc.default_python_override.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "python_repl".into(),
@@ -634,7 +888,10 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let workers = Arc::clone(&workers);
+                    let wt_kernels = Arc::clone(&wt_kernels);
+                    let default_py = default_py.clone();
                     Box::pin(async move {
                         let code = args
                             .get("code")
@@ -665,7 +922,54 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("timeout_s")
                             .and_then(Value::as_f64)
                             .unwrap_or(30.0);
-                        let k = workers.get_or_spawn(name, None, BTreeMap::new()).await?;
+                        let actor_ctx = current_swarm_actor();
+                        let in_scoped_workspace =
+                            current_workspace_override().is_some() || actor_ctx.is_some();
+                        let k = if in_scoped_workspace {
+                            let eff_ws_raw = effective_workspace(&svc_ref);
+                            let eff_ws = if let Some(ref actor) = actor_ctx {
+                                canonicalize_within_root(&actor.worktree_root, &eff_ws_raw)?
+                            } else {
+                                fs::canonicalize(&eff_ws_raw).unwrap_or(eff_ws_raw)
+                            };
+                            let scoped_name = match actor_ctx {
+                                Some(ref actor) => {
+                                    format!("swarm:{}:{}:{name}", actor.swarm_id, actor.actor)
+                                }
+                                None => format!("wt:{name}"),
+                            };
+                            let mut map = wt_kernels.lock().await;
+                            let stale_keys: Vec<(PathBuf, String)> = map
+                                .keys()
+                                .filter(|(dir, _)| !dir.is_dir())
+                                .cloned()
+                                .collect();
+                            for stale in stale_keys {
+                                if let Some(old) = map.remove(&stale) {
+                                    let _ = old.shutdown().await;
+                                }
+                            }
+                            let key = (eff_ws.clone(), scoped_name.clone());
+                            if let Some(existing) = map.get(&key) {
+                                Arc::clone(existing)
+                            } else {
+                                let py = default_py
+                                    .clone()
+                                    .unwrap_or_else(default_python_executable);
+                                let kernel = Arc::new(WorkerKernel::new(
+                                    &scoped_name,
+                                    &py,
+                                    &eff_ws,
+                                    BTreeMap::new(),
+                                )?);
+                                map.insert(key, Arc::clone(&kernel));
+                                kernel
+                            }
+                        } else {
+                            workers
+                                .get_or_spawn(name, default_py.as_deref(), BTreeMap::new())
+                                .await?
+                        };
                         let res = k.exec(code, timeout_s).await?;
                         Ok(serde_json::to_value(res)?)
                     })
@@ -675,7 +979,7 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 5. shell_run (FreeHand model-set timeout 1..=86400s, UI description, 40K middle-truncate spill)
         {
-            let ws = svc.workspace.clone();
+            let svc_ref = Arc::clone(&svc);
             let allow_shell = config.security.allow_shell_tool;
             let blocked = config.security.blocked_shell_patterns.clone();
             pipe.register_tool(
@@ -686,6 +990,7 @@ impl Plugin for CoreBuiltinsPlugin {
                         "type": "object",
                         "properties": {
                             "command": { "type": "string", "description": "Shell command to execute" },
+                            "cwd": { "type": "string", "description": "Optional working directory (relative to workspace or within active worktree)" },
                             "timeout_s": { "type": "number", "description": "Seconds before kill (1..=86400, default 120)" },
                             "description": { "type": "string", "description": "Short 5-10 word UI activity summary" }
                         },
@@ -695,7 +1000,7 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
-                    let ws = ws.clone();
+                    let svc_ref = Arc::clone(&svc_ref);
                     let blocked = blocked.clone();
                     Box::pin(async move {
                         if !allow_shell {
@@ -714,18 +1019,49 @@ impl Plugin for CoreBuiltinsPlugin {
                                 )));
                             }
                         }
+                        let base_ws = effective_workspace(&svc_ref);
+                        let raw_cwd = args
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let resolved_cwd = match raw_cwd {
+                            Some(cwd_str) => {
+                                let cand = resolve_candidate_against(&base_ws, cwd_str);
+                                if let Some(actor_ctx) = current_swarm_actor() {
+                                    canonicalize_within_root(&actor_ctx.worktree_root, &cand)?
+                                } else {
+                                    cand
+                                }
+                            }
+                            None => {
+                                if let Some(actor_ctx) = current_swarm_actor() {
+                                    canonicalize_within_root(&actor_ctx.worktree_root, &base_ws)?
+                                } else {
+                                    base_ws.clone()
+                                }
+                            }
+                        };
+                        if !resolved_cwd.is_dir() {
+                            return Err(ArahError::Runtime(format!(
+                                "shell_run cwd is not an existing directory: '{}'",
+                                resolved_cwd.display()
+                            )));
+                        }
                         let timeout_s = args
                             .get("timeout_s")
                             .and_then(Value::as_f64)
                             .unwrap_or(120.0)
                             .clamp(1.0, 86_400.0);
-                        let mut out = LocalComputeDriver.run_command(cmd, &ws, timeout_s).await?;
+                        let mut out = LocalComputeDriver
+                            .run_command(cmd, &resolved_cwd, timeout_s)
+                            .await?;
                         let mut saved_output_path: Option<String> = None;
                         const MAX_SHELL_COMBINED_CHARS: usize = 32_000;
                         let stdout_chars = out.stdout.chars().count();
                         let stderr_chars = out.stderr.chars().count();
                         if stdout_chars.saturating_add(stderr_chars) > MAX_SHELL_COMBINED_CHARS {
-                            let out_dir = ws.join(".arah-agent").join("outputs");
+                            let out_dir = base_ws.join(".arah-agent").join("outputs");
                             if fs::create_dir_all(&out_dir).is_ok() {
                                 let ts = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -1104,6 +1440,185 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
+        // 5e. goal (explicit durable /goal state machine tool: get/set/update_checklist/complete/block/pause/resume)
+        {
+            let goal_store = Arc::clone(&svc.goal_store);
+            let default_max_rounds = config.loop_cfg.goal_max_rounds;
+            pipe.register_tool(
+                ToolSpec {
+                    name: "goal".into(),
+                    description: "Manage durable /goal runs explicitly: inspect status, set objective, update verification checklist, mark completed with verified evidence, mark blocked with a concrete reason, or pause/resume.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["get", "set", "update_checklist", "complete", "block", "pause", "resume"],
+                                "description": "Goal state action to perform"
+                            },
+                            "objective": {
+                                "type": "string",
+                                "description": "Objective statement for action='set'"
+                            },
+                            "max_rounds": {
+                                "type": "integer",
+                                "description": "Optional maximum autonomous continuation rounds for action='set' (1..=100)"
+                            },
+                            "checklist": {
+                                "type": "array",
+                                "description": "Acceptance checklist items for action='update_checklist'",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "description": { "type": "string" },
+                                        "done": { "type": "boolean" },
+                                        "evidence": { "type": "string" }
+                                    },
+                                    "required": ["id", "description"]
+                                }
+                            },
+                            "summary": {
+                                "type": "string",
+                                "description": "Required non-empty completion summary citing direct verification evidence for action='complete'"
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Required non-empty blocker reason for action='block'"
+                            }
+                        },
+                        "required": ["action"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let goal_store = Arc::clone(&goal_store);
+                    Box::pin(async move {
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("goal requires string 'action'".into()))?
+                            .trim()
+                            .to_ascii_lowercase();
+                        let wrap_record = |rec: &GoalRecord| -> Result<Value> {
+                            let mut val = serde_json::to_value(rec)?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("active".into(), json!(rec.status == GoalStatus::Active));
+                            }
+                            Ok(val)
+                        };
+                        match action.as_str() {
+                            "get" => {
+                                let store = goal_store
+                                    .read()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                match store.current() {
+                                    Some(rec) => wrap_record(rec),
+                                    None => Ok(json!({ "active": false })),
+                                }
+                            }
+                            "set" => {
+                                let objective = args
+                                    .get("objective")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Runtime(
+                                            "goal action='set' requires non-empty 'objective'".into(),
+                                        )
+                                    })?;
+                                let max_rounds = args
+                                    .get("max_rounds")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .unwrap_or(default_max_rounds);
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                let rec = store.set_objective(objective, max_rounds)?;
+                                wrap_record(&rec)
+                            }
+                            "update_checklist" => {
+                                let list_val = args.get("checklist").ok_or_else(|| {
+                                    ArahError::Runtime(
+                                        "goal action='update_checklist' requires 'checklist' array"
+                                            .into(),
+                                    )
+                                })?;
+                                let items: Vec<GoalCriterion> =
+                                    serde_json::from_value(list_val.clone())?;
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                let rec = store.update_checklist(items)?;
+                                wrap_record(&rec)
+                            }
+                            "complete" => {
+                                let summary = args
+                                    .get("summary")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Runtime(
+                                            "goal action='complete' requires a non-empty 'summary' with direct verification evidence".into(),
+                                        )
+                                    })?;
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                let rec = store.mark_completed(summary)?;
+                                wrap_record(&rec)
+                            }
+                            "block" => {
+                                let reason = args
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Runtime(
+                                            "goal action='block' requires a non-empty 'reason'"
+                                                .into(),
+                                        )
+                                    })?;
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                let rec = store.mark_blocked(reason)?;
+                                wrap_record(&rec)
+                            }
+                            "pause" => {
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                match store.pause()? {
+                                    Some(rec) => wrap_record(&rec),
+                                    None => Ok(json!({ "active": false, "note": "no goal set" })),
+                                }
+                            }
+                            "resume" => {
+                                let mut store = goal_store
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                                match store.resume()? {
+                                    Some(rec) => wrap_record(&rec),
+                                    None => Err(ArahError::Runtime(
+                                        "no goal set to resume; use action='set' first".into(),
+                                    )),
+                                }
+                            }
+                            other => Err(ArahError::Runtime(format!(
+                                "unknown goal action '{other}' (expected get|set|update_checklist|complete|block|pause|resume)"
+                            ))),
+                        }
+                    })
+                }),
+            )?;
+        }
+
         // 6. tape_drop
         {
             let tape = Arc::clone(&svc.tape);
@@ -1335,8 +1850,8 @@ impl Plugin for CoreBuiltinsPlugin {
 
         // 9. continual_refine (supports async timeout-bounded `verifier_command` honoring shell security policy)
         {
+            let svc_ref = Arc::clone(&svc);
             let cont = Arc::clone(&svc.continual);
-            let ws = svc.workspace.clone();
             let allow_shell = config.security.allow_shell_tool;
             let blocked_pats = config.security.blocked_shell_patterns.clone();
             pipe.register_tool(
@@ -1360,8 +1875,8 @@ impl Plugin for CoreBuiltinsPlugin {
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
+                    let svc_ref = Arc::clone(&svc_ref);
                     let cont = Arc::clone(&cont);
-                    let ws = ws.clone();
                     let blocked_pats = blocked_pats.clone();
                     Box::pin(async move {
                         let key = args
@@ -1399,8 +1914,14 @@ impl Plugin for CoreBuiltinsPlugin {
                                     )));
                                 }
                             }
+                            let ws = effective_workspace(&svc_ref);
+                            let run_dir = if let Some(actor_ctx) = current_swarm_actor() {
+                                canonicalize_within_root(&actor_ctx.worktree_root, &ws)?
+                            } else {
+                                ws
+                            };
                             // Run async & env-scrubbed OUTSIDE the ContinualHarness RwLock!
-                            let out = LocalComputeDriver.run_command(cmd, &ws, 60.0).await?;
+                            let out = LocalComputeDriver.run_command(cmd, &run_dir, 60.0).await?;
                             let passed = !out.timed_out && out.exit_code == 0;
                             let note = format!("cmd `{cmd}` exit={}", out.exit_code);
                             let rev = cont
@@ -1487,17 +2008,20 @@ impl Plugin for CoreBuiltinsPlugin {
         {
             let subs = Arc::clone(&svc.subagents);
             let prov_cfg = config.provider.clone();
+            let prov_factory = svc.provider_factory.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "subagent_spawn".into(),
-                    description: "Spawn a bounded-depth parallel child subagent with its own isolated session and shared TapeStore.".into(),
+                    description: "Spawn a bounded-depth parallel child subagent with its own isolated session, shared TapeStore, live provider config, and optional max_turns/timeout_s caps.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "role": { "type": "string" },
                             "prompt": { "type": "string" },
                             "goal": { "type": "string" },
-                            "parent_depth": { "type": "integer" }
+                            "parent_depth": { "type": "integer" },
+                            "max_turns": { "type": "integer", "description": "Optional turn cap for the child subagent (1..=200)" },
+                            "timeout_s": { "type": "number", "description": "Optional wall-clock timeout in seconds for the child subagent" }
                         },
                         "required": ["role", "prompt"]
                     }),
@@ -1507,6 +2031,7 @@ impl Plugin for CoreBuiltinsPlugin {
                 Arc::new(move |args| {
                     let subs = Arc::clone(&subs);
                     let prov_cfg = prov_cfg.clone();
+                    let prov_factory = prov_factory.clone();
                     Box::pin(async move {
                         let role = args
                             .get("role")
@@ -1526,8 +2051,29 @@ impl Plugin for CoreBuiltinsPlugin {
                             .and_then(|d| usize::try_from(d).ok())
                             .unwrap_or(0)
                             .max(arah_core::current_subagent_depth());
-                        let provider = build_provider(&prov_cfg, None)?;
-                        let sum = subs.spawn(role, prompt, goal, depth, provider).await?;
+                        let max_turns = args
+                            .get("max_turns")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok());
+                        let timeout_s = args
+                            .get("timeout_s")
+                            .and_then(Value::as_f64)
+                            .filter(|s| s.is_finite() && *s > 0.0);
+                        let provider = match &prov_factory {
+                            Some(factory) => factory()?,
+                            None => build_provider(&prov_cfg, None)?,
+                        };
+                        let sum = subs
+                            .spawn_with_options(
+                                role,
+                                prompt,
+                                goal,
+                                depth,
+                                provider,
+                                max_turns,
+                                timeout_s,
+                            )
+                            .await?;
                         Ok(serde_json::to_value(sum)?)
                     })
                 }),
@@ -1566,12 +2112,19 @@ impl Plugin for CoreBuiltinsPlugin {
             pipe.register_tool(
                 ToolSpec {
                     name: "subagent_collect".into(),
-                    description: "Await completion of a spawned subagent and return its summary."
-                        .into(),
+                    description: "Await completion of one subagent (subagent_id) or multiple subagents (subagent_ids with optional wait_any) with non-destructive timeout_s (default 120s). On timeout while still running, returns live state, active_tool, turns_executed, and guard_blocks without cancelling the child.".into(),
                     parameters: json!({
                         "type": "object",
-                        "properties": { "subagent_id": { "type": "string" } },
-                        "required": ["subagent_id"]
+                        "properties": {
+                            "subagent_id": { "type": "string", "description": "Single subagent ID to collect" },
+                            "subagent_ids": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Multiple subagent IDs to collect together"
+                            },
+                            "timeout_s": { "type": "number", "description": "Wait timeout in seconds (default: 120.0; non-destructive on timeout)" },
+                            "wait_any": { "type": "boolean", "description": "With subagent_ids, return as soon as any child completes (default: false)" }
+                        }
                     }),
                     concurrency_safe: true,
                     owner_plugin: "core".into(),
@@ -1579,15 +2132,54 @@ impl Plugin for CoreBuiltinsPlugin {
                 Arc::new(move |args| {
                     let subs = Arc::clone(&subs);
                     Box::pin(async move {
-                        let id =
-                            args.get("subagent_id")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    ArahError::Runtime(
-                                        "subagent_collect requires 'subagent_id'".into(),
-                                    )
-                                })?;
-                        let sum = subs.collect(id).await?;
+                        const DEFAULT_COLLECT_TIMEOUT_S: f64 = 120.0;
+                        let timeout_s = args
+                            .get("timeout_s")
+                            .and_then(Value::as_f64)
+                            .filter(|s| s.is_finite() && *s >= 0.0)
+                            .unwrap_or(DEFAULT_COLLECT_TIMEOUT_S);
+                        if let Some(ids_val) = args.get("subagent_ids").and_then(Value::as_array) {
+                            let ids: Vec<String> = ids_val
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect();
+                            if ids.is_empty() {
+                                return Err(ArahError::Runtime(
+                                    "subagent_collect requires non-empty 'subagent_ids' or 'subagent_id'".into(),
+                                ));
+                            }
+                            let wait_any = args
+                                .get("wait_any")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let summaries =
+                                subs.collect_many(&ids, Some(timeout_s), wait_any).await?;
+                            let timed_out = summaries.iter().any(|s| s.timed_out);
+                            let all_finished = summaries
+                                .iter()
+                                .all(|s| s.state != SubagentState::Running);
+                            return Ok(json!({
+                                "subagents": summaries,
+                                "wait_any": wait_any,
+                                "all_finished": all_finished,
+                                "timed_out": timed_out,
+                            }));
+                        }
+                        let id = args
+                            .get("subagent_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ArahError::Runtime(
+                                    "subagent_collect requires 'subagent_id' or 'subagent_ids'"
+                                        .into(),
+                                )
+                            })?;
+                        let sum = subs.collect_with_timeout(id, Some(timeout_s)).await?;
                         Ok(serde_json::to_value(sum)?)
                     })
                 }),
@@ -1625,6 +2217,498 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
+        // 12. swarm (unified stigmergic proof-carrying multi-agent swarm orchestrator)
+        {
+            let swarm_opt = svc.swarm.clone();
+            let prov_cfg = config.provider.clone();
+            let prov_factory = svc.provider_factory.clone();
+            pipe.register_tool(
+                ToolSpec {
+                    name: "swarm".into(),
+                    description: "Stigmergic proof-carrying multi-agent swarm orchestrator (init, spawn, post, read, status, wait, diff, verify, merge, stop). Author workers run in isolated worktrees/leases and settle to finished_unverified with a host-computed receipt; an independent verifier must record verify(passed=true) before merge.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["init", "spawn", "post", "read", "status", "wait", "diff", "verify", "merge", "stop"],
+                                "description": "Swarm lifecycle or coordination action to execute"
+                            },
+                            "swarm_id": {
+                                "type": "string",
+                                "description": "Optional swarm ID (defaults to active swarm)"
+                            },
+                            "goal": {
+                                "type": "string",
+                                "description": "Swarm objective statement (for action='init')"
+                            },
+                            "use_worktrees": {
+                                "type": "boolean",
+                                "description": "Isolate workers in git worktrees when inside a git repo (for action='init', default true)"
+                            },
+                            "max_workers": {
+                                "type": "integer",
+                                "description": "Maximum workers allowed in this swarm (for action='init', default 4, max 6)"
+                            },
+                            "max_cost_usd": {
+                                "type": "number",
+                                "description": "Optional total USD cost cap for this swarm (for action='init')"
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Lowercase roster name matching [a-z0-9][a-z0-9_-]{0,23} (for action='spawn')"
+                            },
+                            "role": {
+                                "type": "string",
+                                "enum": ["author", "verifier", "explorer", "reviewer"],
+                                "description": "Worker role (for action='spawn')"
+                            },
+                            "brief": {
+                                "type": "string",
+                                "description": "Focused task brief for the worker (for action='spawn')"
+                            },
+                            "leased_paths": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Relative paths or globs owned by this worker (for action='spawn')"
+                            },
+                            "target_worker": {
+                                "type": "string",
+                                "description": "Author worker name whose worktree a verifier or reviewer should inspect (for action='spawn')"
+                            },
+                            "model": {
+                                "type": "string",
+                                "description": "Optional model override for heterogeneous worker spawning (for action='spawn')"
+                            },
+                            "max_turns": {
+                                "type": "integer",
+                                "description": "Optional maximum turns for the worker (for action='spawn')"
+                            },
+                            "timeout_s": {
+                                "type": "number",
+                                "description": "Optional wall-clock timeout in seconds (for action='spawn' or action='wait', default 120.0 for wait)"
+                            },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["post", "status", "decision", "escalation"],
+                                "description": "Board entry classification (for action='post', default 'post')"
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "Message body to append to the swarm board (for action='post')"
+                            },
+                            "mentions": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional roster names to mention (for action='post'; workers cannot mention @all)"
+                            },
+                            "after_seq": {
+                                "type": "integer",
+                                "description": "Return board entries strictly after this sequence number (for action='read')"
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum board entries to return (for action='read', default 50)"
+                            },
+                            "names": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional worker names to wait for (for action='wait'; defaults to active workers)"
+                            },
+                            "wait_any": {
+                                "type": "boolean",
+                                "description": "Return as soon as any targeted worker finishes (for action='wait', default false)"
+                            },
+                            "worker": {
+                                "type": "string",
+                                "description": "Target worker name (for action='diff', 'verify', or 'merge')"
+                            },
+                            "passed": {
+                                "type": "boolean",
+                                "description": "Verification verdict (for action='verify')"
+                            },
+                            "notes": {
+                                "type": "string",
+                                "description": "Factual verification evidence and findings (for action='verify')"
+                            },
+                            "cleanup_worktrees": {
+                                "type": "boolean",
+                                "description": "Remove non-rescue git worktrees on stop (for action='stop', default true)"
+                            },
+                            "request_id": {
+                                "type": "string",
+                                "description": "Optional idempotency key (for action='init', 'spawn', 'post', or 'merge')"
+                            }
+                        },
+                        "required": ["action"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let swarm_opt = swarm_opt.clone();
+                    let prov_cfg = prov_cfg.clone();
+                    let prov_factory = prov_factory.clone();
+                    Box::pin(async move {
+                        let Some(swarm) = swarm_opt.as_ref() else {
+                            return Err(ArahError::Orchestration(
+                                "swarm coordinator is not initialized in this runtime".into(),
+                            ));
+                        };
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                ArahError::Orchestration("swarm requires string 'action'".into())
+                            })?
+                            .trim()
+                            .to_ascii_lowercase();
+                        let swarm_id = args
+                            .get("swarm_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let request_id = args
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+
+                        match action.as_str() {
+                            "init" => {
+                                let goal = args
+                                    .get("goal")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='init' requires non-empty 'goal'".into(),
+                                        )
+                                    })?;
+                                let use_worktrees = args
+                                    .get("use_worktrees")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let max_workers = args
+                                    .get("max_workers")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| usize::try_from(v).ok());
+                                let max_cost_usd = args
+                                    .get("max_cost_usd")
+                                    .and_then(Value::as_f64);
+                                let manifest = swarm
+                                    .init_swarm(
+                                        goal,
+                                        use_worktrees,
+                                        max_workers,
+                                        max_cost_usd,
+                                        request_id,
+                                    )
+                                    .await?;
+                                Ok(serde_json::to_value(manifest)?)
+                            }
+                            "spawn" => {
+                                let name = args
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='spawn' requires non-empty 'name'".into(),
+                                        )
+                                    })?;
+                                let role_raw = args
+                                    .get("role")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='spawn' requires 'role' (author|verifier|explorer|reviewer)".into(),
+                                        )
+                                    })?;
+                                let role = SwarmWorkerRole::parse(role_raw).ok_or_else(|| {
+                                    ArahError::Orchestration(format!(
+                                        "unknown swarm worker role '{role_raw}' (expected author|verifier|explorer|reviewer)"
+                                    ))
+                                })?;
+                                if role == SwarmWorkerRole::Coordinator {
+                                    return Err(ArahError::Security(
+                                        "cannot spawn a worker with the reserved 'coordinator' role".into(),
+                                    ));
+                                }
+                                let brief = args
+                                    .get("brief")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='spawn' requires non-empty 'brief'".into(),
+                                        )
+                                    })?;
+                                let leased_paths: Vec<String> = args
+                                    .get("leased_paths")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let target_worker = args
+                                    .get("target_worker")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let model_override = args
+                                    .get("model")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let max_turns = args
+                                    .get("max_turns")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| usize::try_from(v).ok());
+                                let timeout_s = args
+                                    .get("timeout_s")
+                                    .and_then(Value::as_f64)
+                                    .filter(|s| s.is_finite() && *s > 0.0);
+                                let provider = if let Some(ref model_name) = model_override {
+                                    let mut override_cfg = prov_cfg.clone();
+                                    override_cfg.model = model_name.clone();
+                                    build_provider(&override_cfg, None)?
+                                } else {
+                                    match &prov_factory {
+                                        Some(factory) => factory()?,
+                                        None => build_provider(&prov_cfg, None)?,
+                                    }
+                                };
+                                let record = swarm
+                                    .spawn_worker_for_target(
+                                        swarm_id,
+                                        name,
+                                        role,
+                                        brief,
+                                        leased_paths,
+                                        target_worker,
+                                        model_override,
+                                        provider,
+                                        max_turns,
+                                        timeout_s,
+                                        request_id,
+                                    )
+                                    .await?;
+                                Ok(serde_json::to_value(record)?)
+                            }
+                            "post" => {
+                                // Security invariant: ALWAYS derive author from task-local actor
+                                // context (never trust a caller-supplied author parameter).
+                                let author = current_swarm_actor()
+                                    .map(|c| c.actor)
+                                    .unwrap_or_else(|| "coordinator".to_string());
+                                let kind_raw = args
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("post")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let kind = match kind_raw.as_str() {
+                                    "post" => SwarmEntryKind::Post,
+                                    "status" => SwarmEntryKind::Status,
+                                    "decision" => SwarmEntryKind::Decision,
+                                    "escalation" => SwarmEntryKind::Escalation,
+                                    other => {
+                                        return Err(ArahError::Orchestration(format!(
+                                            "unsupported swarm post kind '{other}' (expected post|status|decision|escalation)"
+                                        )));
+                                    }
+                                };
+                                let body = args
+                                    .get("body")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='post' requires non-empty 'body'".into(),
+                                        )
+                                    })?;
+                                let mentions: Vec<String> = args
+                                    .get("mentions")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let entry = swarm
+                                    .post_message(
+                                        swarm_id,
+                                        &author,
+                                        kind,
+                                        body,
+                                        mentions,
+                                        request_id,
+                                    )
+                                    .await?;
+                                Ok(serde_json::to_value(entry)?)
+                            }
+                            "read" => {
+                                let after_seq = args.get("after_seq").and_then(Value::as_u64);
+                                let limit = args
+                                    .get("limit")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .unwrap_or(50)
+                                    .clamp(1, 500);
+                                let entries = swarm
+                                    .read_board(swarm_id, after_seq, Some(limit))
+                                    .await?;
+                                let last_seq = entries
+                                    .last()
+                                    .map(|e| e.seq)
+                                    .unwrap_or_else(|| after_seq.unwrap_or(0));
+                                Ok(json!({
+                                    "count": entries.len(),
+                                    "last_seq": last_seq,
+                                    "entries": entries,
+                                }))
+                            }
+                            "status" => match swarm.status(swarm_id).await? {
+                                Some(snap) => Ok(status_snapshot_to_json(&snap)),
+                                None => Ok(json!({ "active": false, "note": "no active swarm" })),
+                            },
+                            "wait" => {
+                                const DEFAULT_WAIT_TIMEOUT_S: f64 = 120.0;
+                                let names: Option<Vec<String>> = args
+                                    .get("names")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .filter(|v| !v.is_empty());
+                                let timeout_s = args
+                                    .get("timeout_s")
+                                    .and_then(Value::as_f64)
+                                    .filter(|s| s.is_finite() && *s >= 0.0)
+                                    .unwrap_or(DEFAULT_WAIT_TIMEOUT_S);
+                                let wait_any = args
+                                    .get("wait_any")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let res = swarm
+                                    .wait_workers(swarm_id, names, timeout_s, wait_any)
+                                    .await?;
+                                Ok(serde_json::to_value(res)?)
+                            }
+                            "diff" => {
+                                let worker = args
+                                    .get("worker")
+                                    .or_else(|| args.get("worker_name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='diff' requires non-empty 'worker'".into(),
+                                        )
+                                    })?;
+                                let diff = swarm.diff_worker(swarm_id, worker).await?;
+                                Ok(serde_json::to_value(diff)?)
+                            }
+                            "verify" => {
+                                // Security invariant: ALWAYS derive verifier_actor from task-local
+                                // actor context (never trust caller-supplied verifier identity).
+                                let verifier_actor = current_swarm_actor()
+                                    .map(|c| c.actor)
+                                    .unwrap_or_else(|| "coordinator".to_string());
+                                let worker = args
+                                    .get("worker")
+                                    .or_else(|| args.get("worker_name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='verify' requires non-empty 'worker'".into(),
+                                        )
+                                    })?;
+                                let passed = args
+                                    .get("passed")
+                                    .and_then(Value::as_bool)
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='verify' requires boolean 'passed'".into(),
+                                        )
+                                    })?;
+                                let notes = args
+                                    .get("notes")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let receipt = swarm
+                                    .record_verification(
+                                        swarm_id,
+                                        worker,
+                                        &verifier_actor,
+                                        passed,
+                                        notes,
+                                    )
+                                    .await?;
+                                Ok(serde_json::to_value(receipt)?)
+                            }
+                            "merge" => {
+                                let worker = args
+                                    .get("worker")
+                                    .or_else(|| args.get("worker_name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        ArahError::Orchestration(
+                                            "swarm action='merge' requires non-empty 'worker'".into(),
+                                        )
+                                    })?;
+                                // Security invariant: LLM tool NEVER bypasses proof-carrying verification.
+                                let outcome = swarm
+                                    .merge_worker(swarm_id, worker, false, request_id)
+                                    .await?;
+                                Ok(serde_json::to_value(outcome)?)
+                            }
+                            "stop" => {
+                                let cleanup_worktrees = args
+                                    .get("cleanup_worktrees")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let snap = swarm
+                                    .stop_swarm(swarm_id, false, cleanup_worktrees)
+                                    .await?;
+                                Ok(status_snapshot_to_json(&snap))
+                            }
+                            other => Err(ArahError::Orchestration(format!(
+                                "unknown swarm action '{other}' (expected init|spawn|post|read|status|wait|diff|verify|merge|stop)"
+                            ))),
+                        }
+                    })
+                }),
+            )?;
+        }
+
         // Core TTSR rule catching guessed metrics like `0.628?`
         if let Ok(mut ttsr) = svc.ttsr.write() {
             let _ = ttsr.register_rule(TtsrRuleSpec {
@@ -1641,13 +2725,24 @@ impl Plugin for CoreBuiltinsPlugin {
 
         let pipe_clean = Arc::clone(&svc.pipeline);
         let ttsr_clean = Arc::clone(&svc.ttsr);
+        let wt_kernels_clean = Arc::clone(&worktree_kernels);
         ctx.on_dispose(Arc::new(move || {
             let pipe_clean = Arc::clone(&pipe_clean);
             let ttsr_clean = Arc::clone(&ttsr_clean);
+            let wt_kernels_clean = Arc::clone(&wt_kernels_clean);
             Box::pin(async move {
                 pipe_clean.unregister_owner("core");
                 if let Ok(mut t) = ttsr_clean.write() {
                     t.unregister_owner("core");
+                }
+                let kernels: Vec<Arc<WorkerKernel>> = {
+                    let mut map = wt_kernels_clean.lock().await;
+                    let vals = map.values().cloned().collect();
+                    map.clear();
+                    vals
+                };
+                for k in kernels {
+                    let _ = k.shutdown().await;
                 }
                 Ok(())
             })
@@ -1744,4 +2839,688 @@ fn glob_to_regex(glob: &str) -> Result<Regex> {
     }
     rx.push('$');
     Regex::new(&rx).map_err(|e| ArahError::Runtime(format!("invalid glob '{glob}': {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arah_core::{MockProvider, ModelResponse, SwarmActorContext, scope_swarm_execution};
+    use arah_kernel::PluginLoader;
+    use arah_runtime::IsolationMode;
+    use tempfile::TempDir;
+
+    async fn mount_core_builtins(
+        ws: &Path,
+        with_swarm: bool,
+        provider_factory: Option<ProviderFactory>,
+    ) -> (KernelContext, Arc<CoreServices>) {
+        let cfg = Config::default();
+        let state_dir = ws.join(".arah-agent");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let root_ctx = KernelContext::new_root();
+        let pipeline = Arc::new(ToolExecutionPipeline::new(None));
+        let tape = Arc::new(RwLock::new(TapeStore::new(
+            state_dir.join("blobs"),
+            64 * 1024,
+        )));
+        let vfs = Arc::new(InternalVFS::new(ws, Arc::clone(&tape)));
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        let editor = Arc::new(Mutex::new(HashlineEditor::new(ws).unwrap()));
+        let workers = Arc::new(MultiVenvKernelPool::new(ws));
+        let dag = Arc::new(OrchestrationDAG::open(state_dir.join("dag.sqlite")).unwrap());
+        let continual = Arc::new(RwLock::new(ContinualHarness::open(&state_dir).unwrap()));
+        let subagents = Arc::new(
+            SubagentSupervisor::new(
+                cfg.clone(),
+                state_dir.join("sessions"),
+                Arc::clone(&pipeline),
+                Arc::clone(&tape),
+                Arc::clone(&ttsr),
+                Some(Arc::clone(&continual)),
+            )
+            .with_workspace(ws.to_path_buf()),
+        );
+        let goal_store = Arc::new(RwLock::new(GoalStore::open(ws)));
+        let swarm = if with_swarm {
+            Some(Arc::new(SwarmCoordinator::new(
+                ws,
+                Arc::clone(&dag),
+                Arc::clone(&subagents),
+                Arc::clone(&tape),
+                Arc::new(RwLock::new(None)),
+            )))
+        } else {
+            None
+        };
+
+        let services = Arc::new(CoreServices {
+            workspace: ws.to_path_buf(),
+            pipeline,
+            vfs,
+            tape,
+            ttsr,
+            editor,
+            workers,
+            dag,
+            continual,
+            subagents,
+            goal_store,
+            provider_factory,
+            default_python_override: None,
+            swarm,
+        });
+        root_ctx
+            .provide("core.services", Arc::clone(&services))
+            .unwrap();
+
+        let mut loader = PluginLoader::new(root_ctx.clone());
+        loader.register(Arc::new(CoreBuiltinsPlugin)).unwrap();
+        loader.load_selected(&["core".into()], &cfg).await.unwrap();
+        (root_ctx, services)
+    }
+
+    async fn call_tool(
+        pipe: &ToolExecutionPipeline,
+        name: &str,
+        arguments: Value,
+    ) -> arah_types::ToolExecutionResult {
+        let snap = pipe.snapshot();
+        pipe.execute_one(
+            &snap,
+            ToolCallRequest {
+                call_id: format!("tc_{}", uuid::Uuid::new_v4().simple()),
+                name: name.to_string(),
+                arguments,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn swarm_tool_protocol_guard_worktree_containment_and_e2e_lifecycle() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let wt = tmp.path().join("worktree_a");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        fs::write(ws.join("parent_only.txt"), "PARENT_ONLY_TOKEN\n").unwrap();
+        fs::write(wt.join("wt_only.txt"), "WORKTREE_ONLY_TOKEN\n").unwrap();
+        fs::write(
+            wt.join("sub/nested.rs"),
+            "pub fn inside_wt() -> i32 { 7 }\n",
+        )
+        .unwrap();
+
+        let (root_ctx, svc) = mount_core_builtins(&ws, true, None).await;
+        let snap = svc.pipeline.snapshot();
+
+        // 1. Unified `swarm` tool is registered with concurrency_safe=false and included in frontier specs.
+        let spec = snap
+            .get_spec("swarm")
+            .expect("swarm tool must be registered");
+        assert!(!spec.concurrency_safe);
+        assert!(snap.active_specs(true).iter().any(|s| s.name == "swarm"));
+        assert!(
+            svc.pipeline
+                .guard_ids()
+                .iter()
+                .any(|id| id == "swarm.protocol_guard")
+        );
+
+        // 2. End-to-end coordinator lifecycle: init -> post -> read -> status
+        let init_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "init",
+                "goal": "Verify unified swarm tool end-to-end",
+                "use_worktrees": false,
+                "max_workers": 4
+            }),
+        )
+        .await;
+        assert!(init_res.ok, "init failed: {:?}", init_res.error);
+        let swarm_id = init_res.output["swarm_id"]
+            .as_str()
+            .expect("swarm_id string")
+            .to_string();
+        assert_eq!(init_res.output["status"], "active");
+
+        // Spoofed `author` argument must be completely ignored.
+        let post_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "post",
+                "swarm_id": swarm_id,
+                "author": "impersonated_actor",
+                "kind": "post",
+                "body": "Coordinator kickoff message"
+            }),
+        )
+        .await;
+        assert!(post_res.ok, "post failed: {:?}", post_res.error);
+        assert_eq!(post_res.output["author"], "coordinator");
+
+        let read_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "read",
+                "after_seq": 0,
+                "limit": 50
+            }),
+        )
+        .await;
+        assert!(read_res.ok, "read failed: {:?}", read_res.error);
+        let entries = read_res.output["entries"].as_array().unwrap();
+        assert!(entries.len() >= 2);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["body"] == "Coordinator kickoff message" && e["author"] == "coordinator")
+        );
+
+        let status_res = call_tool(&svc.pipeline, "swarm", json!({ "action": "status" })).await;
+        assert!(status_res.ok, "status failed: {:?}", status_res.error);
+        assert_eq!(status_res.output["manifest"]["swarm_id"], swarm_id);
+        assert_eq!(status_res.output["manifest"]["status"], "active");
+        assert!(
+            status_res.output["anchor"]
+                .as_str()
+                .is_some_and(|a| a.contains("<active_swarm"))
+        );
+
+        // 3. Inside a scoped swarm worker, protocol_guard blocks privilege escalation & worktree escapes,
+        //    while workspace tools transparently resolve against the active worktree.
+        let actor_ctx = SwarmActorContext {
+            swarm_id: swarm_id.clone(),
+            actor: "builder_a".to_string(),
+            role: SwarmWorkerRole::Author,
+            read_only: false,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::GitWorktree,
+        };
+        let canon_wt = fs::canonicalize(&wt).unwrap();
+        let pipe_w = Arc::clone(&svc.pipeline);
+        let sid_w = swarm_id.clone();
+
+        scope_swarm_execution(Some(wt.clone()), Some(actor_ctx), async move {
+            // Worker blocked from calling coordinator-only swarm actions.
+            let spawn_blocked = call_tool(
+                &pipe_w,
+                "swarm",
+                json!({
+                    "action": "spawn",
+                    "name": "nested_w",
+                    "role": "author",
+                    "brief": "should be blocked"
+                }),
+            )
+            .await;
+            assert!(!spawn_blocked.ok);
+            assert_eq!(
+                spawn_blocked.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            let merge_blocked = call_tool(
+                &pipe_w,
+                "swarm",
+                json!({
+                    "action": "merge",
+                    "worker": "builder_a"
+                }),
+            )
+            .await;
+            assert!(!merge_blocked.ok);
+            assert_eq!(
+                merge_blocked.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // Even via tool_invoke, swarm.protocol_guard blocks swarm(action="spawn") with blocked_by preserved.
+            let inv_blocked = call_tool(
+                &pipe_w,
+                "tool_invoke",
+                json!({
+                    "name": "swarm",
+                    "arguments": {
+                        "action": "spawn",
+                        "name": "nested_inv",
+                        "role": "author",
+                        "brief": "bypass attempt"
+                    }
+                }),
+            )
+            .await;
+            assert!(!inv_blocked.ok);
+            assert_eq!(
+                inv_blocked.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // hashline_read / write_file / hashline_edit operate strictly inside the active worktree
+            // and block any escape outside worktree_root.
+            let hr_ok = call_tool(&pipe_w, "hashline_read", json!({ "path": "wt_only.txt" })).await;
+            assert!(
+                hr_ok.ok,
+                "hashline_read inside wt failed: {:?}",
+                hr_ok.error
+            );
+            assert!(
+                hr_ok.output["tagged"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("WORKTREE_ONLY_TOKEN"))
+            );
+
+            let hr_escape = call_tool(
+                &pipe_w,
+                "hashline_read",
+                json!({ "path": "../workspace/parent_only.txt" }),
+            )
+            .await;
+            assert!(!hr_escape.ok);
+            assert_eq!(
+                hr_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // Worker blocked from running shell_run outside worktree (cwd="/" or cwd="../../").
+            let shell_root_escape = call_tool(
+                &pipe_w,
+                "shell_run",
+                json!({
+                    "command": "pwd",
+                    "cwd": "/"
+                }),
+            )
+            .await;
+            assert!(!shell_root_escape.ok);
+            assert_eq!(
+                shell_root_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            let shell_rel_escape = call_tool(
+                &pipe_w,
+                "shell_run",
+                json!({
+                    "command": "pwd",
+                    "cwd": "../../"
+                }),
+            )
+            .await;
+            assert!(!shell_rel_escape.ok);
+            assert_eq!(
+                shell_rel_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // Worker shell_run default cwd and relative subdir resolve inside the worktree.
+            let shell_ok = call_tool(&pipe_w, "shell_run", json!({ "command": "pwd" })).await;
+            assert!(
+                shell_ok.ok,
+                "shell_run in worktree failed: {:?}",
+                shell_ok.error
+            );
+            let pwd_out = fs::canonicalize(
+                shell_ok.output["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap();
+            assert_eq!(pwd_out, canon_wt);
+
+            let shell_sub = call_tool(
+                &pipe_w,
+                "shell_run",
+                json!({ "command": "pwd", "cwd": "sub" }),
+            )
+            .await;
+            assert!(
+                shell_sub.ok,
+                "shell_run in sub failed: {:?}",
+                shell_sub.error
+            );
+            let sub_out = fs::canonicalize(
+                shell_sub.output["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim(),
+            )
+            .unwrap();
+            assert_eq!(sub_out, canon_wt.join("sub"));
+
+            // grep_search and glob_find automatically operate on the active worktree and block escapes.
+            let grep_ok = call_tool(
+                &pipe_w,
+                "grep_search",
+                json!({ "pattern": "WORKTREE_ONLY_TOKEN" }),
+            )
+            .await;
+            assert!(grep_ok.ok, "grep_search failed: {:?}", grep_ok.error);
+            assert_eq!(grep_ok.output["count"], 1);
+            assert_eq!(grep_ok.output["matches"][0]["path"], "wt_only.txt");
+
+            let grep_escape = call_tool(
+                &pipe_w,
+                "grep_search",
+                json!({ "pattern": "PARENT_ONLY_TOKEN", "subdir": "../workspace" }),
+            )
+            .await;
+            assert!(!grep_escape.ok);
+            assert_eq!(
+                grep_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            let glob_ok = call_tool(&pipe_w, "glob_find", json!({ "pattern": "*.txt" })).await;
+            assert!(glob_ok.ok, "glob_find failed: {:?}", glob_ok.error);
+            let glob_paths: Vec<&str> = glob_ok.output["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(glob_paths, vec!["wt_only.txt"]);
+
+            let glob_escape = call_tool(
+                &pipe_w,
+                "glob_find",
+                json!({ "pattern": "*.txt", "subdir": "../workspace" }),
+            )
+            .await;
+            assert!(!glob_escape.ok);
+            assert_eq!(
+                glob_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // batch_read blocks worktree escapes cleanly.
+            let batch_escape = call_tool(
+                &pipe_w,
+                "batch_read",
+                json!({ "requests": [{ "path": "../workspace/parent_only.txt" }] }),
+            )
+            .await;
+            assert!(!batch_escape.ok);
+            assert_eq!(
+                batch_escape.blocked_by.as_deref(),
+                Some("swarm.protocol_guard")
+            );
+
+            // Worker board post derives author from task-local context, ignoring spoofed author.
+            let w_post = call_tool(
+                &pipe_w,
+                "swarm",
+                json!({
+                    "action": "post",
+                    "swarm_id": sid_w,
+                    "author": "coordinator",
+                    "kind": "status",
+                    "body": "Worker update from worktree"
+                }),
+            )
+            .await;
+            assert!(w_post.ok, "worker post failed: {:?}", w_post.error);
+            assert_eq!(w_post.output["author"], "builder_a");
+        })
+        .await;
+
+        // 4. Stop swarm cleanly and verify structured snapshot output.
+        let stop_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "stop",
+                "cleanup_worktrees": true
+            }),
+        )
+        .await;
+        assert!(stop_res.ok, "stop failed: {:?}", stop_res.error);
+        assert_eq!(stop_res.output["manifest"]["status"], "stopped");
+
+        root_ctx.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn swarm_tool_errors_cleanly_when_uninitialized_and_merge_never_bypasses_verify() {
+        let tmp = TempDir::new().unwrap();
+        let ws_none = tmp.path().join("no_swarm_ws");
+        fs::create_dir_all(&ws_none).unwrap();
+
+        // 1. When svc.swarm is None, swarm tool returns the exact clean error and no protocol guard is added.
+        let (ctx_none, svc_none) = mount_core_builtins(&ws_none, false, None).await;
+        assert!(
+            !svc_none
+                .pipeline
+                .guard_ids()
+                .iter()
+                .any(|id| id == "swarm.protocol_guard")
+        );
+        let uninit = call_tool(&svc_none.pipeline, "swarm", json!({ "action": "status" })).await;
+        assert!(!uninit.ok);
+        assert!(
+            uninit
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("swarm coordinator is not initialized in this runtime"))
+        );
+        ctx_none.dispose().await.unwrap();
+
+        // 2. With SwarmCoordinator initialized: spawn -> wait -> unverified merge blocked -> verify -> merge succeeds!
+        let ws = tmp.path().join("swarm_ws");
+        fs::create_dir_all(&ws).unwrap();
+        let factory: ProviderFactory = Arc::new(|| {
+            Ok(Arc::new(MockProvider::new(vec![ModelResponse::text_only(
+                "Author completed task cleanly.",
+            )])))
+        });
+        let (ctx, svc) = mount_core_builtins(&ws, true, Some(factory)).await;
+
+        let init_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "init",
+                "goal": "Prove merge never bypasses verification",
+                "use_worktrees": false
+            }),
+        )
+        .await;
+        assert!(init_res.ok, "init failed: {:?}", init_res.error);
+
+        let spawn_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "spawn",
+                "name": "author_one",
+                "role": "author",
+                "brief": "Complete small task"
+            }),
+        )
+        .await;
+        assert!(spawn_res.ok, "spawn failed: {:?}", spawn_res.error);
+
+        let wait_res = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "wait",
+                "names": ["author_one"],
+                "timeout_s": 30.0
+            }),
+        )
+        .await;
+        assert!(wait_res.ok, "wait failed: {:?}", wait_res.error);
+        assert_eq!(
+            wait_res.output["workers"][0]["status"],
+            "finished_unverified"
+        );
+
+        // Even if the caller passes `allow_unverified_override: true`, merge MUST remain blocked!
+        let merge_blocked = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "merge",
+                "worker": "author_one",
+                "allow_unverified_override": true
+            }),
+        )
+        .await;
+        assert!(!merge_blocked.ok);
+        assert!(
+            merge_blocked
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("proof-carrying merge gate blocked"))
+        );
+
+        // Verify from independent verifier context (ignoring spoofed verifier parameter).
+        let verifier_ctx = SwarmActorContext {
+            swarm_id: init_res.output["swarm_id"].as_str().unwrap().to_string(),
+            actor: "verifier_one".to_string(),
+            role: SwarmWorkerRole::Verifier,
+            read_only: true,
+            worktree_root: ws.clone(),
+            isolation: IsolationMode::SharedWorkspaceWithLeases,
+        };
+        let pipe_v = Arc::clone(&svc.pipeline);
+        let verify_res = scope_swarm_execution(Some(ws.clone()), Some(verifier_ctx), async move {
+            call_tool(
+                &pipe_v,
+                "swarm",
+                json!({
+                    "action": "verify",
+                    "worker": "author_one",
+                    "verifier": "spoofed_verifier",
+                    "passed": true,
+                    "notes": "Independent verification passed"
+                }),
+            )
+            .await
+        })
+        .await;
+        assert!(verify_res.ok, "verify failed: {:?}", verify_res.error);
+        assert_eq!(verify_res.output["verified_by"], "verifier_one");
+        assert_eq!(verify_res.output["verified_passed"], true);
+
+        let merge_ok = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "merge",
+                "worker": "author_one"
+            }),
+        )
+        .await;
+        assert!(
+            merge_ok.ok,
+            "merge after verify failed: {:?}",
+            merge_ok.error
+        );
+
+        // Heterogeneous model override spawn records model_override metadata cleanly.
+        let model_spawn = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "spawn",
+                "name": "explorer_alt",
+                "role": "explorer",
+                "brief": "Inspect repository layout",
+                "model": "mock-fast-tier"
+            }),
+        )
+        .await;
+        assert!(
+            model_spawn.ok,
+            "model override spawn failed: {:?}",
+            model_spawn.error
+        );
+        assert_eq!(model_spawn.output["model_override"], "mock-fast-tier");
+
+        let stop_res = call_tool(&svc.pipeline, "swarm", json!({ "action": "stop" })).await;
+        assert!(stop_res.ok);
+        ctx.dispose().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn python_repl_scopes_worktree_cwd_without_clobbering_parent_kernel() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("parent_ws");
+        let wt = tmp.path().join("worker_wt");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+
+        let (ctx, svc) = mount_core_builtins(&ws, true, None).await;
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        let canon_wt = fs::canonicalize(&wt).unwrap();
+
+        let parent_res = call_tool(
+            &svc.pipeline,
+            "python_repl",
+            json!({ "code": "import os; parent_marker = 111; os.path.realpath(os.getcwd())" }),
+        )
+        .await;
+        assert!(
+            parent_res.ok,
+            "parent python_repl failed: {:?}",
+            parent_res.error
+        );
+        assert_eq!(
+            PathBuf::from(parent_res.output["value"].as_str().unwrap_or_default()),
+            canon_ws
+        );
+
+        let actor_ctx = SwarmActorContext {
+            swarm_id: "swarm_py_test".to_string(),
+            actor: "builder_py".to_string(),
+            role: SwarmWorkerRole::Author,
+            read_only: false,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::GitWorktree,
+        };
+        let pipe_w = Arc::clone(&svc.pipeline);
+        let wt_res = scope_swarm_execution(Some(wt.clone()), Some(actor_ctx), async move {
+            call_tool(
+                &pipe_w,
+                "python_repl",
+                json!({
+                    "code": "import os; has_parent = 'parent_marker' in globals(); (os.path.realpath(os.getcwd()), has_parent)"
+                }),
+            )
+            .await
+        })
+        .await;
+        assert!(wt_res.ok, "worktree python_repl failed: {:?}", wt_res.error);
+        assert_eq!(
+            PathBuf::from(wt_res.output["value"][0].as_str().unwrap_or_default()),
+            canon_wt
+        );
+        assert_eq!(wt_res.output["value"][1], false);
+
+        // Parent kernel still has its variable and original cwd untouched.
+        let parent_after = call_tool(
+            &svc.pipeline,
+            "python_repl",
+            json!({ "code": "import os; (os.path.realpath(os.getcwd()), parent_marker)" }),
+        )
+        .await;
+        assert!(parent_after.ok);
+        assert_eq!(
+            PathBuf::from(parent_after.output["value"][0].as_str().unwrap_or_default()),
+            canon_ws
+        );
+        assert_eq!(parent_after.output["value"][1], 111);
+
+        ctx.dispose().await.unwrap();
+        svc.workers.shutdown_all().await.unwrap();
+    }
 }

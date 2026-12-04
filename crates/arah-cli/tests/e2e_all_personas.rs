@@ -3720,7 +3720,7 @@ if (!Array.isArray(gates)) throw new Error('list_gates not array');
 if (!Array.isArray(guards.guards)) throw new Error('list_guards invalid');
 if (typeof diffRes.diff !== 'string') throw new Error('workspace_diff invalid');
 if (!Array.isArray(bundles.bundles)) throw new Error('list_proof_bundles invalid');
-if (!Array.isArray(byos) || byos.length !== 4) throw new Error('byos_status invalid');
+if (!Array.isArray(byos) || byos.length !== 5 || !byos.some((b) => b.kind === 'opencode')) throw new Error('byos_status invalid');
 if (!Array.isArray(models.models)) throw new Error('list_models invalid');
 if (!files.files.includes('hello.rs')) throw new Error('list_files missed hello.rs');
 
@@ -7413,8 +7413,8 @@ async fn v051_iter3_auto_refine_guards_remote_security_and_web_ui_e2e() {
     }
 
     assert!(
-        MCP_APP_HTML.contains("version: '0.5.1'"),
-        "MCP_APP_HTML missing version: '0.5.1'"
+        MCP_APP_HTML.contains("version: '0.5.2'"),
+        "MCP_APP_HTML missing version: '0.5.2'"
     );
 
     // Run `node --check` on BOTH WEB_CONSOLE_JS and MCP_APP_HTML's <script> block when node is available

@@ -303,6 +303,93 @@ impl SessionStore {
         self.append("compaction_summary", "user", summary, None, meta)
     }
 
+    /// Persists a Tape-safe compaction checkpoint AND re-appends the verbatim recent tail
+    /// messages (never splitting an `assistant(tool_calls) -> tool` group and never dropping
+    /// recent work) so future `derive_model_messages()` calls permanently shrink history to
+    /// `[checkpoint_summary, ...recent_tail]` and older pre-compaction turns can never resurrect.
+    pub fn append_compaction_checkpoint_preserving_tail(
+        &mut self,
+        summary: &str,
+        live_drop_uids: &[String],
+        tail_messages: &[ChatMessage],
+    ) -> Result<SessionEntry> {
+        let non_ephemeral: Vec<ChatMessage> = tail_messages
+            .iter()
+            .filter(|m| !m.ephemeral)
+            .cloned()
+            .collect();
+        let sanitized_tail = sanitize_model_messages(non_ephemeral);
+
+        let checkpoint = self.append_compaction_checkpoint(summary, live_drop_uids)?;
+        for msg in sanitized_tail {
+            let mut meta = msg
+                .entry_id
+                .as_deref()
+                .and_then(|eid| self.index.get(eid))
+                .map(|&idx| self.entries[idx].metadata.clone())
+                .unwrap_or_default();
+            meta.remove("is_checkpoint");
+            meta.insert(
+                "compaction_preserved_tail".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            if msg.tool_calls.is_empty() {
+                meta.remove("tool_calls");
+            } else {
+                meta.insert(
+                    "tool_calls".to_string(),
+                    serde_json::to_value(&msg.tool_calls)?,
+                );
+            }
+            match &msg.tool_call_id {
+                Some(id) => {
+                    meta.insert(
+                        "tool_call_id".to_string(),
+                        serde_json::Value::String(id.clone()),
+                    );
+                }
+                None => {
+                    meta.remove("tool_call_id");
+                }
+            }
+            match &msg.tool_name {
+                Some(name) => {
+                    meta.insert(
+                        "tool_name".to_string(),
+                        serde_json::Value::String(name.clone()),
+                    );
+                }
+                None => {
+                    meta.remove("tool_name");
+                }
+            }
+            match &msg.reasoning_content {
+                Some(rc) => {
+                    meta.insert(
+                        "reasoning_content".to_string(),
+                        serde_json::Value::String(rc.clone()),
+                    );
+                }
+                None => {
+                    meta.remove("reasoning_content");
+                }
+            }
+            match &msg.thinking_signature {
+                Some(sig) => {
+                    meta.insert(
+                        "thinking_signature".to_string(),
+                        serde_json::Value::String(sig.clone()),
+                    );
+                }
+                None => {
+                    meta.remove("thinking_signature");
+                }
+            }
+            self.append("message", msg.role, msg.content, None, meta)?;
+        }
+        Ok(checkpoint)
+    }
+
     pub fn head_id(&self) -> Option<&str> {
         self.head_id.as_deref()
     }

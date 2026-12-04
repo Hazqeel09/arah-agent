@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -25,10 +25,12 @@ use tokio::sync::watch;
 
 use arah_config::{LoadOptions, ProviderConfig, load_config, normalize_profile_name};
 use arah_core::{
-    ContextManager, ContinualHarness, LlmProvider, SessionStore, StreamEvent, build_provider,
-    load_saved_credentials_map, probe_all_byos_clis,
+    ContextManager, ContinualHarness, GoalRecord, GoalStatus, GoalStore, LlmProvider, SessionStore,
+    StreamEvent, StreamSink, SwarmBoardEntry, SwarmCoordinator, SwarmEntryKind, SwarmManifest,
+    SwarmStatusSnapshot, build_provider, load_saved_credentials_map, probe_all_byos_clis,
 };
 use arah_remote::RunningDaemon;
+use arah_runtime::{IsolationMode, MergeOutcome, TaskStatus, WorktreeDiffSummary};
 use arah_tape::ProofCarryingBundle;
 use arah_tui::{
     AltScreenGuard, AutocompletePopup, BRAILLE_SPINNER, BannerGroup, CompletionTrigger,
@@ -37,12 +39,13 @@ use arah_tui::{
     OutputInspectorState, ProofTier, ResolvedTheme, SelectItem, SelectorState, SemanticTone,
     SlashCommandEntry, SlashStreamingPolicy, TerminalGuard, ToolCardData, TranscriptOutputLedger,
     UserMessageMeta, build_composer_dock_frame_rich, builtin_slash_commands,
-    emergency_restore_terminal, find_slash_command_suggestion, ghost_arg_hint, is_path_word,
-    normalize_crlf, osc7_cwd, osc8_hyperlink, osc9_4_progress, osc52_clipboard_text,
-    osc7501_program_status, render_compact_header, render_context_bar, render_markdown,
-    render_refinement_card, render_thinking_block, render_tool_card_compressed,
-    render_unified_diff, render_user_message_card, run_inline_selector, streaming_policy_for,
-    terminal_size_clamped, truncate_to_width, user_message_will_fold,
+    emergency_restore_terminal, find_slash_command_suggestion, format_duration_compact,
+    ghost_arg_hint, is_path_word, normalize_crlf, osc7_cwd, osc8_hyperlink, osc9_4_progress,
+    osc52_clipboard_text, osc7501_program_status, render_compact_header, render_context_bar,
+    render_markdown, render_refinement_card, render_thinking_block, render_thinking_summary_line,
+    render_tool_card_compressed, render_unified_diff, render_user_message_card,
+    run_inline_selector, streaming_policy_for, terminal_size_clamped, truncate_to_width,
+    user_message_will_fold,
 };
 use arah_types::{
     ToolCallRequest, format_stored_tool_text_for_display, format_tool_output_for_display,
@@ -314,7 +317,54 @@ pub async fn run_standalone_login_tui_in(
     Ok(())
 }
 
-/// In-memory cached TUI chrome snapshot — guarantees ZERO disk, JSON, SHA-256, or SQLite I/O
+/// Formats a token count cleanly (`1_048_576` -> `1M`, `128_000` -> `128k`, `12_400` -> `12.4k`).
+fn format_tokens_compact(tokens: usize) -> String {
+    if tokens >= 999_500 {
+        if tokens == 1_000_000 || tokens == 1_048_576 {
+            "1M".to_string()
+        } else {
+            let m = tokens as f64 / 1_000_000.0;
+            if (m - m.round()).abs() < 0.05 {
+                format!("{}M", m.round() as usize)
+            } else {
+                format!("{m:.1}M")
+            }
+        }
+    } else if tokens >= 100_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 10_000 {
+        let k = tokens as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}k", k.round() as usize)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        format!("{k:.1}k")
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn read_goal_record(app: &ArahAgentApp) -> Option<GoalRecord> {
+    app.goal_store
+        .read()
+        .ok()
+        .and_then(|g| g.current().cloned())
+}
+
+struct StreamSinkGuard {
+    app: Arc<ArahAgentApp>,
+}
+
+impl Drop for StreamSinkGuard {
+    fn drop(&mut self) {
+        self.app.sync_stream_sinks(None);
+    }
+}
+
+/// In-memory cached TUI chrome snapshot: guarantees ZERO disk, JSON, SHA-256, or SQLite I/O
 /// inside the 120ms interactive paint & keystroke loop!
 struct ChromeSnapshot {
     provider: ProviderConfig,
@@ -323,6 +373,8 @@ struct ChromeSnapshot {
     proof_tier: ProofTier,
     pending_gates: usize,
     top_pending_gate: Option<(String, String)>,
+    goal_record: Option<GoalRecord>,
+    active_swarm: bool,
     refreshed_at: Instant,
 }
 
@@ -341,6 +393,8 @@ impl ChromeSnapshot {
         let open: Vec<_> = gates.into_iter().filter(|g| g.winner.is_none()).collect();
         let pending_gates = open.len();
         let top_pending_gate = open.first().map(|g| (g.gate_id.clone(), g.prompt.clone()));
+        let goal_record = read_goal_record(app);
+        let active_swarm = app.swarm.render_active_swarm_anchor().is_some();
         Self {
             provider,
             provider_ready,
@@ -348,6 +402,8 @@ impl ChromeSnapshot {
             proof_tier,
             pending_gates,
             top_pending_gate,
+            goal_record,
+            active_swarm,
             refreshed_at: Instant::now(),
         }
     }
@@ -867,14 +923,19 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
                 if let Some(rc) = &msg.reasoning_content
                     && !rc.trim().is_empty()
                 {
+                    let line_count = rc.lines().filter(|l| !l.trim().is_empty()).count().max(1);
                     ctx.output_ledger.push(
                         InspectableKind::Thinking,
                         "Thinking trace",
                         "resumed",
-                        format!("{} lines", rc.lines().count()),
+                        format!("{line_count} lines"),
                         rc.clone(),
                         ts_str.clone(),
                     );
+                    let summary = render_thinking_summary_line(ctx.theme, line_count, ctx.width);
+                    if !summary.is_empty() {
+                        ctx.dock.commit_above(ctx.stdout, &summary)?;
+                    }
                 }
                 if !msg.content.trim().is_empty() {
                     *ctx.last_assistant_response = msg.content.clone();
@@ -1397,6 +1458,18 @@ fn format_hotkeys_block(
     hk
 }
 
+fn slash_command_help_description(cmd: &SlashCommandEntry) -> &str {
+    match cmd.name.as_str() {
+        "login" => {
+            "Connect subscription (Antigravity/Codex/Kimi/Claude/OpenCode sub:opencode via opencode acp), OpenRouter PKCE, or API key"
+        }
+        "mcp-setup" => {
+            "Install arah-agent MCP bridge + Arah skill into Antigravity, Claude, Codex, Kimi, or OpenCode"
+        }
+        _ => cmd.description.as_str(),
+    }
+}
+
 fn format_help_block(
     theme: &ResolvedTheme,
     slash_commands: &[SlashCommandEntry],
@@ -1424,14 +1497,14 @@ fn format_help_block(
             help.push_str(&format!(
                 "    {}  {}\n",
                 theme.paint(&theme.accent_sgr, &format!("{sig:<34}")),
-                theme.muted(&cmd.description)
+                theme.muted(slash_command_help_description(cmd))
             ));
         }
     }
     help.push_str(&format!(
         "\n  {}\n",
         theme.dim(&format!(
-            "Shortcuts: / commands · @ files · $ skills · # tape · Ctrl+O inspect · Alt+O detail · Shift+Tab effort · Ctrl+S stash · /hotkeys · {newline_hint}"
+            "Shortcuts: / commands · @ files · $ skills · # tape · Ctrl+O inspect (f filter) · Alt+O detail · Shift+Tab effort · Ctrl+S stash · /hotkeys · {newline_hint}"
         ))
     ));
     help
@@ -1478,21 +1551,19 @@ fn format_context_block(
         .read()
         .map(|t| t.live_drop_uids())
         .unwrap_or_default();
+    let ctx_window = app.active_context_window();
     let cm = ContextManager::new(
         "arah-agent context inspection",
-        app.config.loop_cfg.context_token_budget,
+        ctx_window,
         app.config.loop_cfg.compaction_trigger_ratio,
     );
     let built = cm.build_context(&hist, None, &live_uids);
-    let bar = render_context_bar(
-        built.estimated_tokens,
-        app.config.loop_cfg.context_token_budget,
-        12,
-    );
+    let bar = render_context_bar(built.estimated_tokens, ctx_window, 12);
     let mut out = format!("\n  {}\n", theme.bold("Context Window Breakdown"));
     out.push_str(&format!(
         "  ├── Budget:   {bar} ({} / {} est tokens)\n",
-        built.estimated_tokens, app.config.loop_cfg.context_token_budget
+        format_tokens_compact(built.estimated_tokens),
+        format_tokens_compact(ctx_window)
     ));
     out.push_str(&format!(
         "  ├── Messages: {} active branch entries ({} tool obs masked)\n",
@@ -1587,6 +1658,50 @@ fn push_deferred_stream_event(deferred: &mut Vec<StreamEvent>, ev: StreamEvent) 
                 });
             }
         }
+        StreamEvent::SubagentProgress {
+            subagent_id,
+            role,
+            state,
+            turn,
+            active_tool,
+            elapsed_ms,
+            guard_blocks,
+        } => {
+            if state == "running"
+                && let Some(existing) = deferred.iter_mut().rev().find(|prev| {
+                    matches!(
+                        prev,
+                        StreamEvent::SubagentProgress {
+                            subagent_id: pid,
+                            state: pst,
+                            ..
+                        } if pid == &subagent_id && pst == "running"
+                    )
+                })
+            {
+                *existing = StreamEvent::SubagentProgress {
+                    subagent_id,
+                    role,
+                    state,
+                    turn,
+                    active_tool,
+                    elapsed_ms,
+                    guard_blocks,
+                };
+                return;
+            }
+            if deferred.len() < MAX_DEFERRED_EVENTS {
+                deferred.push(StreamEvent::SubagentProgress {
+                    subagent_id,
+                    role,
+                    state,
+                    turn,
+                    active_tool,
+                    elapsed_ms,
+                    guard_blocks,
+                });
+            }
+        }
         other => {
             if deferred.len() < MAX_DEFERRED_EVENTS {
                 deferred.push(other);
@@ -1595,8 +1710,19 @@ fn push_deferred_stream_event(deferred: &mut Vec<StreamEvent>, ev: StreamEvent) 
     }
 }
 
+#[derive(Debug, Clone)]
+struct LiveSubagentStatus {
+    role: String,
+    state: String,
+    turn: usize,
+    active_tool: Option<String>,
+    elapsed_ms: u64,
+    guard_blocks: usize,
+}
+
 #[derive(Default)]
 struct StreamTurnState {
+    current_turn: usize,
     thinking_buf: String,
     active_tool: Option<(String, String)>,
     tool_args_map: HashMap<String, String>,
@@ -1607,6 +1733,57 @@ struct StreamTurnState {
     committed_any_stream_lines: bool,
     committed_tool_cards: usize,
     committed_inline_diffs: usize,
+    subagent_live: BTreeMap<String, LiveSubagentStatus>,
+    subagent_last_milestone: HashMap<String, String>,
+    last_subagent_id: Option<String>,
+    goal_banner: Option<String>,
+    last_goal_round: usize,
+    swarm_banner: Option<String>,
+    last_compacted_tokens: Option<usize>,
+}
+
+impl StreamTurnState {
+    fn active_subagent_banner(&self) -> Option<(String, bool)> {
+        let running: Vec<(&String, &LiveSubagentStatus)> = self
+            .subagent_live
+            .iter()
+            .filter(|(_, s)| s.state == "running")
+            .collect();
+        if running.is_empty() {
+            return None;
+        }
+        let (_, lead) = self
+            .last_subagent_id
+            .as_ref()
+            .and_then(|id| running.iter().find(|(k, _)| *k == id))
+            .copied()
+            .unwrap_or(running[0]);
+        let total_guard_blocks: usize = running.iter().map(|(_, s)| s.guard_blocks).sum();
+        let dur = format_duration_compact(lead.elapsed_ms);
+        let mut line = if let Some(ref tool) = lead.active_tool {
+            format!(
+                "subagent {} · turn {} · {} · {dur}",
+                lead.role, lead.turn, tool
+            )
+        } else if lead.turn > 0 {
+            format!(
+                "subagent {} · {} · turn {} · {dur}",
+                lead.role, lead.state, lead.turn
+            )
+        } else {
+            format!("subagent {} · {} · {dur}", lead.role, lead.state)
+        };
+        if running.len() > 1 {
+            line.push_str(&format!(" (+{} running)", running.len() - 1));
+        }
+        if total_guard_blocks > 0 {
+            line.push_str(&format!(
+                " · {total_guard_blocks} guard block{}",
+                if total_guard_blocks == 1 { "" } else { "s" }
+            ));
+        }
+        Some((line, total_guard_blocks > 0))
+    }
 }
 
 struct StreamRenderCtx<'a> {
@@ -1616,6 +1793,78 @@ struct StreamRenderCtx<'a> {
     width: usize,
     output_ledger: &'a mut TranscriptOutputLedger,
     last_diff_text: &'a mut String,
+    goal_store: Option<&'a Arc<RwLock<GoalStore>>>,
+    swarm: Option<&'a Arc<SwarmCoordinator>>,
+}
+
+/// Immediately flushes `thinking_buf` into `output_ledger` (as `InspectableKind::Thinking`)
+/// and commits a quiet chronological summary line (or expanded excerpt in `DetailLevel::Expanded`)
+/// BEFORE any streaming text or tool card so reasoning NEVER splits a final response.
+fn flush_thinking_buf(st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>, emit_visual: bool) {
+    if st.thinking_buf.is_empty() {
+        return;
+    }
+    let raw = std::mem::take(&mut st.thinking_buf);
+    if raw.trim().is_empty() {
+        return;
+    }
+    let line_count = raw.lines().filter(|l| !l.trim().is_empty()).count().max(1);
+    let char_count = raw.chars().count();
+    let title = if st.current_turn > 0 {
+        format!("Thinking (turn {})", st.current_turn)
+    } else {
+        "Thinking trace".to_string()
+    };
+    ctx.output_ledger.push(
+        InspectableKind::Thinking,
+        title,
+        format!("{line_count} lines"),
+        format!("{char_count} chars"),
+        raw.clone(),
+        current_hhmm(),
+    );
+    if emit_visual {
+        match ctx.detail_level {
+            DetailLevel::Expanded => {
+                let blk = render_thinking_block(ctx.theme, &raw, 24, ctx.width);
+                if !blk.is_empty() {
+                    push_commit_chunk(ctx.pending_commit, &blk);
+                }
+            }
+            DetailLevel::Compact | DetailLevel::Details => {
+                let summary = render_thinking_summary_line(ctx.theme, line_count, ctx.width);
+                if !summary.is_empty() {
+                    push_commit_chunk(ctx.pending_commit, &summary);
+                }
+            }
+        }
+    }
+}
+
+/// Flushes any buffered Markdown table/fence block and partial trailing line together through
+/// `render_markdown` so column widths, alignment, and inline spans render identically during
+/// streaming and after completion.
+fn flush_markdown_buffers(st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>) {
+    let rem_line = std::mem::take(&mut st.live_line_buf);
+    let rem_line_clean = rem_line.trim_end_matches('\r');
+    if !rem_line_clean.trim().is_empty() {
+        if !st.block_buf.is_empty() && !st.block_buf.ends_with('\n') {
+            st.block_buf.push('\n');
+        }
+        st.block_buf.push_str(rem_line_clean);
+    }
+    st.in_fence = false;
+    st.in_table = false;
+    if !st.block_buf.trim().is_empty() {
+        let rem = std::mem::take(&mut st.block_buf);
+        push_commit_chunk(
+            ctx.pending_commit,
+            &render_markdown(ctx.theme, &rem, ctx.width),
+        );
+        st.committed_any_stream_lines = true;
+    } else {
+        st.block_buf.clear();
+    }
 }
 
 fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>) {
@@ -1623,16 +1872,12 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
     match ev {
         StreamEvent::TurnStart { turn } => {
             if turn > 1 {
-                if !st.live_line_buf.trim().is_empty() {
-                    st.block_buf
-                        .push_str(&std::mem::take(&mut st.live_line_buf));
-                }
-                if !st.block_buf.trim().is_empty() {
-                    let rem = std::mem::take(&mut st.block_buf);
-                    push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &rem, w));
-                }
+                flush_markdown_buffers(st, ctx);
+                flush_thinking_buf(st, ctx, true);
                 st.committed_any_stream_lines = false;
             }
+            st.current_turn = turn;
+            st.thinking_buf.clear();
             st.live_line_buf.clear();
             st.block_buf.clear();
             st.in_fence = false;
@@ -1643,9 +1888,12 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             st.thinking_buf.push_str(&t);
         }
         StreamEvent::TextDelta(t) => {
+            if !t.is_empty() && !st.thinking_buf.is_empty() {
+                flush_thinking_buf(st, ctx, true);
+            }
             st.live_line_buf.push_str(&t);
             while let Some(nl) = st.live_line_buf.find('\n') {
-                let settled_line = st.live_line_buf[..nl].to_string();
+                let settled_line = st.live_line_buf[..nl].trim_end_matches('\r').to_string();
                 st.live_line_buf.drain(..=nl);
                 let trimmed_l = settled_line.trim_start();
                 if trimmed_l.starts_with("```") {
@@ -1672,7 +1920,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                     st.block_buf.push('\n');
                     continue;
                 }
-                if trimmed_l.starts_with('|') && trimmed_l.contains('|') {
+                if trimmed_l.starts_with('|') {
                     st.in_table = true;
                     st.block_buf.push_str(&settled_line);
                     st.block_buf.push('\n');
@@ -1682,6 +1930,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                     let tbl = std::mem::take(&mut st.block_buf);
                     st.in_table = false;
                     push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &tbl, w));
+                    st.committed_any_stream_lines = true;
                 }
                 let rendered = render_markdown(ctx.theme, &settled_line, w)
                     .trim_end_matches('\n')
@@ -1701,18 +1950,10 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             name,
             args_preview,
         } => {
-            if !st.block_buf.is_empty() {
-                let blk = std::mem::take(&mut st.block_buf);
-                st.in_fence = false;
-                st.in_table = false;
-                push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &blk, w));
-                st.committed_any_stream_lines = true;
+            if !st.thinking_buf.is_empty() {
+                flush_thinking_buf(st, ctx, true);
             }
-            if !st.live_line_buf.trim().is_empty() {
-                let rem = std::mem::take(&mut st.live_line_buf);
-                push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &rem, w));
-                st.committed_any_stream_lines = true;
-            }
+            flush_markdown_buffers(st, ctx);
             if !args_preview.trim().is_empty() {
                 st.tool_args_map.insert(call_id, args_preview.clone());
             }
@@ -1762,12 +2003,13 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                 }
                 _ => best_output.to_string(),
             };
+            let dur = format_duration_compact(elapsed_ms);
             let status_meta = if let Some(ref g) = blocked_by {
-                format!("blocked:{g} · {elapsed_ms}ms")
+                format!("blocked:{g} · {dur}")
             } else if ok {
-                format!("ok · {elapsed_ms}ms · {effective_lines} lines")
+                format!("ok · {dur} · {effective_lines} lines")
             } else {
-                format!("failed · {elapsed_ms}ms · {effective_lines} lines")
+                format!("failed · {dur} · {effective_lines} lines")
             };
             ctx.output_ledger.push(
                 InspectableKind::Tool,
@@ -1815,6 +2057,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             revision_id,
             details,
         } => {
+            flush_markdown_buffers(st, ctx);
             let title = if max_passes > 0 && pass > 0 {
                 format!("Auto-refine ({phase} {pass}/{max_passes})")
             } else {
@@ -1858,6 +2101,218 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                 w,
             );
             push_commit_chunk(ctx.pending_commit, &card);
+        }
+        StreamEvent::SubagentProgress {
+            subagent_id,
+            role,
+            state,
+            turn,
+            active_tool,
+            elapsed_ms,
+            guard_blocks,
+        } => {
+            let state_lc = state.trim().to_ascii_lowercase();
+            st.last_subagent_id = Some(subagent_id.clone());
+            if state_lc == "running" {
+                st.subagent_live.insert(
+                    subagent_id.clone(),
+                    LiveSubagentStatus {
+                        role: role.clone(),
+                        state: state_lc.clone(),
+                        turn,
+                        active_tool,
+                        elapsed_ms,
+                        guard_blocks,
+                    },
+                );
+            } else {
+                st.subagent_live.remove(&subagent_id);
+            }
+
+            let prev_milestone = st.subagent_last_milestone.get(&subagent_id).cloned();
+            let dur = format_duration_compact(elapsed_ms);
+            let guard_note = if guard_blocks > 0 {
+                format!(
+                    " · {guard_blocks} guard block{}",
+                    if guard_blocks == 1 { "" } else { "s" }
+                )
+            } else {
+                String::new()
+            };
+            let short_id: String = subagent_id.chars().take(12).collect();
+            if state_lc == "running" && prev_milestone.is_none() {
+                st.subagent_last_milestone
+                    .insert(subagent_id, "running".to_string());
+                push_commit_chunk(
+                    ctx.pending_commit,
+                    &format!(
+                        "  {} {}",
+                        ctx.theme.accent("▸"),
+                        ctx.theme
+                            .muted(&format!("subagent {role} ({short_id}) started"))
+                    ),
+                );
+            } else if state_lc != "running" && prev_milestone.as_deref() != Some(state_lc.as_str())
+            {
+                st.subagent_last_milestone
+                    .insert(subagent_id, state_lc.clone());
+                let line = match state_lc.as_str() {
+                    "completed" => format!(
+                        "  {} {}",
+                        ctx.theme.ok("✓"),
+                        ctx.theme.muted(&format!(
+                            "subagent {role} completed · {turn} turn(s) · {dur}{guard_note}"
+                        ))
+                    ),
+                    "cancelled" => format!(
+                        "  {} {}",
+                        ctx.theme.warn("!"),
+                        ctx.theme
+                            .muted(&format!("subagent {role} cancelled · {dur}{guard_note}"))
+                    ),
+                    other => format!(
+                        "  {} {}",
+                        ctx.theme.error("✗"),
+                        ctx.theme.muted(&format!(
+                            "subagent {role} {other} · {turn} turn(s) · {dur}{guard_note}"
+                        ))
+                    ),
+                };
+                push_commit_chunk(ctx.pending_commit, &line);
+            }
+        }
+        StreamEvent::GoalProgress {
+            round,
+            max_rounds,
+            status,
+            summary,
+        } => {
+            let criteria_counts = ctx.goal_store.and_then(|gs| {
+                gs.read().ok().and_then(|g| {
+                    g.current().map(|rec| {
+                        let done = rec.checklist.iter().filter(|c| c.done).count();
+                        (done, rec.checklist.len())
+                    })
+                })
+            });
+            let criteria_tag = match criteria_counts {
+                Some((done, total)) if total > 0 => format!(" ({done}/{total})"),
+                _ => String::new(),
+            };
+            st.goal_banner = Some(format!(
+                "goal {round}/{max_rounds} · {status}{criteria_tag}"
+            ));
+            let is_terminal = !status.eq_ignore_ascii_case("continuing");
+            if round > st.last_goal_round || is_terminal {
+                flush_markdown_buffers(st, ctx);
+                flush_thinking_buf(st, ctx, true);
+                st.last_goal_round = round;
+                let divider_label =
+                    format!("goal round {round}/{max_rounds} · {status}{criteria_tag}");
+                let divider_tone = if status.eq_ignore_ascii_case("stalled")
+                    || status.eq_ignore_ascii_case("max_rounds")
+                    || status.eq_ignore_ascii_case("blocked")
+                {
+                    ctx.theme.warn(&divider_label)
+                } else if status.eq_ignore_ascii_case("completed") {
+                    ctx.theme.ok(&divider_label)
+                } else {
+                    ctx.theme.accent(&divider_label)
+                };
+                let mut block = format!(
+                    "  {} {divider_tone} {}",
+                    ctx.theme.dim("──"),
+                    ctx.theme.dim("──")
+                );
+                if is_terminal && !summary.trim().is_empty() {
+                    block.push_str(&format!(
+                        "\n  {} {}",
+                        ctx.theme.dim("·"),
+                        ctx.theme
+                            .muted(&truncate_to_width(summary.trim(), w.saturating_sub(6)))
+                    ));
+                }
+                push_commit_chunk(ctx.pending_commit, &block);
+            }
+        }
+        StreamEvent::Compaction {
+            before_tokens,
+            after_tokens,
+            summary_preview: _,
+        } => {
+            flush_markdown_buffers(st, ctx);
+            st.last_compacted_tokens = Some(after_tokens);
+            let before_s = format_tokens_compact(before_tokens);
+            let after_s = format_tokens_compact(after_tokens);
+            push_commit_chunk(
+                ctx.pending_commit,
+                &format!(
+                    "  {} {}",
+                    ctx.theme.dim("·"),
+                    ctx.theme.dim(&format!(
+                        "compacted context {before_s} -> {after_s} (checkpoint persisted)"
+                    ))
+                ),
+            );
+        }
+        StreamEvent::SwarmUpdate {
+            swarm_id,
+            kind,
+            actor,
+            summary,
+        } => {
+            let short_sum = truncate_to_width(&summary, 52);
+            st.swarm_banner = Some(format!("swarm · {actor} · {kind}: {short_sum}"));
+
+            let mut ledger_body = format!(
+                "[SWARM] {swarm_id}\n· actor: {actor}\n· event: {kind}\n· summary: {summary}\n"
+            );
+            if let Some(anchor) = ctx.swarm.and_then(|sw| sw.render_active_swarm_anchor()) {
+                ledger_body.push_str("\n[BOARD]\n");
+                ledger_body.push_str(&anchor);
+                ledger_body.push('\n');
+            }
+            ctx.output_ledger.push(
+                InspectableKind::Swarm,
+                format!("Swarm {actor} ({kind})"),
+                swarm_id,
+                format!("{actor} · {kind}"),
+                ledger_body,
+                current_hhmm(),
+            );
+
+            let kind_lc = kind.trim().to_ascii_lowercase();
+            let line_opt = match kind_lc.as_str() {
+                "merge_conflict" | "watchdog_escalation" | "escalation" => Some(format!(
+                    "  {} {}",
+                    ctx.theme.warn("!"),
+                    ctx.theme.warn(&format!(
+                        "swarm {actor} · {kind}: {}",
+                        truncate_to_width(&summary, w.saturating_sub(24))
+                    ))
+                )),
+                "merged" | "verification_receipt" => Some(format!(
+                    "  {} {}",
+                    ctx.theme.ok("✓"),
+                    ctx.theme.muted(&format!(
+                        "swarm {actor} · {kind}: {}",
+                        truncate_to_width(&summary, w.saturating_sub(24))
+                    ))
+                )),
+                "init" | "worker_spawned" | "worker_finished" | "stopped" | "decision"
+                | "merged_no_changes" => Some(format!(
+                    "  {} {}",
+                    ctx.theme.accent("◈"),
+                    ctx.theme.muted(&format!(
+                        "swarm {actor} · {kind}: {}",
+                        truncate_to_width(&summary, w.saturating_sub(24))
+                    ))
+                )),
+                _ => None,
+            };
+            if let Some(line) = line_opt {
+                push_commit_chunk(ctx.pending_commit, &line);
+            }
         }
     }
 }
@@ -1991,6 +2446,9 @@ fn run_output_inspector_overlay<W: Write>(
                                 inspector.scroll_bottom(viewport_rows, total_rows);
                             }
                             (KeyCode::Char('w'), KeyModifiers::NONE) => inspector.toggle_wrap(),
+                            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                                inspector.cycle_kind_filter(ledger);
+                            }
                             (KeyCode::Char('/'), KeyModifiers::NONE) => inspector.start_search(),
                             (KeyCode::Char('n'), KeyModifiers::NONE) => {
                                 inspector.next_match(viewport_rows);
@@ -2035,13 +2493,1123 @@ fn run_output_inspector_overlay<W: Write>(
     loop_res
 }
 
+struct KickoffTurn {
+    display_text: String,
+    model_prompt: String,
+    badge: Option<String>,
+    goal_override: Option<String>,
+}
+
+fn format_goal_status_tui(theme: &ResolvedTheme, rec: Option<&GoalRecord>) -> String {
+    let Some(rec) = rec else {
+        return format!(
+            "  {} No active goal. Run `/goal <objective>` to start a durable autonomous goal.",
+            theme.muted("·")
+        );
+    };
+    let status_badge = match rec.status {
+        GoalStatus::Active => theme.accent("active"),
+        GoalStatus::Paused => theme.warn("paused"),
+        GoalStatus::Completed => theme.ok("completed"),
+        GoalStatus::Blocked => theme.error("blocked"),
+    };
+    let mut out = format!(
+        "\n  {}  [{}]  ({}/{} rounds)\n",
+        theme.bold("Durable Goal"),
+        status_badge,
+        rec.rounds_used,
+        rec.max_rounds
+    );
+    out.push_str(&format!("  ├── ID:        {}\n", theme.dim(&rec.id)));
+    out.push_str(&format!("  ├── Objective: {}\n", rec.objective));
+    if !rec.checklist.is_empty() {
+        let done_cnt = rec.checklist.iter().filter(|c| c.done).count();
+        out.push_str(&format!(
+            "  ├── Criteria ({done_cnt}/{}):\n",
+            rec.checklist.len()
+        ));
+        for item in &rec.checklist {
+            let mark = if item.done {
+                theme.ok("[x]")
+            } else {
+                theme.muted("[ ]")
+            };
+            if let Some(ev) = item.evidence.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!(
+                    "  │   {mark} {}: {} {}\n",
+                    theme.accent(&item.id),
+                    item.description,
+                    theme.dim(&format!("({})", truncate_to_width(ev, 48)))
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  │   {mark} {}: {}\n",
+                    theme.accent(&item.id),
+                    item.description
+                ));
+            }
+        }
+    }
+    if let Some(sum) = rec
+        .completion_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str(&format!("  ├── Summary:   {}\n", theme.ok(sum)));
+    }
+    if let Some(reason) = rec
+        .blocker_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str(&format!("  ├── Blocker:   {}\n", theme.error(reason)));
+    }
+    out.push_str(&format!(
+        "  └── Controls:  {}\n",
+        theme.dim("/goal status · /goal pause · /goal resume · /goal clear")
+    ));
+    out
+}
+
+fn handle_goal_tui<W: Write>(
+    app: &ArahAgentApp,
+    stdout: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    raw_args: &str,
+    allow_kickoff: bool,
+) -> Result<Option<KickoffTurn>> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        let rec = read_goal_record(app);
+        dock.commit_above(stdout, &format_goal_status_tui(theme, rec.as_ref()))?;
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("pause") {
+        let res = app
+            .goal_store
+            .write()
+            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+            .and_then(|mut g| g.pause().map_err(anyhow::Error::from));
+        match res {
+            Ok(Some(rec)) => {
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} Goal paused ({}/{} rounds): {} (run `/goal resume` to continue)",
+                        theme.ok("✓"),
+                        rec.rounds_used,
+                        rec.max_rounds,
+                        truncate_to_width(&rec.objective, 56)
+                    ),
+                )?;
+            }
+            Ok(None) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} No active goal to pause.", theme.muted("·")),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Goal pause error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("clear") {
+        let res = app
+            .goal_store
+            .write()
+            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+            .and_then(|mut g| g.clear().map_err(anyhow::Error::from));
+        match res {
+            Ok(()) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Cleared durable goal.", theme.ok("✓")),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Goal clear error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("resume") {
+        let res = app
+            .goal_store
+            .write()
+            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+            .and_then(|mut g| {
+                let resumed = g.resume().map_err(anyhow::Error::from)?;
+                let brief = g.render_goal_brief().unwrap_or_default();
+                Ok((resumed, brief))
+            });
+        match res {
+            Ok((Some(rec), brief)) => {
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} Resumed durable goal ({} · round {}/{}): {}",
+                        theme.ok("✓"),
+                        theme.dim(&rec.id),
+                        rec.rounds_used,
+                        rec.max_rounds,
+                        rec.objective
+                    ),
+                )?;
+                if allow_kickoff {
+                    let model_prompt = format!(
+                        "Resume and continue the active durable goal from its saved checkpoint. Inspect current workspace state first, complete all remaining work and criteria, and call `goal(action=\"complete\", summary=...)` only once verified.\n\n{brief}"
+                    );
+                    return Ok(Some(KickoffTurn {
+                        display_text: format!("Resume goal: {}", rec.objective),
+                        model_prompt,
+                        badge: Some("goal resume".to_string()),
+                        goal_override: Some(rec.objective),
+                    }));
+                }
+            }
+            Ok((None, _)) => {
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} No saved goal to resume. Start one with `/goal <objective>`.",
+                        theme.muted("·")
+                    ),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Goal resume error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+
+    let max_rounds = app.config.loop_cfg.goal_max_rounds;
+    let res = app
+        .goal_store
+        .write()
+        .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+        .and_then(|mut g| {
+            g.set_objective(trimmed, max_rounds)
+                .map_err(anyhow::Error::from)
+        });
+    match res {
+        Ok(rec) => {
+            dock.commit_above(
+                stdout,
+                &format!(
+                    "  {} Durable goal started ({} · max {} rounds): {}",
+                    theme.ok("✓"),
+                    theme.dim(&rec.id),
+                    rec.max_rounds,
+                    rec.objective
+                ),
+            )?;
+            if allow_kickoff {
+                let model_prompt = format!(
+                    "Pursue and complete this durable goal thoroughly. Break down concrete acceptance criteria with `goal(action=\"set_checklist\", ...)`, execute and verify every requirement with real tool receipts, and call `goal(action=\"complete\", summary=...)` once fully verified.\n\nObjective: {}",
+                    rec.objective
+                );
+                return Ok(Some(KickoffTurn {
+                    display_text: rec.objective.clone(),
+                    model_prompt,
+                    badge: Some("goal".to_string()),
+                    goal_override: Some(rec.objective),
+                }));
+            }
+        }
+        Err(e) => {
+            dock.commit_above(
+                stdout,
+                &format!("  {} Failed setting goal: {e}", theme.error("✗")),
+            )?;
+        }
+    }
+    Ok(None)
+}
+
+fn swarm_isolation_label(manifest: &SwarmManifest) -> &'static str {
+    if manifest.use_worktrees && manifest.base_snapshot.is_some() {
+        "git_worktree"
+    } else if manifest.use_worktrees {
+        "shared_workspace_with_leases (non-git)"
+    } else {
+        "shared_workspace_with_leases"
+    }
+}
+
+fn format_swarm_status_tui(theme: &ResolvedTheme, snap: &SwarmStatusSnapshot) -> String {
+    let m = &snap.manifest;
+    let st_badge = match m.status.as_str() {
+        "active" => theme.ok("active"),
+        "stopped" => theme.dim("stopped"),
+        other => theme.warn(other),
+    };
+    let budget = if snap.max_cost_usd > 0.0 {
+        format!("${:.4} / ${:.4}", snap.spent_cost_usd, snap.max_cost_usd)
+    } else {
+        format!("${:.4} (unlimited)", snap.spent_cost_usd)
+    };
+    let mut out = format!(
+        "\n  {}  {}  [{}]\n",
+        theme.bold("Swarm"),
+        theme.accent(&m.swarm_id),
+        st_badge
+    );
+    out.push_str(&format!("  ├── Goal:      {}\n", m.goal));
+    out.push_str(&format!(
+        "  ├── Isolation: {} · max {} workers · {} active leases\n",
+        swarm_isolation_label(m),
+        m.max_workers,
+        snap.active_leases.len()
+    ));
+    out.push_str(&format!(
+        "  ├── Budget:    {budget} · {} running · {} unverified\n",
+        snap.active_worker_count, snap.pending_unverified_count
+    ));
+    if m.workers.is_empty() {
+        out.push_str(&format!(
+            "  └── Workers:   {}\n",
+            theme.muted("none spawned yet")
+        ));
+    } else {
+        out.push_str(&format!("  ├── Workers ({}):\n", m.workers.len()));
+        for w in m.workers.values() {
+            let files_n = w.receipt.as_ref().map_or(0, |r| r.files_changed.len());
+            let delta = w
+                .receipt
+                .as_ref()
+                .filter(|r| r.insertions > 0 || r.deletions > 0)
+                .map(|r| format!(" (+{}/-{})", r.insertions, r.deletions))
+                .unwrap_or_default();
+            let v_badge = if w.verified {
+                theme.ok("✓ verified")
+            } else if w.status == TaskStatus::FinishedUnverified {
+                theme.warn("◌ unverified")
+            } else if w.role.is_read_only() {
+                theme.dim("read-only")
+            } else {
+                theme.muted(w.status.as_str())
+            };
+            out.push_str(&format!(
+                "  │   · {:<16} [{}] {} · {files_n} file(s){delta} · {v_badge}\n",
+                theme.accent(&w.name),
+                w.role.as_str(),
+                theme.dim(w.status.as_str()),
+            ));
+        }
+        out.push_str(&format!(
+            "  └── Inspect:   {}\n",
+            theme.dim("(Ctrl+O for full swarm board, receipts & diffs)")
+        ));
+    }
+    out
+}
+
+fn format_swarm_status_inspector(snap: &SwarmStatusSnapshot) -> String {
+    let m = &snap.manifest;
+    let budget = if snap.max_cost_usd > 0.0 {
+        format!("${:.4} / ${:.4}", snap.spent_cost_usd, snap.max_cost_usd)
+    } else {
+        format!("${:.4} (unlimited)", snap.spent_cost_usd)
+    };
+    let mut out = format!(
+        "[SWARM] {}\n· status: {}\n· goal: {}\n· isolation: {}\n· max_workers: {}\n· budget: {budget}\n· active_workers: {} · pending_unverified: {}\n",
+        m.swarm_id,
+        m.status,
+        m.goal,
+        swarm_isolation_label(m),
+        m.max_workers,
+        snap.active_worker_count,
+        snap.pending_unverified_count
+    );
+    if !m.workers.is_empty() {
+        out.push_str("\n[WORKER] Roster\n");
+        for w in m.workers.values() {
+            let prefix = if w.verified {
+                "✓ [verified]"
+            } else if w.status == TaskStatus::Failed {
+                "✗ [failed]"
+            } else {
+                "·"
+            };
+            let iso = match w.isolation {
+                IsolationMode::GitWorktree => "git_worktree",
+                IsolationMode::SharedWorkspaceWithLeases => "shared_leases",
+            };
+            out.push_str(&format!(
+                "{prefix} {} ({}, status={}, isolation={}, branch={})\n",
+                w.name,
+                w.role.as_str(),
+                w.status.as_str(),
+                iso,
+                w.branch_name.as_deref().unwrap_or("-")
+            ));
+            if !w.leased_paths.is_empty() {
+                out.push_str(&format!("  · leases: {}\n", w.leased_paths.join(", ")));
+            }
+            if let Some(ref r) = w.receipt {
+                out.push_str(&format!(
+                    "[RECEIPT] {} · files={} (+{}/-{}) · turns={} · tools={} · guard_blocks={}\n",
+                    r.worker_name,
+                    r.files_changed.len(),
+                    r.insertions,
+                    r.deletions,
+                    r.turns_executed,
+                    r.tool_calls_executed,
+                    r.guard_blocks
+                ));
+                if let Some(ref sha) = r.diff_sha256 {
+                    out.push_str(&format!("  · diff_sha256: {sha}\n"));
+                }
+                if let Some(ref vb) = r.verified_by {
+                    let vp = if r.verified_passed == Some(true) {
+                        "passed"
+                    } else {
+                        "failed"
+                    };
+                    out.push_str(&format!("  · verified_by: {vb} ({vp})\n"));
+                }
+                if let Some(ref notes) = r.verification_notes
+                    && !notes.trim().is_empty()
+                {
+                    out.push_str(&format!("  · notes: {notes}\n"));
+                }
+            }
+        }
+    }
+    if !snap.recent_board.is_empty() {
+        out.push('\n');
+        out.push_str(&format_swarm_board_inspector(&snap.recent_board));
+    }
+    out
+}
+
+fn format_swarm_board_tui(
+    theme: &ResolvedTheme,
+    entries: &[SwarmBoardEntry],
+    width: usize,
+) -> String {
+    if entries.is_empty() {
+        return format!("  {} Swarm board is empty.", theme.muted("·"));
+    }
+    let mut out = format!(
+        "\n  {} ({} recent entries)\n",
+        theme.bold("Swarm Board"),
+        entries.len()
+    );
+    let body_w = width.saturating_sub(36).max(24);
+    for e in entries {
+        let mentions = if e.mentions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " -> {}",
+                e.mentions
+                    .iter()
+                    .map(|m| format!("@{m}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let kind_styled = match e.kind {
+            SwarmEntryKind::VerificationReceipt => theme.ok(e.kind.as_str()),
+            SwarmEntryKind::Escalation => theme.warn(e.kind.as_str()),
+            SwarmEntryKind::Decision | SwarmEntryKind::Goal => theme.accent(e.kind.as_str()),
+            _ => theme.dim(e.kind.as_str()),
+        };
+        let preview = truncate_to_width(&e.body.replace('\n', " "), body_w);
+        out.push_str(&format!(
+            "  · #{} [{}] {}{}: {}\n",
+            e.seq,
+            kind_styled,
+            theme.bold(&e.author),
+            theme.accent(&mentions),
+            theme.muted(&preview)
+        ));
+    }
+    out.push_str(&format!(
+        "  {}\n",
+        theme.dim("(Ctrl+O to inspect full swarm board & receipts)")
+    ));
+    out
+}
+
+fn format_swarm_board_inspector(entries: &[SwarmBoardEntry]) -> String {
+    let swarm_id = entries.first().map_or("unknown", |e| e.swarm_id.as_str());
+    let mut out = format!("[BOARD] {swarm_id} ({} entries)\n", entries.len());
+    for e in entries {
+        let mentions = if e.mentions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " -> {}",
+                e.mentions
+                    .iter()
+                    .map(|m| format!("@{m}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        out.push_str(&format!(
+            "\n#{} [{}] {}{mentions}\n{}\n",
+            e.seq,
+            e.kind.as_str(),
+            e.author,
+            e.body
+        ));
+        if let Some(ref r) = e.artifact_receipt {
+            out.push_str(&format!(
+                "[RECEIPT] {} · files={} (+{}/-{}) · diff_sha256={}\n",
+                r.worker_name,
+                r.files_changed.len(),
+                r.insertions,
+                r.deletions,
+                r.diff_sha256.as_deref().unwrap_or("none")
+            ));
+        }
+    }
+    out
+}
+
+fn format_swarm_diff_inspector(worker: &str, diff: &WorktreeDiffSummary) -> String {
+    let mut out = format!(
+        "[DIFF] worker={worker}\n· base_sha: {}\n· worker_sha: {}\n· diff_sha256: {}\n· stats: {} file(s), +{} -{}\n",
+        diff.base_sha,
+        diff.worker_sha,
+        diff.diff_sha256,
+        diff.files_changed.len(),
+        diff.insertions,
+        diff.deletions
+    );
+    if !diff.files_changed.is_empty() {
+        out.push_str("· files:\n");
+        for f in &diff.files_changed {
+            out.push_str(&format!("  · {f}\n"));
+        }
+    }
+    if !diff.unified_diff.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&diff.unified_diff);
+        if !diff.unified_diff.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn build_swarm_coordinator_prompt(manifest: &SwarmManifest) -> String {
+    format!(
+        "Coordinate active swarm '{}' to accomplish the goal below using the `swarm` tool.\n\
+         Goal: {}\n\n\
+         Protocol:\n\
+         1. Decompose the goal into bounded, non-overlapping file scopes and spawn parallel `author` workers (`swarm` action=\"spawn\", role=\"author\", leased_paths=[...]).\n\
+         2. Wait for authors (`swarm` action=\"wait\") and inspect their diffs (`swarm` action=\"diff\").\n\
+         3. For every author artifact in `finished_unverified`, spawn an independent read-only `verifier` worker (`role=\"verifier\"`, `target_worker=\"<author>\"`) that runs checks and records a verification verdict (`swarm` action=\"verify\", worker=\"<author>\", passed=true|false, notes=...). Never self-verify.\n\
+         4. Merge only verified artifacts (`swarm` action=\"merge\"), resolve any conflict rescue branches cleanly, stop/clean up when complete, and synthesize the final verified summary citing concrete receipts and file paths.",
+        manifest.swarm_id, manifest.goal
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_swarm_tui<W: Write>(
+    app: &ArahAgentApp,
+    stdout: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    output_ledger: &mut TranscriptOutputLedger,
+    last_diff_text: &mut String,
+    width: usize,
+    raw_args: &str,
+) -> Result<Option<KickoffTurn>> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        match app.swarm.status(None).await {
+            Ok(Some(snap)) => {
+                output_ledger.push(
+                    InspectableKind::Swarm,
+                    format!("Swarm status ({})", snap.manifest.swarm_id),
+                    snap.manifest.status.clone(),
+                    format!(
+                        "{} workers · {} board entries",
+                        snap.manifest.workers.len(),
+                        snap.recent_board.len()
+                    ),
+                    format_swarm_status_inspector(&snap),
+                    current_hhmm(),
+                );
+                dock.commit_above(stdout, &format_swarm_status_tui(theme, &snap))?;
+            }
+            Ok(None) => {
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} No active swarm. Run `/swarm <goal>` to launch a proof-carrying swarm.",
+                        theme.muted("·")
+                    ),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Swarm status error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+
+    if trimmed.eq_ignore_ascii_case("board") {
+        match app.swarm.read_board(None, None, Some(30)).await {
+            Ok(entries) => {
+                if !entries.is_empty() {
+                    let sid = entries
+                        .first()
+                        .map(|e| e.swarm_id.clone())
+                        .unwrap_or_default();
+                    output_ledger.push(
+                        InspectableKind::Swarm,
+                        "Swarm board",
+                        sid,
+                        format!("{} entries", entries.len()),
+                        format_swarm_board_inspector(&entries),
+                        current_hhmm(),
+                    );
+                }
+                dock.commit_above(stdout, &format_swarm_board_tui(theme, &entries, width))?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Swarm board error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+
+    if trimmed.eq_ignore_ascii_case("post") {
+        dock.commit_above(
+            stdout,
+            &format!("  {} Usage: /swarm post <message>", theme.muted("·")),
+        )?;
+        return Ok(None);
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "post ") {
+        let msg = rest.trim();
+        if msg.is_empty() {
+            dock.commit_above(
+                stdout,
+                &format!("  {} Usage: /swarm post <message>", theme.muted("·")),
+            )?;
+            return Ok(None);
+        }
+        match app
+            .swarm
+            .post_message(None, "user", SwarmEntryKind::Post, msg, vec![], None)
+            .await
+        {
+            Ok(entry) => {
+                output_ledger.push(
+                    InspectableKind::Swarm,
+                    format!("Swarm post #{}", entry.seq),
+                    entry.swarm_id.clone(),
+                    "user · post",
+                    format!(
+                        "[BOARD] {}\n#{} [post] user\n{}",
+                        entry.swarm_id, entry.seq, entry.body
+                    ),
+                    current_hhmm(),
+                );
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} Posted #{} to swarm board ({})",
+                        theme.ok("✓"),
+                        entry.seq,
+                        theme.dim(&entry.swarm_id)
+                    ),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Swarm post error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+
+    if trimmed.eq_ignore_ascii_case("diff") || strip_prefix_ascii_ci(trimmed, "diff ").is_some() {
+        let worker_opt = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "diff ")
+            && !rest.trim().is_empty()
+        {
+            Some(rest.trim().to_string())
+        } else {
+            match app.swarm.status(None).await {
+                Ok(Some(snap)) if !snap.manifest.workers.is_empty() => {
+                    let items: Vec<SelectItem> = snap
+                        .manifest
+                        .workers
+                        .values()
+                        .map(|w| SelectItem {
+                            id: w.name.clone(),
+                            label: w.name.clone(),
+                            badge: format!("{} · {}", w.role.as_str(), w.status.as_str()),
+                            description: format!(
+                                "{} file(s) · {}",
+                                w.receipt.as_ref().map_or(0, |r| r.files_changed.len()),
+                                if w.verified { "verified" } else { "unverified" }
+                            ),
+                        })
+                        .collect();
+                    let mut sel = SelectorState::new(
+                        "Inspect Swarm Worker Diff",
+                        "Pick a worker worktree to inspect",
+                        items,
+                        true,
+                    );
+                    run_inline_selector(
+                        stdout,
+                        dock,
+                        theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )?
+                    .map(|p| p.id)
+                }
+                Ok(_) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} No active swarm workers to diff. Usage: /swarm diff <worker>",
+                            theme.muted("·")
+                        ),
+                    )?;
+                    None
+                }
+                Err(e) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!("  {} Swarm diff error: {e}", theme.error("✗")),
+                    )?;
+                    None
+                }
+            }
+        };
+        if let Some(worker) = worker_opt {
+            match app.swarm.diff_worker(None, &worker).await {
+                Ok(diff) => {
+                    let short_sha = &diff.diff_sha256[..diff.diff_sha256.len().min(12)];
+                    if !diff.unified_diff.trim().is_empty() {
+                        *last_diff_text = diff.unified_diff.clone();
+                    }
+                    output_ledger.push(
+                        InspectableKind::Swarm,
+                        format!("Swarm diff ({worker})"),
+                        format!("sha256:{short_sha}"),
+                        format!(
+                            "{} file(s) · +{} -{}",
+                            diff.files_changed.len(),
+                            diff.insertions,
+                            diff.deletions
+                        ),
+                        format_swarm_diff_inspector(&worker, &diff),
+                        current_hhmm(),
+                    );
+                    let mut summary = format!(
+                        "\n  {} {}  {} {} · {} file(s) · sha256:{}\n",
+                        theme.accent("◈"),
+                        theme.bold(&format!("Swarm diff: {worker}")),
+                        theme.paint(&theme.ins_sgr, &format!("+{}", diff.insertions)),
+                        theme.paint(&theme.del_sgr, &format!("-{}", diff.deletions)),
+                        diff.files_changed.len(),
+                        theme.dim(short_sha)
+                    );
+                    for f in diff.files_changed.iter().take(12) {
+                        summary.push_str(&format!("  · {f}\n"));
+                    }
+                    if diff.files_changed.len() > 12 {
+                        summary.push_str(&format!(
+                            "  {}\n",
+                            theme.dim(&format!(
+                                "... +{} more files",
+                                diff.files_changed.len() - 12
+                            ))
+                        ));
+                    }
+                    if !diff.unified_diff.trim().is_empty() {
+                        summary.push_str(&render_unified_diff(
+                            theme,
+                            &worker,
+                            &diff.unified_diff,
+                            width,
+                        ));
+                    }
+                    summary.push_str(&format!(
+                        "  {}\n",
+                        theme.dim("(Ctrl+O to inspect full worker diff)")
+                    ));
+                    dock.commit_above(stdout, &summary)?;
+                }
+                Err(e) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!("  {} Swarm diff error: {e}", theme.error("✗")),
+                    )?;
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    if trimmed.eq_ignore_ascii_case("merge") || strip_prefix_ascii_ci(trimmed, "merge ").is_some() {
+        let worker_opt = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "merge ")
+            && !rest.trim().is_empty()
+        {
+            Some(rest.trim().to_string())
+        } else {
+            match app.swarm.status(None).await {
+                Ok(Some(snap)) if !snap.manifest.workers.is_empty() => {
+                    let items: Vec<SelectItem> = snap
+                        .manifest
+                        .workers
+                        .values()
+                        .map(|w| SelectItem {
+                            id: w.name.clone(),
+                            label: w.name.clone(),
+                            badge: if w.verified {
+                                "✓ verified".to_string()
+                            } else {
+                                format!("◌ {}", w.status.as_str())
+                            },
+                            description: format!(
+                                "{} · {} file(s)",
+                                w.role.as_str(),
+                                w.receipt.as_ref().map_or(0, |r| r.files_changed.len())
+                            ),
+                        })
+                        .collect();
+                    let mut sel = SelectorState::new(
+                        "Merge Verified Swarm Worker",
+                        "Proof-carrying gate requires independent verification before merge",
+                        items,
+                        true,
+                    );
+                    run_inline_selector(
+                        stdout,
+                        dock,
+                        theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )?
+                    .map(|p| p.id)
+                }
+                Ok(_) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} No active swarm workers to merge. Usage: /swarm merge <worker>",
+                            theme.muted("·")
+                        ),
+                    )?;
+                    None
+                }
+                Err(e) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!("  {} Swarm merge error: {e}", theme.error("✗")),
+                    )?;
+                    None
+                }
+            }
+        };
+        if let Some(worker) = worker_opt {
+            match app.swarm.merge_worker(None, &worker, false, None).await {
+                Ok(MergeOutcome::Merged {
+                    merged_sha,
+                    files_changed,
+                    insertions,
+                    deletions,
+                }) => {
+                    let short_sha = &merged_sha[..merged_sha.len().min(12)];
+                    output_ledger.push(
+                        InspectableKind::Swarm,
+                        format!("Swarm merged ({worker})"),
+                        format!("sha:{short_sha}"),
+                        format!("{} file(s) · +{insertions} -{deletions}", files_changed.len()),
+                        format!(
+                            "[SWARM] Merged verified worker '{worker}'\n✓ [merged] sha={merged_sha}\n· files ({}): {}\n· stats: +{insertions} -{deletions}\n",
+                            files_changed.len(),
+                            files_changed.join(", ")
+                        ),
+                        current_hhmm(),
+                    );
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} Merged verified worker '{}' (sha {} · {} file(s) · {} {})",
+                            theme.ok("✓"),
+                            theme.accent(&worker),
+                            theme.dim(short_sha),
+                            files_changed.len(),
+                            theme.paint(&theme.ins_sgr, &format!("+{insertions}")),
+                            theme.paint(&theme.del_sgr, &format!("-{deletions}")),
+                        ),
+                    )?;
+                }
+                Ok(MergeOutcome::NoChanges) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} Worker '{}' produced no file changes to merge.",
+                            theme.muted("·"),
+                            worker
+                        ),
+                    )?;
+                }
+                Ok(MergeOutcome::Conflict {
+                    conflicting_files,
+                    rescue_branch,
+                    message,
+                }) => {
+                    let files_list = conflicting_files.join(", ");
+                    output_ledger.push(
+                        InspectableKind::Swarm,
+                        format!("Swarm conflict ({worker})"),
+                        rescue_branch.clone(),
+                        format!("{} conflicting file(s)", conflicting_files.len()),
+                        format!(
+                            "[SWARM] Merge conflict for '{worker}'\n✗ [conflict] {message}\n· rescue_branch: {rescue_branch}\n· conflicting_files: {files_list}\n"
+                        ),
+                        current_hhmm(),
+                    );
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} Merge conflict for '{}': {message}\n    {} conflicting files: {files_list}\n    {} preserved on rescue branch: {}",
+                            theme.warn("!"),
+                            worker,
+                            theme.dim("·"),
+                            theme.dim("·"),
+                            theme.accent(&rescue_branch)
+                        ),
+                    )?;
+                }
+                Err(e) => {
+                    dock.commit_above(
+                        stdout,
+                        &format!("  {} Swarm merge blocked: {e}", theme.error("✗")),
+                    )?;
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    if trimmed.eq_ignore_ascii_case("stop") {
+        match app.swarm.stop_swarm(None, true, true).await {
+            Ok(snap) => {
+                output_ledger.push(
+                    InspectableKind::Swarm,
+                    format!("Swarm stopped ({})", snap.manifest.swarm_id),
+                    "stopped",
+                    format!("{} workers", snap.manifest.workers.len()),
+                    format_swarm_status_inspector(&snap),
+                    current_hhmm(),
+                );
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} Stopped swarm {} ({} worker(s) halted, leases released, non-rescue worktrees cleaned)",
+                        theme.ok("✓"),
+                        theme.accent(&snap.manifest.swarm_id),
+                        snap.manifest.workers.len()
+                    ),
+                )?;
+            }
+            Err(e) => {
+                dock.commit_above(
+                    stdout,
+                    &format!("  {} Swarm stop error: {e}", theme.error("✗")),
+                )?;
+            }
+        }
+        return Ok(None);
+    }
+
+    match app.swarm.init_swarm(trimmed, true, None, None, None).await {
+        Ok(manifest) => {
+            let iso = swarm_isolation_label(&manifest);
+            let brief_body = format!(
+                "[SWARM] {}\n· status: {}\n· goal: {}\n· isolation: {iso}\n· max_workers: {}\n· base_sha: {}\n",
+                manifest.swarm_id,
+                manifest.status,
+                manifest.goal,
+                manifest.max_workers,
+                manifest
+                    .base_snapshot
+                    .as_ref()
+                    .map_or("none", |b| b.head_sha.as_str())
+            );
+            output_ledger.push(
+                InspectableKind::Swarm,
+                format!("Swarm initialized ({})", manifest.swarm_id),
+                iso,
+                format!("max {} workers", manifest.max_workers),
+                brief_body,
+                current_hhmm(),
+            );
+            dock.commit_above(
+                stdout,
+                &format!(
+                    "  {} Initialized swarm {} ({iso}, max {} workers): {}",
+                    theme.accent("◈"),
+                    theme.bold(&manifest.swarm_id),
+                    manifest.max_workers,
+                    manifest.goal
+                ),
+            )?;
+            let coord_prompt = build_swarm_coordinator_prompt(&manifest);
+            Ok(Some(KickoffTurn {
+                display_text: manifest.goal,
+                model_prompt: coord_prompt,
+                badge: Some("swarm".to_string()),
+                goal_override: None,
+            }))
+        }
+        Err(e) => {
+            dock.commit_above(
+                stdout,
+                &format!("  {} Swarm init error: {e}", theme.error("✗")),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+async fn handle_swarm_repl<W: Write>(
+    app: &ArahAgentApp,
+    writer: &mut W,
+    raw_args: &str,
+) -> Result<Option<KickoffTurn>> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        match app.swarm.status(None).await {
+            Ok(Some(snap)) => writeln!(writer, "{}", serde_json::to_string_pretty(&snap)?)?,
+            Ok(None) => writeln!(writer, "No active swarm.")?,
+            Err(e) => writeln!(writer, "Swarm status error: {e}")?,
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("board") {
+        match app.swarm.read_board(None, None, Some(30)).await {
+            Ok(entries) => writeln!(writer, "{}", serde_json::to_string_pretty(&entries)?)?,
+            Err(e) => writeln!(writer, "Swarm board error: {e}")?,
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("post") {
+        writeln!(writer, "Usage: /swarm post <message>")?;
+        return Ok(None);
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "post ") {
+        let msg = rest.trim();
+        if msg.is_empty() {
+            writeln!(writer, "Usage: /swarm post <message>")?;
+            return Ok(None);
+        }
+        match app
+            .swarm
+            .post_message(None, "user", SwarmEntryKind::Post, msg, vec![], None)
+            .await
+        {
+            Ok(entry) => writeln!(writer, "Posted #{} to swarm {}", entry.seq, entry.swarm_id)?,
+            Err(e) => writeln!(writer, "Swarm post error: {e}")?,
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("diff") {
+        writeln!(writer, "Usage: /swarm diff <worker>")?;
+        return Ok(None);
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "diff ") {
+        let worker = rest.trim();
+        if worker.is_empty() {
+            writeln!(writer, "Usage: /swarm diff <worker>")?;
+            return Ok(None);
+        }
+        match app.swarm.diff_worker(None, worker).await {
+            Ok(diff) => writeln!(writer, "{}", serde_json::to_string_pretty(&diff)?)?,
+            Err(e) => writeln!(writer, "Swarm diff error: {e}")?,
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("merge") {
+        writeln!(writer, "Usage: /swarm merge <worker>")?;
+        return Ok(None);
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "merge ") {
+        let worker = rest.trim();
+        if worker.is_empty() {
+            writeln!(writer, "Usage: /swarm merge <worker>")?;
+            return Ok(None);
+        }
+        match app.swarm.merge_worker(None, worker, false, None).await {
+            Ok(outcome) => writeln!(writer, "{}", serde_json::to_string_pretty(&outcome)?)?,
+            Err(e) => writeln!(writer, "Swarm merge error: {e}")?,
+        }
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("stop") {
+        match app.swarm.stop_swarm(None, true, true).await {
+            Ok(snap) => writeln!(writer, "{}", serde_json::to_string_pretty(&snap)?)?,
+            Err(e) => writeln!(writer, "Swarm stop error: {e}")?,
+        }
+        return Ok(None);
+    }
+    match app.swarm.init_swarm(trimmed, true, None, None, None).await {
+        Ok(manifest) => {
+            writeln!(
+                writer,
+                "Initialized swarm {} ({}): {}",
+                manifest.swarm_id,
+                swarm_isolation_label(&manifest),
+                manifest.goal
+            )?;
+            let coord_prompt = build_swarm_coordinator_prompt(&manifest);
+            Ok(Some(KickoffTurn {
+                display_text: manifest.goal,
+                model_prompt: coord_prompt,
+                badge: Some("swarm".to_string()),
+                goal_override: None,
+            }))
+        }
+        Err(e) => {
+            writeln!(writer, "Swarm init error: {e}")?;
+            Ok(None)
+        }
+    }
+}
+
 struct StreamingSlashCtx<'a, W: Write> {
     app: &'a ArahAgentApp,
     stdout: &'a mut W,
     dock: &'a mut InlineDock,
     theme: &'a mut ResolvedTheme,
     chrome: &'a mut ChromeSnapshot,
-    active_goal: &'a mut Option<String>,
     output_ledger: &'a mut TranscriptOutputLedger,
     last_assistant_response: &'a str,
     last_diff_text: &'a mut String,
@@ -2536,29 +4104,8 @@ async fn exec_immediate_streaming_slash_cmd<W: Write>(
             }
         }
         "/goal" => {
-            let g = args;
-            if g.is_empty() {
-                ctx.dock.commit_above(
-                    ctx.stdout,
-                    &format!(
-                        "  {} Active goal: {:?}",
-                        ctx.theme.accent("·"),
-                        ctx.active_goal
-                    ),
-                )?;
-            } else if g.eq_ignore_ascii_case("clear") {
-                *ctx.active_goal = None;
-                ctx.dock.commit_above(
-                    ctx.stdout,
-                    &format!("  {} Cleared active goal", ctx.theme.ok("✓")),
-                )?;
-            } else {
-                *ctx.active_goal = Some(g.to_string());
-                ctx.dock.commit_above(
-                    ctx.stdout,
-                    &format!("  {} Goal set: {g}", ctx.theme.ok("✓")),
-                )?;
-            }
+            let _ = handle_goal_tui(ctx.app, ctx.stdout, ctx.dock, ctx.theme, args, false)?;
+            *ctx.chrome = ChromeSnapshot::capture(ctx.app, ctx.guard_ids.len());
         }
         "/gates" => match ctx.app.services.dag.list_gates(None) {
             Ok(gates) if gates.is_empty() => {
@@ -2727,7 +4274,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     let mut stdout = io::stdout();
     let mut dock = InlineDock::new();
     let mut theme = ResolvedTheme::resolve_detected(&app.config.tui.theme);
-    let mut active_goal: Option<String> = None;
     let mut active_daemon: Option<RunningDaemon> = None;
     let mut last_tokens_label = String::new();
     let mut toast: Option<(String, Instant)> = None;
@@ -2800,7 +4346,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     } else if chrome.provider.name != "mock" {
         format!("{} · missing key (run /login)", chrome.provider.name)
     } else {
-        "not connected (run /login for Antigravity/Codex/Kimi sub or API key)".to_string()
+        "not connected (run /login for Antigravity/Codex/Kimi/OpenCode sub or API key)".to_string()
     };
     // P1-3 Fix: Crisp 2-line borderless product header (no noisy 6-row boxed welcome card!)
     let header = render_compact_header(
@@ -2844,6 +4390,22 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         last_assistant_response: &mut last_assistant_response,
         last_diff_text: &mut last_diff_text,
     })?;
+
+    if let Some(ref rec) = chrome.goal_record
+        && matches!(rec.status, GoalStatus::Active | GoalStatus::Paused)
+    {
+        dock.commit_above(
+            &mut stdout,
+            &format!(
+                "  {} Saved durable goal [{}] ({}/{} rounds): {} (`/goal resume` or `/goal status`)",
+                theme.accent("◆"),
+                rec.status.as_str(),
+                rec.rounds_used,
+                rec.max_rounds,
+                truncate_to_width(&rec.objective, init_w.saturating_sub(54).max(16))
+            ),
+        )?;
+    }
 
     let mut composer = ComposerState::new();
     let mut popup = AutocompletePopup::new(8);
@@ -2990,18 +4552,38 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     4,
                 ));
             }
-            if let Some(g) = &active_goal {
-                footer_left.push(FooterSegment::new(
-                    format!("goal:{}", truncate_to_width(g, 18)),
-                    SemanticTone::Accent,
-                    3,
-                ));
+            if chrome.active_swarm {
+                footer_left.push(FooterSegment::new("swarm:active", SemanticTone::Warn, 2));
+            }
+            if let Some(ref rec) = chrome.goal_record {
+                match rec.status {
+                    GoalStatus::Active => {
+                        footer_left.push(FooterSegment::new(
+                            format!(
+                                "goal {}/{}:{}",
+                                rec.rounds_used,
+                                rec.max_rounds,
+                                truncate_to_width(&rec.objective, 16)
+                            ),
+                            SemanticTone::Accent,
+                            3,
+                        ));
+                    }
+                    GoalStatus::Paused => {
+                        footer_left.push(FooterSegment::new(
+                            format!("goal:paused ({}/{})", rec.rounds_used, rec.max_rounds),
+                            SemanticTone::Warn,
+                            3,
+                        ));
+                    }
+                    GoalStatus::Completed | GoalStatus::Blocked => {}
+                }
             }
 
+            let ctx_window = app.active_context_window();
             let mut footer_right = Vec::new();
-            if !last_tokens_label.is_empty() {
-                let ratio = last_used_tokens as f64
-                    / app.config.loop_cfg.context_token_budget.max(1) as f64;
+            if !last_tokens_label.is_empty() || last_used_tokens > 0 {
+                let ratio = last_used_tokens as f64 / ctx_window.max(1) as f64;
                 let ctx_tone = if ratio >= 0.90 {
                     SemanticTone::Error
                 } else if ratio >= 0.75 {
@@ -3009,18 +4591,30 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 } else {
                     SemanticTone::Dim
                 };
-                let ctx_bar = render_context_bar(
-                    last_used_tokens,
-                    app.config.loop_cfg.context_token_budget,
-                    6,
-                );
+                let ctx_bar = render_context_bar(last_used_tokens, ctx_window, 6);
                 footer_right.push(FooterSegment::new(ctx_bar, ctx_tone, 0));
                 footer_right.push(FooterSegment::new(
-                    last_tokens_label.clone(),
-                    SemanticTone::Dim,
-                    2,
+                    format!(
+                        "{}/{}",
+                        format_tokens_compact(last_used_tokens),
+                        format_tokens_compact(ctx_window)
+                    ),
+                    ctx_tone,
+                    1,
                 ));
+                if !last_tokens_label.is_empty() {
+                    footer_right.push(FooterSegment::new(
+                        last_tokens_label.clone(),
+                        SemanticTone::Dim,
+                        2,
+                    ));
+                }
             } else {
+                footer_right.push(FooterSegment::new(
+                    format!("ctx:{}", format_tokens_compact(ctx_window)),
+                    SemanticTone::Dim,
+                    1,
+                ));
                 footer_right.push(FooterSegment::new(
                     format!("{newline_hint} · Shift+Tab effort"),
                     SemanticTone::Dim,
@@ -3034,7 +4628,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             ));
 
             let placeholder = if !chrome.provider_ready {
-                "Type /login for Antigravity/Codex/Kimi subscription or API key, or / for commands..."
+                "Type /login for Antigravity/Codex/Kimi/OpenCode sub or API key, or / for commands..."
             } else {
                 "Ask anything · / commands · @ files · $ skills · # tape"
             };
@@ -3604,6 +5198,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
+        let mut kickoff_turn: Option<KickoffTurn> = None;
         if let Some((cmd, args)) = split_slash_command(line) {
             if cmd == "/quit" || cmd == "/exit" {
                 dock.clear(&mut stdout)?;
@@ -3771,6 +5366,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 label: "Kimi Code CLI".into(),
                                 badge: "Kimi Sub".into(),
                                 description: "Writes .kimi/mcp.json + Arah SKILL.md".into(),
+                            },
+                            SelectItem {
+                                id: "opencode".into(),
+                                label: "OpenCode CLI (opencode acp)".into(),
+                                badge: "OpenCode Sub".into(),
+                                description: "Writes opencode.json MCP bridge + Arah SKILL.md for `opencode acp`".into(),
                             },
                         ];
                         let mut sel = SelectorState::new(
@@ -4956,25 +6557,23 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     }
                 }
                 "/goal" => {
-                    let g = args;
-                    if g.is_empty() {
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!("  {} Active goal: {:?}", theme.accent("·"), active_goal),
-                        )?;
-                    } else if g.eq_ignore_ascii_case("clear") {
-                        active_goal = None;
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!("  {} Cleared active goal", theme.ok("✓")),
-                        )?;
-                    } else {
-                        active_goal = Some(g.to_string());
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!("  {} Goal set: {g}", theme.ok("✓")),
-                        )?;
-                    }
+                    kickoff_turn =
+                        handle_goal_tui(&app, &mut stdout, &mut dock, &theme, args, true)?;
+                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                }
+                "/swarm" => {
+                    kickoff_turn = handle_swarm_tui(
+                        &app,
+                        &mut stdout,
+                        &mut dock,
+                        &mut theme,
+                        &mut output_ledger,
+                        &mut last_diff_text,
+                        width,
+                        args,
+                    )
+                    .await?;
+                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
                 }
                 "/reload" => {
                     let reloaded = load_config(&LoadOptions {
@@ -5073,9 +6672,11 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     dock.commit_above(&mut stdout, &msg)?;
                 }
             }
-            continue;
+            if kickoff_turn.is_none() {
+                continue;
+            }
         }
-        if line == "/" {
+        if kickoff_turn.is_none() && line == "/" {
             toast = Some((
                 "Type a command after / (or /help)".into(),
                 Instant::now() + Duration::from_secs(2),
@@ -5085,26 +6686,61 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
 
         let live_prov_cfg = app.current_provider();
         if !provider_is_ready(&live_prov_cfg) {
-            // P0-4 Fix: NEVER discard the user's typed draft when unconfigured!
-            composer.set_text(line);
-            dock.commit_above(
-                &mut stdout,
-                &format!(
-                    "  {} No provider connected yet (draft preserved below). Run {} to use Antigravity/Codex/Kimi subscriptions, OpenRouter PKCE, or an API key.",
-                    theme.warn("!"),
-                    theme.accent("/login")
-                ),
-            )?;
+            if kickoff_turn.is_some() {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} State saved, but no provider is connected yet. Run {} to connect Antigravity/Codex/Kimi/OpenCode subscriptions, OpenRouter PKCE, or an API key, then run {} or send a prompt.",
+                        theme.warn("!"),
+                        theme.accent("/login"),
+                        theme.accent("/goal resume")
+                    ),
+                )?;
+            } else {
+                // P0-4 Fix: NEVER discard the user's typed draft when unconfigured!
+                composer.set_text(line);
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} No provider connected yet (draft preserved below). Run {} to use Antigravity/Codex/Kimi/OpenCode subscriptions, OpenRouter PKCE, or an API key.",
+                        theme.warn("!"),
+                        theme.accent("/login")
+                    ),
+                )?;
+            }
             continue;
         }
 
-        // Single canonical `@file` / `$skill` / `#anchor` expansion (banners always match payload 100%!)
-        let (augmented_prompt, attached_files) = app.expand_prompt_mentions_with_meta(line).await;
-        let attach_badge = match attached_files.len() {
-            0 => None,
-            1 => Some("@1 file".to_string()),
-            n => Some(format!("@{n} files")),
-        };
+        let is_kickoff = kickoff_turn.is_some();
+        let (card_display, augmented_prompt, attached_files, card_badge, goal_owned) =
+            if let Some(kickoff) = kickoff_turn {
+                let (expanded, files) = app
+                    .expand_prompt_mentions_with_meta(&kickoff.model_prompt)
+                    .await;
+                let badge = kickoff.badge.or_else(|| match files.len() {
+                    0 => None,
+                    1 => Some("@1 file".to_string()),
+                    n => Some(format!("@{n} files")),
+                });
+                let goal_opt = kickoff.goal_override.or_else(|| {
+                    read_goal_record(&app)
+                        .filter(|r| r.status == GoalStatus::Active)
+                        .map(|r| r.objective)
+                });
+                (kickoff.display_text, expanded, files, badge, goal_opt)
+            } else {
+                // Single canonical `@file` / `$skill` / `#anchor` expansion (banners always match payload 100%!)
+                let (expanded, files) = app.expand_prompt_mentions_with_meta(line).await;
+                let badge = match files.len() {
+                    0 => None,
+                    1 => Some("@1 file".to_string()),
+                    n => Some(format!("@{n} files")),
+                };
+                let goal_opt = read_goal_record(&app)
+                    .filter(|r| r.status == GoalStatus::Active)
+                    .map(|r| r.objective);
+                (line.to_string(), expanded, files, badge, goal_opt)
+            };
         commit_user_prompt_card(
             &mut UserCardCtx {
                 stdout: &mut stdout,
@@ -5113,9 +6749,9 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 output_ledger: &mut output_ledger,
                 user_turn_count: &mut user_turn_count,
             },
-            line,
+            &card_display,
             width,
-            attach_badge.as_deref(),
+            card_badge.as_deref(),
         )?;
         for (path, lines_n) in &attached_files {
             dock.commit_above(
@@ -5132,12 +6768,19 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         {
             Ok(p) => p,
             Err(e) => {
-                composer.set_text(line);
+                if !is_kickoff {
+                    composer.set_text(line);
+                }
                 dock.commit_above(
                     &mut stdout,
                     &format!(
-                        "  {} Provider error: {e} (draft preserved; run /login to fix)",
-                        theme.error("✗")
+                        "  {} Provider error: {e} ({}; run /login to fix)",
+                        theme.error("✗"),
+                        if is_kickoff {
+                            "state saved"
+                        } else {
+                            "draft preserved"
+                        }
                     ),
                 )?;
                 continue;
@@ -5153,14 +6796,17 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         let _ = stdout.flush();
 
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
-        let stream_sink: arah_core::StreamSink = Arc::new(move |ev: StreamEvent| {
+        let stream_sink: StreamSink = Arc::new(move |ev: StreamEvent| {
             let _ = ev_tx.send(ev);
         });
+        app.sync_stream_sinks(Some(Arc::clone(&stream_sink)));
+        let _stream_sink_guard = StreamSinkGuard {
+            app: Arc::clone(&app),
+        };
         let (abort_tx, abort_rx) = watch::channel(false);
         let live_steer = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let live_follow = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let app_turn = Arc::clone(&app);
-        let goal_owned = active_goal.clone();
         let steer_c = Arc::clone(&live_steer);
         let follow_c = Arc::clone(&live_follow);
         let handle = tokio::spawn(async move {
@@ -5210,8 +6856,13 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         width: w,
                         output_ledger: &mut output_ledger,
                         last_diff_text: &mut last_diff_text,
+                        goal_store: Some(&app.goal_store),
+                        swarm: Some(&app.swarm),
                     },
                 );
+            }
+            if let Some(ct) = stream_state.last_compacted_tokens.take() {
+                last_used_tokens = ct;
             }
             if handle.is_finished() {
                 break handle.await;
@@ -5251,9 +6902,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         truncate_to_width(targs, 32)
                     )
                 }
-            } else if !stream_state.thinking_buf.is_empty()
-                && !stream_state.committed_any_stream_lines
-                && stream_state.live_line_buf.is_empty()
+            } else if !stream_state.thinking_buf.is_empty() && stream_state.live_line_buf.is_empty()
             {
                 format!(
                     "Thinking ({} chars) · {secs:.1}s{queue_tag}{refine_tag}",
@@ -5287,7 +6936,39 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     ),
                 });
             }
-            if !stream_state.live_line_buf.trim().is_empty() {
+            if let Some((sub_line, has_blocks)) = stream_state.active_subagent_banner() {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: if has_blocks {
+                        SemanticTone::Warn
+                    } else {
+                        SemanticTone::Accent
+                    },
+                    badge: if has_blocks {
+                        "SUB !".into()
+                    } else {
+                        "SUB".into()
+                    },
+                    text: sub_line,
+                });
+            }
+            if let Some(sw_line) = &stream_state.swarm_banner {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: SemanticTone::Warn,
+                    badge: "SWARM".into(),
+                    text: sw_line.clone(),
+                });
+            }
+            if let Some(g_line) = &stream_state.goal_banner {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: SemanticTone::Accent,
+                    badge: "GOAL".into(),
+                    text: g_line.clone(),
+                });
+            }
+            if stream_banners.len() < 3 && !stream_state.live_line_buf.trim().is_empty() {
                 stream_banners.push(DockBanner {
                     group: BannerGroup::Environment,
                     tone: SemanticTone::Muted,
@@ -5354,15 +7035,36 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     4,
                 ));
             }
-            if let Some(g) = &active_goal {
+            if stream_state.swarm_banner.is_some() || chrome.active_swarm {
+                s_footer_left.push(FooterSegment::new("swarm:active", SemanticTone::Warn, 2));
+            }
+            if let Some(ref rec) = chrome.goal_record
+                && rec.status == GoalStatus::Active
+            {
                 s_footer_left.push(FooterSegment::new(
-                    format!("goal:{}", truncate_to_width(g, 18)),
+                    format!(
+                        "goal {}/{}:{}",
+                        rec.rounds_used,
+                        rec.max_rounds,
+                        truncate_to_width(&rec.objective, 16)
+                    ),
                     SemanticTone::Accent,
                     3,
                 ));
             }
             let stream_newline_key = if kitty_on { "Shift+Enter" } else { "Ctrl+J" };
+            let s_ctx_window = app.active_context_window();
+            let s_ctx_seg = if last_used_tokens > 0 {
+                format!(
+                    "{}/{}",
+                    format_tokens_compact(last_used_tokens),
+                    format_tokens_compact(s_ctx_window)
+                )
+            } else {
+                format!("ctx:{}", format_tokens_compact(s_ctx_window))
+            };
             let s_footer_right = vec![
+                FooterSegment::new(s_ctx_seg, SemanticTone::Dim, 3),
                 FooterSegment::new(
                     format!(
                         "Enter steer · Alt+Enter queue · {stream_newline_key} newline · Esc cancel"
@@ -5473,7 +7175,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                                 dock: &mut dock,
                                                 theme: &mut theme,
                                                 chrome: &mut chrome,
-                                                active_goal: &mut active_goal,
                                                 output_ledger: &mut output_ledger,
                                                 last_assistant_response: &last_assistant_response,
                                                 last_diff_text: &mut last_diff_text,
@@ -5562,6 +7263,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                                 width: w,
                                                 output_ledger: &mut output_ledger,
                                                 last_diff_text: &mut last_diff_text,
+                                                goal_store: Some(&app.goal_store),
+                                                swarm: Some(&app.swarm),
                                             },
                                         );
                                     }
@@ -5588,7 +7291,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     dock: &mut dock,
                                     theme: &mut theme,
                                     chrome: &mut chrome,
-                                    active_goal: &mut active_goal,
                                     output_ledger: &mut output_ledger,
                                     last_assistant_response: &last_assistant_response,
                                     last_diff_text: &mut last_diff_text,
@@ -5845,7 +7547,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                             dock: &mut dock,
                                             theme: &mut theme,
                                             chrome: &mut chrome,
-                                            active_goal: &mut active_goal,
                                             output_ledger: &mut output_ledger,
                                             last_assistant_response: &last_assistant_response,
                                             last_diff_text: &mut last_diff_text,
@@ -5974,7 +7675,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                             dock: &mut dock,
                                             theme: &mut theme,
                                             chrome: &mut chrome,
-                                            active_goal: &mut active_goal,
                                             output_ledger: &mut output_ledger,
                                             last_assistant_response: &last_assistant_response,
                                             last_diff_text: &mut last_diff_text,
@@ -6231,24 +7931,38 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
         };
 
+        drop(_stream_sink_guard);
         pending_chord_prefix = None;
 
         // Final drain of any trailing StreamEvents (e.g. post-turn AutoRefine cards)
         let (w, _) = terminal_size_clamped();
-        while let Ok(ev) = ev_rx.try_recv() {
-            process_stream_event(
-                ev,
-                &mut stream_state,
-                &mut StreamRenderCtx {
-                    pending_commit: &mut pending_commit,
-                    theme: &theme,
-                    detail_level,
-                    width: w,
-                    output_ledger: &mut output_ledger,
-                    last_diff_text: &mut last_diff_text,
-                },
-            );
+        {
+            let mut final_ctx = StreamRenderCtx {
+                pending_commit: &mut pending_commit,
+                theme: &theme,
+                detail_level,
+                width: w,
+                output_ledger: &mut output_ledger,
+                last_diff_text: &mut last_diff_text,
+                goal_store: Some(&app.goal_store),
+                swarm: Some(&app.swarm),
+            };
+            while let Ok(ev) = ev_rx.try_recv() {
+                process_stream_event(ev, &mut stream_state, &mut final_ctx);
+            }
+            if let Some(ct) = stream_state.last_compacted_tokens.take() {
+                last_used_tokens = ct;
+            }
+            // Flush any remaining buffered stream block/table/line FIRST, then any trailing
+            // thinking buffer, so reasoning NEVER splits or interleaves inside the final answer!
+            if !cancelled {
+                flush_markdown_buffers(&mut stream_state, &mut final_ctx);
+                flush_thinking_buf(&mut stream_state, &mut final_ctx, true);
+            } else {
+                flush_thinking_buf(&mut stream_state, &mut final_ctx, false);
+            }
         }
+        stream_state.thinking_buf.clear();
         if !pending_commit.is_empty() {
             dock.commit_above(&mut stdout, &pending_commit)?;
             pending_commit.clear();
@@ -6264,44 +7978,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 &vfs_schemes,
                 &workspace_files,
             );
-        }
-
-        // Save thinking trace into Ctrl+O ledger & emit excerpt in Details/Expanded mode
-        if !stream_state.thinking_buf.is_empty() {
-            let t_lines = stream_state.thinking_buf.lines().count();
-            output_ledger.push(
-                InspectableKind::Thinking,
-                "Thinking trace",
-                format!("{t_lines} lines"),
-                format!("{} chars", stream_state.thinking_buf.chars().count()),
-                stream_state.thinking_buf.clone(),
-                current_hhmm(),
-            );
-            if !cancelled && detail_level != DetailLevel::Compact {
-                let max_l = if detail_level == DetailLevel::Expanded {
-                    24
-                } else {
-                    5
-                };
-                dock.commit_above(
-                    &mut stdout,
-                    &render_thinking_block(&theme, &stream_state.thinking_buf, max_l, w),
-                )?;
-            }
-        }
-
-        // Drain any remaining buffered stream block/line (e.g. final table row without trailing newline)
-        if !cancelled {
-            if !stream_state.live_line_buf.trim().is_empty() {
-                stream_state
-                    .block_buf
-                    .push_str(&std::mem::take(&mut stream_state.live_line_buf));
-            }
-            if !stream_state.block_buf.trim().is_empty() {
-                let rem = std::mem::take(&mut stream_state.block_buf);
-                dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
-                stream_state.committed_any_stream_lines = true;
-            }
         }
         dock.clear(&mut stdout)?;
 
@@ -6382,9 +8058,9 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                             tr.name.clone(),
                             String::new(),
                             format!(
-                                "{} · {}ms · {line_count} lines",
+                                "{} · {} · {line_count} lines",
                                 if tr.ok { "ok" } else { "failed" },
-                                tr.elapsed_ms
+                                format_duration_compact(tr.elapsed_ms)
                             ),
                             ledger_body,
                             current_hhmm(),
@@ -6437,6 +8113,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     } else {
                         out.usage.input_tokens as usize
                     };
+                    let ctx_window = app.active_context_window();
                     let cost_str = if out.usage.estimated_cost_usd > 0.0 {
                         format!(" · ${:.4}", out.usage.estimated_cost_usd)
                     } else {
@@ -6444,18 +8121,20 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     };
                     last_tokens_label = format!(
                         "{}in/{}out{cost_str}",
-                        out.usage.input_tokens, out.usage.output_tokens,
+                        format_tokens_compact(out.usage.input_tokens as usize),
+                        format_tokens_compact(out.usage.output_tokens as usize),
                     );
                     let meta = format!(
                         "  {}\n",
                         theme.dim(&format!(
-                            "{} tool(s) · {} turn(s) · ctx:{} · in:{} out:{} cache:{}{cost_str}",
+                            "{} tool(s) · {} turn(s) · ctx:{}/{} · in:{} out:{} cache:{}{cost_str}",
                             out.tool_results.len(),
                             out.turns_executed,
-                            last_used_tokens,
-                            out.usage.input_tokens,
-                            out.usage.output_tokens,
-                            out.usage.cache_read_tokens,
+                            format_tokens_compact(last_used_tokens),
+                            format_tokens_compact(ctx_window),
+                            format_tokens_compact(out.usage.input_tokens as usize),
+                            format_tokens_compact(out.usage.output_tokens as usize),
+                            format_tokens_compact(out.usage.cache_read_tokens as usize),
                         ))
                     );
                     dock.commit_above(&mut stdout, &meta)?;
@@ -6605,8 +8284,31 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
     )?;
     writeln!(writer, "  6) Ollama     (http://127.0.0.1:11434/v1, local)")?;
     writeln!(writer, "  7) Custom OpenAI-compatible endpoint")?;
+    writeln!(
+        writer,
+        "  8) OpenCode   (sub:opencode via `opencode acp`, subscription CLI)"
+    )?;
 
-    let choice = prompt_line(reader, writer, "Select provider [1-7] (default 1): ")?;
+    let choice = prompt_line(reader, writer, "Select provider [1-8] (default 1): ")?;
+    if matches!(
+        choice.trim().to_ascii_lowercase().as_str(),
+        "8" | "opencode" | "sub:opencode"
+    ) {
+        let cfg = ProviderConfig {
+            name: "sub:opencode".to_string(),
+            model: "default".to_string(),
+            api_base: String::new(),
+            api_key_env: String::new(),
+            ..Default::default()
+        };
+        let cfg_path = persist_provider_config(&cfg)?;
+        writeln!(
+            writer,
+            "Updated provider settings in {} (sub:opencode via `opencode acp`).\n",
+            cfg_path.display()
+        )?;
+        return Ok(cfg);
+    }
     let (prov_name, default_base, default_model, default_env) = match choice.trim() {
         "2" | "openai" => (
             "openai",
@@ -6749,7 +8451,11 @@ fn print_help<W: Write>(writer: &mut W) -> Result<()> {
         } else {
             format!("/{} {}", cmd.name, cmd.args_hint)
         };
-        writeln!(writer, "  {sig:<34} {}", cmd.description)?;
+        writeln!(
+            writer,
+            "  {sig:<34} {}",
+            slash_command_help_description(&cmd)
+        )?;
     }
     writeln!(writer)?;
     Ok(())
@@ -6761,7 +8467,6 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<()> {
-    let mut active_goal: Option<String> = None;
     let mut active_daemon: Option<RunningDaemon> = None;
     let mut renderer = NonBlockingRenderer::new("arah-agent").with_settings(
         &app.config.tui.theme,
@@ -6796,16 +8501,18 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     writeln!(writer, "provider  : {provider_banner}")?;
     writeln!(
         writer,
-        "Type a prompt, or /help for commands (/login, /model, /theme, /tools, /tool, /inspect, /vfs, /daemon, /quit).\n"
+        "Type a prompt, or /help for commands (/login, /model, /goal, /swarm, /theme, /tools, /tool, /inspect, /vfs, /daemon, /quit).\n"
     )?;
     writer.flush()?;
 
     loop {
-        if let Some(g) = &active_goal {
+        if let Some(rec) = read_goal_record(&app).filter(|r| r.status == GoalStatus::Active) {
             write!(
                 writer,
-                "[goal:{}] arah-agent> ",
-                g.chars().take(24).collect::<String>()
+                "[goal:{} {}/{}] arah-agent> ",
+                rec.objective.chars().take(24).collect::<String>(),
+                rec.rounds_used,
+                rec.max_rounds
             )?;
         } else {
             write!(writer, "arah-agent> ")?;
@@ -6822,6 +8529,7 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
 
+        let mut kickoff_turn: Option<KickoffTurn> = None;
         if let Some((cmd, args)) = split_slash_command(line) {
             match cmd.as_str() {
                 "/quit" | "/exit" => break,
@@ -6918,9 +8626,10 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                         .read()
                         .map(|t| t.live_drop_uids())
                         .unwrap_or_default();
+                    let ctx_window = app.active_context_window();
                     let cm = ContextManager::new(
                         "arah-agent context",
-                        app.config.loop_cfg.context_token_budget,
+                        ctx_window,
                         app.config.loop_cfg.compaction_trigger_ratio,
                     );
                     let built = cm.build_context(&hist, None, &live_uids);
@@ -6930,7 +8639,8 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                         serde_json::to_string_pretty(&json!({
                             "history_messages": hist.len(),
                             "estimated_tokens": built.estimated_tokens,
-                            "budget": app.config.loop_cfg.context_token_budget,
+                            "budget": ctx_window,
+                            "context_window": format_tokens_compact(ctx_window),
                             "live_tape_uids": live_uids.len(),
                         }))?
                     )?;
@@ -6946,7 +8656,10 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                 }
                 "/mcp-setup" => {
                     if args.is_empty() {
-                        writeln!(writer, "Usage: /mcp-setup <antigravity|claude|codex|kimi>")?;
+                        writeln!(
+                            writer,
+                            "Usage: /mcp-setup <antigravity|claude|codex|kimi|opencode>"
+                        )?;
                     } else {
                         match crate::mcp::install_mcp_bridge(
                             args,
@@ -7246,16 +8959,121 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                     }
                 }
                 "/goal" => {
-                    let g = args;
-                    if g.is_empty() {
-                        writeln!(writer, "Active goal: {:?}", active_goal)?;
+                    let g = args.trim();
+                    if g.is_empty() || g.eq_ignore_ascii_case("status") {
+                        match read_goal_record(&app) {
+                            Some(rec) => {
+                                let done = rec.checklist.iter().filter(|c| c.done).count();
+                                writeln!(
+                                    writer,
+                                    "Goal [{}]: {} (status: {}, round {}/{}, criteria {}/{})",
+                                    rec.id,
+                                    rec.objective,
+                                    rec.status.as_str(),
+                                    rec.rounds_used,
+                                    rec.max_rounds,
+                                    done,
+                                    rec.checklist.len()
+                                )?;
+                                for c in &rec.checklist {
+                                    let mark = if c.done { "[x]" } else { "[ ]" };
+                                    writeln!(writer, "  {mark} {}", c.description)?;
+                                }
+                                if let Some(sum) = rec
+                                    .completion_summary
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    writeln!(writer, "  summary: {sum}")?;
+                                }
+                            }
+                            None => writeln!(writer, "No active goal.")?,
+                        }
+                    } else if g.eq_ignore_ascii_case("pause") {
+                        let res = app
+                            .goal_store
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+                            .and_then(|mut store| store.pause().map_err(anyhow::Error::from));
+                        match res {
+                            Ok(Some(rec)) => writeln!(
+                                writer,
+                                "Paused goal ({}/{} rounds): {}",
+                                rec.rounds_used, rec.max_rounds, rec.objective
+                            )?,
+                            Ok(None) => writeln!(writer, "No active goal to pause.")?,
+                            Err(e) => writeln!(writer, "Goal pause error: {e}")?,
+                        }
                     } else if g.eq_ignore_ascii_case("clear") {
-                        active_goal = None;
-                        writeln!(writer, "Cleared active goal.")?;
+                        let res = app
+                            .goal_store
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+                            .and_then(|mut store| store.clear().map_err(anyhow::Error::from));
+                        match res {
+                            Ok(()) => writeln!(writer, "Cleared durable goal.")?,
+                            Err(e) => writeln!(writer, "Goal clear error: {e}")?,
+                        }
+                    } else if g.eq_ignore_ascii_case("resume") {
+                        let res = app
+                            .goal_store
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+                            .and_then(|mut store| {
+                                let resumed = store.resume().map_err(anyhow::Error::from)?;
+                                let brief = store.render_goal_brief().unwrap_or_default();
+                                Ok((resumed, brief))
+                            });
+                        match res {
+                            Ok((Some(rec), brief)) => {
+                                writeln!(
+                                    writer,
+                                    "Resumed durable goal ({}, round {}/{}): {}",
+                                    rec.id, rec.rounds_used, rec.max_rounds, rec.objective
+                                )?;
+                                kickoff_turn = Some(KickoffTurn {
+                                    display_text: format!("Resume goal: {}", rec.objective),
+                                    model_prompt: format!(
+                                        "Resume and continue the active durable goal from its saved checkpoint. Inspect current workspace state first, complete all remaining work and criteria, and call `goal(action=\"complete\", summary=...)` only once verified.\n\n{brief}"
+                                    ),
+                                    badge: Some("goal resume".to_string()),
+                                    goal_override: Some(rec.objective),
+                                });
+                            }
+                            Ok((None, _)) => writeln!(writer, "No saved goal to resume.")?,
+                            Err(e) => writeln!(writer, "Goal resume error: {e}")?,
+                        }
                     } else {
-                        active_goal = Some(g.to_string());
-                        writeln!(writer, "Active goal set: {g}")?;
+                        let max_rounds = app.config.loop_cfg.goal_max_rounds;
+                        let res = app
+                            .goal_store
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("goal store lock poisoned"))
+                            .and_then(|mut store| {
+                                store
+                                    .set_objective(g, max_rounds)
+                                    .map_err(anyhow::Error::from)
+                            });
+                        match res {
+                            Ok(rec) => {
+                                writeln!(
+                                    writer,
+                                    "Durable goal started ({}, max {} rounds): {}",
+                                    rec.id, rec.max_rounds, rec.objective
+                                )?;
+                                kickoff_turn = Some(KickoffTurn {
+                                    display_text: rec.objective.clone(),
+                                    model_prompt: rec.objective.clone(),
+                                    badge: Some("goal".to_string()),
+                                    goal_override: Some(rec.objective),
+                                });
+                            }
+                            Err(e) => writeln!(writer, "Goal error: {e}")?,
+                        }
                     }
+                }
+                "/swarm" => {
+                    kickoff_turn = handle_swarm_repl(&app, writer, args).await?;
                 }
                 "/profile" => {
                     let target = args;
@@ -7327,23 +9145,43 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                     )?;
                 }
             }
-            continue;
+            if kickoff_turn.is_none() {
+                continue;
+            }
         }
-        if line == "/" {
+        if kickoff_turn.is_none() && line == "/" {
             writeln!(writer, "Type a command after / (or /help).")?;
             continue;
         }
 
         let active_provider_cfg = app.current_provider();
         if !provider_is_ready(&active_provider_cfg) {
-            writeln!(
-                writer,
-                "No LLM provider configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama, or use /tool <name> to invoke tools directly."
-            )?;
+            if kickoff_turn.is_some() {
+                writeln!(
+                    writer,
+                    "State saved, but no LLM provider is configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama / OpenCode (sub:opencode via opencode acp), then run /goal resume or send a prompt."
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "No LLM provider configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama / OpenCode (sub:opencode via opencode acp), or use /tool <name> to invoke tools directly."
+                )?;
+            }
             continue;
         }
 
-        let augmented = app.expand_prompt_mentions(line).await;
+        let (prompt_source, goal_owned) = if let Some(kt) = kickoff_turn.take() {
+            let active_goal_fallback = read_goal_record(&app)
+                .filter(|r| r.status == GoalStatus::Active)
+                .map(|r| r.objective);
+            (kt.model_prompt, kt.goal_override.or(active_goal_fallback))
+        } else {
+            let active_goal = read_goal_record(&app)
+                .filter(|r| r.status == GoalStatus::Active)
+                .map(|r| r.objective);
+            (line.to_string(), active_goal)
+        };
+        let augmented = app.expand_prompt_mentions(&prompt_source).await;
         let provider: Arc<dyn LlmProvider> =
             match app.build_provider_for_workspace(&active_provider_cfg) {
                 Ok(p) => p,
@@ -7373,16 +9211,21 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         } else {
             None
         };
+        app.sync_stream_sinks(stream_sink.clone());
+        let _stream_sink_guard = StreamSinkGuard {
+            app: Arc::clone(&app),
+        };
 
-        match app
+        let turn_res = app
             .run_prompt_streaming(
                 &augmented,
-                active_goal.as_deref(),
+                goal_owned.as_deref(),
                 Some(provider),
                 stream_sink,
             )
-            .await
-        {
+            .await;
+        drop(_stream_sink_guard);
+        match turn_res {
             Ok(out) => {
                 renderer.clear_progress();
                 if is_tty {
@@ -7445,7 +9288,7 @@ fn persist_safe_compaction_checkpoint(app: &ArahAgentApp) -> (usize, usize, usiz
         .unwrap_or_default();
     let cm = ContextManager::new(
         "arah-agent compaction",
-        app.config.loop_cfg.context_token_budget,
+        app.active_context_window(),
         app.config.loop_cfg.compaction_trigger_ratio,
     );
     let before = cm.build_context(&hist, None, &live_uids);

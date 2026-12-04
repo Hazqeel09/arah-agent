@@ -60,13 +60,13 @@ pub struct Cli {
 pub enum Commands {
     /// Start an interactive agent terminal session (default when no subcommand is passed).
     Chat,
-    /// Configure BYOS subscription (Antigravity/Codex/Kimi/Claude), OpenRouter PKCE, or API key.
+    /// Configure BYOS subscription (Antigravity/Codex/Kimi/Claude/OpenCode), OpenRouter PKCE, or API key.
     Login,
-    /// Run the official MCP 2025-03-26 JSON-RPC 2.0 stdio server (for Antigravity, Claude, Codex, Kimi).
+    /// Run the official MCP 2025-03-26 JSON-RPC 2.0 stdio server (for Antigravity, Claude, Codex, Kimi, OpenCode).
     Mcp,
-    /// Install `arah-agent mcp` + Arah paradigm SKILL.md into Antigravity, Claude Code, Codex, or Kimi.
+    /// Install `arah-agent mcp` + Arah paradigm SKILL.md into Antigravity, Claude Code, Codex, Kimi, or OpenCode.
     SetupMcp {
-        /// Target harness: `antigravity`, `claude`, `codex`, or `kimi`.
+        /// Target harness: `antigravity`, `claude`, `codex`, `kimi`, or `opencode`.
         target: String,
         /// Install into user-global config (`~/.gemini/config/mcp_config.json`, etc.) instead of workspace.
         #[arg(long)]
@@ -86,6 +86,30 @@ pub enum Commands {
         prompt: String,
         #[arg(long)]
         goal: Option<String>,
+    },
+    /// Run or inspect a stigmergic proof-carrying multi-agent swarm.
+    Swarm {
+        /// Goal prompt (starts a swarm turn) or subcommand (`status`, `board`, `stop`).
+        args: Vec<String>,
+        /// Maximum concurrent workers (1..=6, default 4).
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Use isolated git worktrees (default true; pass --worktrees false or --no-worktrees for lease-only shared workspace).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        worktrees: bool,
+        /// Disable git worktree isolation and use lease-only shared workspace mode.
+        #[arg(
+            long = "no-worktrees",
+            default_value_t = false,
+            conflicts_with = "worktrees"
+        )]
+        no_worktrees: bool,
+        /// Optional total cost cap in USD.
+        #[arg(long)]
+        budget_usd: Option<f64>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Execute a single registered tool directly (useful for scripts and remote automation).
     Tool {
@@ -459,13 +483,205 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
             if app.config.provider.name == "mock" {
                 eprintln!(
-                    "Note: using built-in mock provider; run 'arah-agent login' to connect Antigravity/Codex/Kimi subscriptions or OpenRouter/DeepSeek/OpenAI/Anthropic/Gemini/Ollama."
+                    "Note: using built-in mock provider; run 'arah-agent login' to connect Antigravity/Codex/Kimi/OpenCode subscriptions or OpenRouter/DeepSeek/OpenAI/Anthropic/Gemini/Ollama."
                 );
             }
             let expanded = app.expand_prompt_mentions(&prompt).await;
             let out = app.run_prompt(&expanded, goal.as_deref(), None).await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             app.shutdown().await?;
+        }
+        Commands::Swarm {
+            args,
+            workers,
+            worktrees,
+            no_worktrees,
+            budget_usd,
+            json: json_out,
+        } => {
+            let app =
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
+            let first = args.first().map(|s| s.trim().to_ascii_lowercase());
+            let use_worktrees = worktrees && !no_worktrees;
+
+            if args.is_empty() || (args.len() == 1 && first.as_deref() == Some("status")) {
+                let snap = app.swarm.status(None).await?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&app.swarm_status_json(snap.as_ref()))?
+                    );
+                } else if let Some(s) = snap {
+                    println!("Swarm: {} ({})", s.manifest.swarm_id, s.manifest.status);
+                    println!("Goal: {}", s.manifest.goal);
+                    let budget_label = if s.max_cost_usd > 0.0 {
+                        format!("${:.4} / ${:.4}", s.spent_cost_usd, s.max_cost_usd)
+                    } else {
+                        format!("${:.4} / unlimited", s.spent_cost_usd)
+                    };
+                    println!(
+                        "Workers: {} total ({} active, {} pending verification) | Budget: {budget_label}",
+                        s.manifest.workers.len(),
+                        s.active_worker_count,
+                        s.pending_unverified_count
+                    );
+                    for w in s.manifest.workers.values() {
+                        let files = w
+                            .receipt
+                            .as_ref()
+                            .map(|r| r.files_changed.len())
+                            .unwrap_or(0);
+                        println!(
+                            "  - {} ({}) status={} verified={} files={files}",
+                            w.name,
+                            w.role.as_str(),
+                            w.status.as_str(),
+                            w.verified
+                        );
+                    }
+                } else {
+                    println!(
+                        "No active swarm in workspace. Start one with: arah-agent swarm \"<goal>\""
+                    );
+                }
+                app.shutdown().await?;
+            } else if first.as_deref() == Some("board") && args.len() <= 2 {
+                let limit = args
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .clamp(1, 500);
+                if let Some(sid) = app.swarm.active_swarm_id() {
+                    let entries = app.swarm.read_board(Some(&sid), None, Some(limit)).await?;
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "swarm_id": sid,
+                                "entries": entries,
+                            }))?
+                        );
+                    } else if entries.is_empty() {
+                        println!("Swarm board '{sid}' is empty.");
+                    } else {
+                        println!("Swarm board '{sid}' ({} entries):", entries.len());
+                        for e in &entries {
+                            let mentions = if e.mentions.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [@{}]", e.mentions.join(", @"))
+                            };
+                            println!(
+                                "  #{} [{}] {}{}: {}",
+                                e.seq,
+                                e.kind.as_str(),
+                                e.author,
+                                mentions,
+                                e.body
+                            );
+                        }
+                    }
+                } else if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "swarm_id": serde_json::Value::Null,
+                            "entries": [],
+                        }))?
+                    );
+                } else {
+                    println!("No active swarm board in workspace.");
+                }
+                app.shutdown().await?;
+            } else if first.as_deref() == Some("stop") && args.len() <= 2 {
+                let cleanup = args
+                    .get(1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("cleanup"));
+                let snap = app.swarm.stop_swarm(None, true, cleanup).await?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&app.swarm_status_json(Some(&snap)))?
+                    );
+                } else {
+                    println!(
+                        "Stopped swarm '{}' (status={}, workers={}).",
+                        snap.manifest.swarm_id,
+                        snap.manifest.status,
+                        snap.manifest.workers.len()
+                    );
+                }
+                app.shutdown().await?;
+            } else {
+                let goal_text = args.join(" ").trim().to_string();
+                if goal_text.is_empty() {
+                    app.shutdown().await?;
+                    anyhow::bail!(
+                        "swarm requires a goal prompt or subcommand (status | board | stop)"
+                    );
+                }
+                if app.config.provider.name == "mock" {
+                    eprintln!(
+                        "Note: using built-in mock provider; run 'arah-agent login' to connect Antigravity/Codex/Kimi/OpenCode subscriptions or OpenRouter/DeepSeek/OpenAI/Anthropic/Gemini/Ollama."
+                    );
+                }
+                let manifest = app
+                    .swarm
+                    .init_swarm(&goal_text, use_worktrees, Some(workers), budget_usd, None)
+                    .await?;
+                let expanded_goal = app.expand_prompt_mentions(&goal_text).await;
+                let isolation_desc = if manifest.use_worktrees && manifest.base_snapshot.is_some() {
+                    "isolated git worktrees"
+                } else {
+                    "shared workspace with SQLite file leases"
+                };
+                let budget_desc = if manifest.max_cost_usd > 0.0 {
+                    format!("${:.4}", manifest.max_cost_usd)
+                } else {
+                    "unlimited".to_string()
+                };
+                let coordinator_prompt = format!(
+                    "You are the Coordinator for stigmergic proof-carrying swarm '{}' (isolation: {isolation_desc}, max_workers: {}, budget: {budget_desc}).\n\
+                    Execute this goal using the `swarm` tool with strict author/verifier separation:\n\
+                    1. Decompose the goal into cleanly scoped, non-overlapping subtasks and file leases.\n\
+                    2. Spawn parallel `author` workers (and read-only `explorer` workers if needed) via `swarm` action `spawn` against swarm '{}'.\n\
+                    3. Wait for workers with `swarm` action `wait` and inspect their diffs via `swarm` action `diff`.\n\
+                    4. Spawn independent read-only `verifier` worker(s) (`role=\"verifier\"`, `target_worker=\"<author>\"`) to audit each author's worktree, run tests/checks, and record adversarial verification receipts via `swarm` action `verify`.\n\
+                    5. Merge ONLY independently verified artifacts via `swarm` action `merge`, verify the integrated workspace, and report concise verified receipts and paths.\n\n\
+                    Goal:\n{expanded_goal}",
+                    manifest.swarm_id, manifest.max_workers, manifest.swarm_id
+                );
+                let outcome = app
+                    .run_prompt(&coordinator_prompt, Some(&goal_text), None)
+                    .await?;
+                let final_snap = app.swarm.status(Some(&manifest.swarm_id)).await?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "swarm": app.swarm_status_json(final_snap.as_ref()),
+                            "outcome": outcome,
+                        }))?
+                    );
+                } else {
+                    if !outcome.final_response.trim().is_empty() {
+                        println!("{}", outcome.final_response);
+                    }
+                    if let Some(s) = final_snap {
+                        let verified_cnt =
+                            s.manifest.workers.values().filter(|w| w.verified).count();
+                        println!(
+                            "\n[swarm {} | status={} | verified={}/{} | cost=${:.4}]",
+                            s.manifest.swarm_id,
+                            s.manifest.status,
+                            verified_cnt,
+                            s.manifest.workers.len(),
+                            s.spent_cost_usd
+                        );
+                    }
+                }
+                app.shutdown().await?;
+            }
         }
         Commands::Tool { name, args } => {
             let app = ArahAgentApp::boot(&ws, load_opts).await?;
@@ -745,7 +961,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
 }
 
 fn print_shell_completions(shell: &str) -> Result<()> {
-    let cmds = "chat login mcp setup-mcp set-profile inspect doctor completions run tool daemon agent connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
+    let cmds = "chat login mcp setup-mcp set-profile inspect doctor completions run swarm tool daemon agent connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
     let bins = "arah-agent arah-agent-bare arah-agent-arah arah-agent-demotic arah-agent-science";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => {
@@ -754,10 +970,14 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20 local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
                  \x20 if [[ $COMP_CWORD -eq 1 ]]; then\n\
                  \x20   COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n\
+                 \x20 elif [[ \"${{COMP_WORDS[1]}}\" == \"setup-mcp\" && $COMP_CWORD -eq 2 ]]; then\n\
+                 \x20   COMPREPLY=( $(compgen -W \"antigravity claude codex kimi opencode\" -- \"$cur\") )\n\
+                 \x20 elif [[ \"${{COMP_WORDS[1]}}\" == \"swarm\" && $COMP_CWORD -eq 2 ]]; then\n\
+                 \x20   COMPREPLY=( $(compgen -W \"status board stop\" -- \"$cur\") )\n\
                  \x20 elif [[ \"${{COMP_WORDS[1]}}\" == \"agent\" && $COMP_CWORD -eq 2 ]]; then\n\
                  \x20   COMPREPLY=( $(compgen -W \"list start prompt wait read explain mark-seen report-state reload-manifests stop\" -- \"$cur\") )\n\
                  \x20 else\n\
-                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --global --socket --unix-socket --help --version\" -- \"$cur\") )\n\
+                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --global --socket --unix-socket --workers --worktrees --no-worktrees --budget-usd --json --help --version\" -- \"$cur\") )\n\
                  \x20 fi\n\
                  }}\n\
                  for _b in {bins}; do complete -F _arah_agent_completions \"$_b\"; done"
@@ -770,14 +990,15 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20 local -a commands\n\
                  \x20 commands=(\n\
                  \x20   'chat:Start interactive terminal session'\n\
-                 \x20   'login:Configure BYOS subscription, OAuth PKCE, or API key'\n\
+                 \x20   'login:Configure BYOS subscription (Antigravity/Codex/Kimi/Claude/OpenCode), OAuth PKCE, or API key'\n\
                  \x20   'mcp:Run official MCP 2025-03-26 JSON-RPC stdio server'\n\
-                 \x20   'setup-mcp:Install arah-agent MCP bridge into Antigravity, Claude, Codex, or Kimi'\n\
+                 \x20   'setup-mcp:Install arah-agent MCP bridge into Antigravity, Claude, Codex, Kimi, or OpenCode'\n\
                  \x20   'set-profile:Persist default profile'\n\
                  \x20   'inspect:Inspect plugins, chains, tools, and venvs'\n\
                  \x20   'doctor:Run full environment diagnostics'\n\
                  \x20   'completions:Generate shell completions'\n\
                  \x20   'run:Execute a single prompt turn'\n\
+                 \x20   'swarm:Run or inspect a stigmergic proof-carrying multi-agent swarm (status|board|stop|<goal>)'\n\
                  \x20   'tool:Invoke a registered tool directly'\n\
                  \x20   'daemon:Start E2EE v2 remote daemon & local Unix socket'\n\
                  \x20   'agent:Manage multi-harness background agents (list|start|prompt|wait|read|explain|stop)'\n\
@@ -796,6 +1017,16 @@ fn print_shell_completions(shell: &str) -> Result<()> {
             for b in bins.split_whitespace() {
                 for c in cmds.split_whitespace() {
                     println!("complete -c {b} -f -n '__fish_use_subcommand' -a '{c}'");
+                }
+                for target in ["antigravity", "claude", "codex", "kimi", "opencode"] {
+                    println!(
+                        "complete -c {b} -f -n '__fish_seen_subcommand_from setup-mcp' -a '{target}'"
+                    );
+                }
+                for sub in ["status", "board", "stop"] {
+                    println!(
+                        "complete -c {b} -f -n '__fish_seen_subcommand_from swarm' -a '{sub}'"
+                    );
                 }
             }
         }

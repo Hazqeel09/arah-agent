@@ -84,6 +84,9 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
                 | "kimi-code"
                 | "claude-sub"
                 | "claude-cli"
+                | "opencode"
+                | "opencode-sub"
+                | "opencode-cli"
                 | "acp"
         )
     {
@@ -146,6 +149,18 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             long_input_per_m: None,
             long_output_per_m: None,
             context_window: 200_000,
+        });
+    }
+    if m_dash.contains("deepseek-flash") || m_dash.contains("deepseek-v4") {
+        return Some(ModelPricing {
+            input_per_m: 0.27,
+            cached_input_per_m: 0.07,
+            cache_write_per_m: 0.27,
+            output_per_m: 1.10,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 1_048_576,
         });
     }
     if m_dash.contains("deepseek-reasoner") || m_dash.contains("deepseek-r1") {
@@ -465,6 +480,32 @@ pub enum StreamEvent {
         summary: String,
         revision_id: Option<String>,
         details: Option<String>,
+    },
+    SubagentProgress {
+        subagent_id: String,
+        role: String,
+        state: String,
+        turn: usize,
+        active_tool: Option<String>,
+        elapsed_ms: u64,
+        guard_blocks: usize,
+    },
+    GoalProgress {
+        round: usize,
+        max_rounds: usize,
+        status: String,
+        summary: String,
+    },
+    Compaction {
+        before_tokens: usize,
+        after_tokens: usize,
+        summary_preview: String,
+    },
+    SwarmUpdate {
+        swarm_id: String,
+        kind: String,
+        actor: String,
+        summary: String,
     },
 }
 
@@ -877,7 +918,7 @@ pub fn resolve_api_key(env_key: &str, explicit: Option<&str>) -> Option<String> 
 }
 
 /// Unified provider factory supporting `mock`, official BYOS subscription drivers
-/// (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`, `sub:acp`),
+/// (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`, `sub:opencode`, `sub:acp`),
 /// native `anthropic`, and OpenAI-compatible HTTP endpoints.
 pub fn build_provider(
     cfg: &ProviderConfig,
@@ -888,6 +929,7 @@ pub fn build_provider(
         return match kind {
             crate::byos::ByosKind::Antigravity
             | crate::byos::ByosKind::Kimi
+            | crate::byos::ByosKind::OpenCode
             | crate::byos::ByosKind::CustomAcp => Ok(Arc::new(
                 crate::byos::AcpSubscriptionProvider::new(kind, cfg.clone()),
             )),
@@ -1016,7 +1058,7 @@ impl OpenAICompatibleProvider {
         self
     }
 
-    fn build_request_body(
+    pub(crate) fn build_request_body(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
@@ -1040,14 +1082,18 @@ impl OpenAICompatibleProvider {
         let is_openrouter_anthropic = prov_lc == "openrouter"
             && (self.config.model.to_ascii_lowercase().contains("claude")
                 || self.config.model.to_ascii_lowercase().contains("gemini"));
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| m.role == "user" && !m.ephemeral);
         let mut seen_non_system = false;
         let mut built: Vec<BuiltMsg> = Vec::with_capacity(messages.len());
 
-        for m in messages {
+        for (idx, m) in messages.iter().enumerate() {
             let is_leading_system = m.role == "system" && !seen_non_system;
             if m.role != "system" {
                 seen_non_system = true;
             }
+            let keep_reasoning = last_user_idx.is_none_or(|lu| idx > lu);
             if is_leading_system {
                 built.push(BuiltMsg::System(m.content.clone()));
             } else if m.role == "assistant" && !m.tool_calls.is_empty() {
@@ -1075,13 +1121,13 @@ impl OpenAICompatibleProvider {
                     "content": content_val,
                     "tool_calls": tcs,
                 });
-                if let Some(rc) = &m.reasoning_content {
+                if keep_reasoning && let Some(rc) = &m.reasoning_content {
                     obj["reasoning_content"] = Value::String(rc.clone());
                 }
                 built.push(BuiltMsg::Assistant(obj));
             } else if m.role == "assistant" {
                 let mut obj = json!({"role": "assistant", "content": m.content});
-                if let Some(rc) = &m.reasoning_content {
+                if keep_reasoning && let Some(rc) = &m.reasoning_content {
                     obj["reasoning_content"] = Value::String(rc.clone());
                 }
                 built.push(BuiltMsg::Assistant(obj));

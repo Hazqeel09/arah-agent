@@ -36,9 +36,10 @@ pub use inspector::{
 };
 pub use keybinds::{KNOWN_ACTIONS, KeyDispatch, KeybindAction, KeybindRouter};
 pub use markdown::{
-    BRAILLE_SPINNER, DetailLevel, ProofTier, ToolCardData, UserMessageMeta, render_compact_header,
-    render_context_bar, render_markdown, render_refinement_card, render_thinking_block,
-    render_tool_card, render_tool_card_compressed, render_unified_diff, render_user_message,
+    BRAILLE_SPINNER, DetailLevel, ProofTier, ToolCardData, UserMessageMeta,
+    format_duration_compact, render_compact_header, render_context_bar, render_markdown,
+    render_refinement_card, render_thinking_block, render_thinking_summary_line, render_tool_card,
+    render_tool_card_compressed, render_unified_diff, render_user_message,
     render_user_message_card, render_welcome_header, user_message_will_fold,
 };
 pub use renderer::{
@@ -58,8 +59,9 @@ pub use terminal::{
 pub use theme::{
     ColorCapability, ResolvedTheme, display_width, osc7_cwd, osc8_hyperlink, osc9_4_progress,
     osc52_clipboard, osc52_clipboard_text, osc7501_program_status, rgb_to_ansi256,
-    sanitize_display_text, sanitize_osc_param, scroll_tail_to_width, truncate_ansi_to_width,
-    truncate_to_width, visible_width, wcag_contrast_ratio,
+    sanitize_display_text, sanitize_osc_param, scroll_tail_to_width, style_wrapping_resets,
+    truncate_ansi_to_width, truncate_ansi_with_ellipsis, truncate_to_width, visible_width,
+    wcag_contrast_ratio,
 };
 
 #[cfg(test)]
@@ -1440,5 +1442,280 @@ mod tests {
             Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
                 if command == "theme" && query == "dar"
         ));
+    }
+
+    #[test]
+    fn gfm_table_inline_markdown_escapes_alignment_and_narrow_width() {
+        let dark = ResolvedTheme::resolve("dark");
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+
+        // truncate_ansi_with_ellipsis & style_wrapping_resets
+        assert_eq!(truncate_ansi_with_ellipsis("short", 10), "short");
+        assert_eq!(truncate_ansi_with_ellipsis("\x1b[1mhello\x1b[0m", 0), "");
+        let styled_trunc = truncate_ansi_with_ellipsis("\x1b[1mhello world\x1b[0m", 6);
+        assert_eq!(visible_width(&styled_trunc), 6);
+        assert!(styled_trunc.contains("hello…"));
+        assert!(styled_trunc.ends_with("\x1b[0m"));
+        let link_trunc = truncate_ansi_with_ellipsis(
+            &format!(
+                "{}{}",
+                dark.accent_sgr,
+                osc8_hyperlink("https://example.com", "Documentation")
+            ),
+            5,
+        );
+        assert_eq!(visible_width(&link_trunc), 5);
+        assert!(link_trunc.contains("Docu…"));
+        assert!(link_trunc.ends_with("\x1b]8;;\x1b\\\x1b[0m"));
+
+        let hdr_prefix = format!("{}{}", dark.accent_sgr, dark.bold_sgr);
+        let wrapped = style_wrapping_resets(
+            &hdr_prefix,
+            &format!("{}code{} tail", dark.code_bg_sgr, dark.reset_sgr),
+            &dark.reset_sgr,
+        );
+        assert!(wrapped.starts_with(&hdr_prefix));
+        assert!(wrapped.contains(&format!("\x1b[0m{hdr_prefix} tail")));
+        assert!(wrapped.ends_with("\x1b[0m"));
+        assert_eq!(style_wrapping_resets("", "plain", ""), "plain");
+
+        // Rich GFM table with bold `**bm25**`, inline code pipe `` `code | pipe` ``,
+        // escaped pipe `a \| b`, center/right alignments, header inline code, and body stop on heading
+        let md = "\
+| `idx` Method | Center | RightScore |
+| :--- | :---: | ---: |
+| **bm25** | 42 | `code | pipe` |
+| dense | a \\| b | 7 |
+# After Table | Heading";
+
+        let rendered = render_markdown(&dark, md, 80);
+        assert!(!rendered.contains("**"));
+        assert!(rendered.contains("bm25"));
+        assert!(rendered.contains("code | pipe"));
+        assert!(rendered.contains("a | b"));
+        assert!(rendered.contains(&format!("\x1b[0m{hdr_prefix} Method")));
+        assert!(rendered.contains("After Table | Heading"));
+
+        let box_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| {
+                l.contains('┌')
+                    || l.contains('├')
+                    || l.contains('└')
+                    || l.trim_start().contains('│')
+            })
+            .collect();
+        assert_eq!(box_lines.len(), 6);
+        let box_w = visible_width(box_lines[0]);
+        assert!(box_w <= 80);
+        for bl in &box_lines {
+            assert_eq!(
+                visible_width(bl),
+                box_w,
+                "all table box rows must have identical visible width"
+            );
+        }
+
+        // Verify exact alignment in plain mode
+        let plain_md = render_markdown(&plain, md, 80);
+        assert!(!plain_md.contains("**"));
+        let plain_rows: Vec<&str> = plain_md
+            .lines()
+            .filter(|l| l.trim_start().starts_with('│'))
+            .collect();
+        assert_eq!(plain_rows.len(), 3);
+        assert!(plain_rows[1].contains("│ bm25       │   42   │ code | pipe │"));
+        assert!(plain_rows[2].contains("│ dense      │ a | b  │           7 │"));
+
+        // Narrow 32-col terminal: ZERO literal `**`, exact aligned borders, ZERO overflow
+        let narrow = render_markdown(&dark, md, 32);
+        assert!(!narrow.contains("**"));
+        let narrow_box: Vec<&str> = narrow
+            .lines()
+            .filter(|l| l.contains('┌') || l.contains('├') || l.contains('└') || l.contains('│'))
+            .collect();
+        assert_eq!(narrow_box.len(), 6);
+        let narrow_w = visible_width(narrow_box[0]);
+        assert!(
+            narrow_w <= 32,
+            "narrow table overflowed 32 cols: {narrow_w}"
+        );
+        for nl in &narrow_box {
+            assert_eq!(visible_width(nl), narrow_w);
+            assert!(!nl.contains('▌') && !nl.contains('┃'));
+        }
+
+        // Ultra-narrow fallback: 8 columns at width 24 -> non-box list <= 24 cols
+        let wide_cols = "\
+| A | B | C | D | E | F | G | H |
+| - | - | - | - | - | - | - | - |
+| **v1** | v2 | v3 | v4 | v5 | v6 | v7 | v8 |";
+        let fallback = render_markdown(&dark, wide_cols, 24);
+        assert!(!fallback.contains('┌'));
+        assert!(!fallback.contains("**"));
+        assert!(fallback.contains("v1"));
+        for fl in fallback.lines() {
+            assert!(
+                visible_width(fl) <= 24,
+                "fallback table row overflowed 24 cols: {}",
+                visible_width(fl)
+            );
+        }
+    }
+
+    #[test]
+    fn new_file_write_card_diff_priority_durations_and_thinking_summary() {
+        let theme = ResolvedTheme::resolve("dark");
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+
+        // 1. format_duration_compact tiers + legacy render_tool_card formatting
+        assert_eq!(format_duration_compact(0), "0ms");
+        assert_eq!(format_duration_compact(999), "999ms");
+        assert_eq!(format_duration_compact(1_200), "1.2s");
+        assert_eq!(format_duration_compact(753_375), "12m 33s");
+        assert_eq!(format_duration_compact(3_661_000), "1h 1m");
+
+        let legacy_card = render_tool_card(&theme, "shell_run", true, None, 753_375, "ok", 80);
+        assert!(legacy_card.contains("12m 33s"));
+        assert!(!legacy_card.contains("753375ms"));
+
+        // 2. Brand-new write_file (`--- /dev/null` / `@@ -0,0`):
+        //    Compact & Details render crisp 1-line created summary (zero `+` wall),
+        //    real diff path wins over raw JSON args, Expanded shows 24 preview lines + extra count
+        let mut new_diff_lines = vec![
+            "--- /dev/null".to_string(),
+            "+++ b/src/new_mod.rs".to_string(),
+            "@@ -0,0 +1,30 @@".to_string(),
+        ];
+        for i in 1..=30 {
+            new_diff_lines.push(format!("+let item_{i} = {i};"));
+        }
+        let new_diff = new_diff_lines.join("\n");
+        let make_new_write = |detail| ToolCardData {
+            name: "write_file",
+            ok: true,
+            elapsed_ms: 45,
+            args_preview: Some("{\"path\":\"src/new_mod.rs\",\"content\":\"let item_1..."),
+            output_text: None,
+            total_lines: 30,
+            diff: Some(&new_diff),
+            detail,
+        };
+        let c_new = render_tool_card_compressed(&theme, &make_new_write(DetailLevel::Compact), 80);
+        let d_new = render_tool_card_compressed(&theme, &make_new_write(DetailLevel::Details), 80);
+        let e_new = render_tool_card_compressed(&theme, &make_new_write(DetailLevel::Expanded), 80);
+        assert_eq!(c_new, d_new);
+        assert_eq!(d_new.lines().count(), 2);
+        let summary_line = d_new.lines().nth(1).unwrap();
+        assert!(summary_line.contains("╰─"));
+        assert!(summary_line.contains("src/new_mod.rs"));
+        assert!(!summary_line.contains("{\"path\""));
+        assert!(summary_line.contains("created (+30 lines, Ctrl+O to inspect)"));
+        assert!(!d_new.contains("+let item_1"));
+        assert!(!d_new.contains("--- /dev/null"));
+
+        assert!(e_new.contains("let item_1 = 1;"));
+        assert!(e_new.contains("let item_24 = 24;"));
+        assert!(!e_new.contains("let item_25 = 25;"));
+        assert!(!e_new.contains("--- /dev/null"));
+        assert!(!e_new.contains("+++ b/src/new_mod.rs"));
+        assert!(!e_new.contains("@@ -0,0"));
+        assert!(e_new.contains("... +6 lines (Ctrl+O to inspect)"));
+
+        // Also detected via `@@ -0,0 ` without `--- /dev/null`
+        let new_hunk_only = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "write_file",
+                ok: true,
+                elapsed_ms: 12,
+                args_preview: Some("notes.md"),
+                output_text: None,
+                total_lines: 3,
+                diff: Some("@@ -0,0 +1,3 @@\n+a\n+b\n+c\n"),
+                detail: DetailLevel::Details,
+            },
+            80,
+        );
+        assert!(new_hunk_only.contains("created (+3 lines, Ctrl+O to inspect)"));
+        assert!(!new_hunk_only.contains("+a"));
+
+        // 3. Targeted hashline_edit still shows hunks in Details, prioritizes `+++ b/` path,
+        //    and skips redundant pre-hunk `--- `/`+++ ` headers
+        let edit_diff = "\
+--- a/src/target.rs
++++ b/src/target.rs
+@@ -10,3 +10,3 @@
+ fn keep() {}
+-let old_val = 1;
++let new_val = 2;";
+        let d_edit = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "hashline_edit",
+                ok: true,
+                elapsed_ms: 18,
+                args_preview: Some("{\"path\":\"src/target.rs\",\"edits\":[..."),
+                output_text: None,
+                total_lines: 6,
+                diff: Some(edit_diff),
+                detail: DetailLevel::Details,
+            },
+            80,
+        );
+        let edit_summary = d_edit.lines().nth(1).unwrap();
+        assert!(edit_summary.contains("src/target.rs"));
+        assert!(!edit_summary.contains("{\"path\""));
+        assert!(edit_summary.contains("+1") && edit_summary.contains("-1"));
+        assert!(d_edit.contains("@@ -10,3 +10,3 @@"));
+        assert!(d_edit.contains("-let old_val = 1;"));
+        assert!(d_edit.contains("+let new_val = 2;"));
+        assert!(!d_edit.contains("--- a/src/target.rs"));
+        assert!(!d_edit.contains("+++ b/src/target.rs"));
+
+        // Narrow 20-col safety for brand-new write_file across all tiers
+        for detail in [
+            DetailLevel::Compact,
+            DetailLevel::Details,
+            DetailLevel::Expanded,
+        ] {
+            let narrow_card = render_tool_card_compressed(&theme, &make_new_write(detail), 20);
+            for l in narrow_card.lines() {
+                assert!(
+                    visible_width(l) <= 20,
+                    "new-file write_file card overflowed 20 cols: {}",
+                    visible_width(l)
+                );
+                assert!(!l.contains('▌') && !l.contains('┃') && !l.contains('—'));
+            }
+        }
+
+        // 4. Thinking summary line & consistent `(Ctrl+O to inspect)` hint
+        let thinking_block = render_thinking_block(&theme, "l1\nl2\nl3\nl4", 2, 80);
+        assert!(thinking_block.contains("(Ctrl+O to inspect)"));
+        assert!(!thinking_block.contains("(Ctrl+O to expand)"));
+
+        let sum_one = render_thinking_summary_line(&theme, 1, 80);
+        assert!(sum_one.contains("◇") && sum_one.contains("thought (1 line · Ctrl+O to inspect)"));
+        let sum_many = render_thinking_summary_line(&theme, 12, 80);
+        assert!(
+            sum_many.contains("◇") && sum_many.contains("thought (12 lines · Ctrl+O to inspect)")
+        );
+        assert_eq!(render_thinking_summary_line(&theme, 0, 80), "");
+        assert_eq!(render_thinking_summary_line(&theme, 5, 0), "");
+
+        for th in [&theme, &plain] {
+            let narrow_sum = render_thinking_summary_line(th, 12, 24);
+            let lines: Vec<&str> = narrow_sum.lines().collect();
+            assert_eq!(lines.len(), 1);
+            assert!(
+                visible_width(lines[0]) <= 24,
+                "thinking summary overflowed 24 cols: {}",
+                visible_width(lines[0])
+            );
+            assert!(lines[0].contains('◇'));
+            assert!(!lines[0].contains('▌') && !lines[0].contains('┃'));
+            assert!(!lines[0].contains('—') && !lines[0].contains("--"));
+        }
     }
 }

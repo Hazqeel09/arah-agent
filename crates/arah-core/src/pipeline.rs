@@ -118,7 +118,24 @@ pub const FRONTIER_CORE_TOOLS: &[&str] = &[
     "tool_search",
     "tool_invoke",
     "context_manage",
+    "goal",
+    "swarm",
 ];
+
+/// Static Arah domain core tools automatically promoted into `active_specs(true)` when the
+/// `arah` plugin is mounted (kept 100% static & sorted identically across every turn for KV cache).
+pub const FRONTIER_ARAH_CORE_TOOLS: &[&str] = &[
+    "arah_director_rank",
+    "arah_donor_inspect",
+    "arah_prediction_cache",
+    "arah_plan_experiment",
+    "arah_xfer_and_surgery_audit",
+    "arah_zero_sgd_solve",
+    "arah_verifier_render_report",
+];
+
+/// Static Demotic core tools promoted into `active_specs(true)` when `demotic` is mounted without `arah`.
+pub const FRONTIER_DEMOTIC_CORE_TOOLS: &[&str] = &["demotic_openbox_brief", "demotic_call"];
 
 impl ToolStepSnapshot {
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -126,7 +143,7 @@ impl ToolStepSnapshot {
     }
 
     /// Returns either the full registered catalog (`progressive == false`) or the rock-stable
-    /// minimal frontier core subset (`progressive == true` when `tool_search` + `tool_invoke` exist).
+    /// plugin-aware minimal frontier core subset (`progressive == true` when `tool_search` + `tool_invoke` exist).
     pub fn active_specs(&self, progressive: bool) -> Vec<ToolSpec> {
         if !progressive
             || !self.tools.contains_key("tool_search")
@@ -134,10 +151,20 @@ impl ToolStepSnapshot {
         {
             return self.specs();
         }
+        let has_arah = self.tools.values().any(|t| t.spec.owner_plugin == "arah");
+        let has_demotic = self
+            .tools
+            .values()
+            .any(|t| t.spec.owner_plugin == "demotic");
         let filtered: Vec<ToolSpec> = self
             .tools
             .values()
-            .filter(|t| FRONTIER_CORE_TOOLS.contains(&t.spec.name.as_str()))
+            .filter(|t| {
+                let name = t.spec.name.as_str();
+                FRONTIER_CORE_TOOLS.contains(&name)
+                    || (has_arah && FRONTIER_ARAH_CORE_TOOLS.contains(&name))
+                    || (!has_arah && has_demotic && FRONTIER_DEMOTIC_CORE_TOOLS.contains(&name))
+            })
             .map(|t| t.spec.clone())
             .collect();
         if filtered.is_empty() {
@@ -254,15 +281,29 @@ impl ToolExecutionPipeline {
             .and_then(|m| m.get(tool_name).map(|t| t.spec.format_cli_help()))
     }
 
-    /// Keyword/prefix/owner search over all registered tools for zero-prefix-bust `tool_search`.
+    /// Ranked weighted partial-match search over all registered tools (name, owner, description,
+    /// parameter property keys, and parameter enum values) for zero-prefix-bust `tool_search`.
     pub fn search_specs(&self, query: &str, owner: Option<&str>, limit: usize) -> Vec<ToolSpec> {
         let q = query.trim().to_ascii_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().collect();
+        let mut terms: Vec<&str> = Vec::new();
+        for tok in q.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.len() >= 2 && !terms.contains(&tok) {
+                terms.push(tok);
+            }
+        }
+        if terms.is_empty() {
+            for tok in q.split_whitespace() {
+                if !tok.is_empty() && !terms.contains(&tok) {
+                    terms.push(tok);
+                }
+            }
+        }
         let owner_lc = owner.map(|o| o.trim().to_ascii_lowercase());
         let cap = limit.clamp(1, 100);
         let Ok(map) = self.tools.read() else {
             return Vec::new();
         };
+        let total_terms = terms.len();
         let mut scored: Vec<(i32, ToolSpec)> = map
             .values()
             .filter_map(|rt| {
@@ -273,25 +314,45 @@ impl ToolExecutionPipeline {
                 {
                     return None;
                 }
-                if terms.is_empty() {
+                if total_terms == 0 {
                     return Some((1, spec.clone()));
                 }
                 let name_lc = spec.name.to_ascii_lowercase();
                 let desc_lc = spec.description.to_ascii_lowercase();
                 let owner_l = spec.owner_plugin.to_ascii_lowercase();
+                let mut param_tokens = Vec::new();
+                collect_param_search_tokens(&spec.parameters, &mut param_tokens);
+                let param_text = param_tokens.join(" ");
+
                 let mut score = 0i32;
+                let mut matched_terms = 0usize;
+                if name_lc == q {
+                    score += 100;
+                }
                 for term in &terms {
                     if name_lc == *term {
                         score += 100;
+                        matched_terms += 1;
                     } else if name_lc.contains(term) {
                         score += 40;
-                    } else if owner_l == *term {
+                        matched_terms += 1;
+                    } else if owner_l == *term || owner_l.contains(term) {
                         score += 25;
+                        matched_terms += 1;
+                    } else if param_text.contains(term) {
+                        score += 20;
+                        matched_terms += 1;
                     } else if desc_lc.contains(term) {
                         score += 15;
-                    } else {
-                        return None;
+                        matched_terms += 1;
                     }
+                }
+                if matched_terms == 0 {
+                    return None;
+                }
+                score += ((matched_terms * 30) / total_terms) as i32;
+                if matched_terms == total_terms {
+                    score += 50;
                 }
                 Some((score, spec.clone()))
             })
@@ -596,5 +657,34 @@ impl ToolExecutionPipeline {
 
         outcome.elapsed_ms = t0.elapsed().as_millis() as u64;
         outcome
+    }
+}
+
+fn collect_param_search_tokens(schema: &Value, out: &mut Vec<String>) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_schema) in props {
+            out.push(prop_name.to_ascii_lowercase());
+            collect_param_search_tokens(prop_schema, out);
+        }
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+        for item in enum_vals {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        collect_param_search_tokens(items, out);
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for sub in arr {
+                collect_param_search_tokens(sub, out);
+            }
+        }
     }
 }

@@ -25,7 +25,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -39,7 +39,10 @@ use arah_tape::{
     ChainSpec, GrabSite, MultiGrabTransfer, NodeSpec, TapeGraphIR, TapeSlot, TapeStore,
     verify_tape_graph,
 };
-use arah_types::{ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, Variance};
+use arah_types::{
+    ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, ToolCallRequest,
+    Variance,
+};
 
 use crate::core_builtins::CoreServices;
 
@@ -141,7 +144,7 @@ impl Plugin for ArahPlugin {
         let pipe = Arc::clone(&svc.pipeline);
 
         register_existing_arah_tools(&pipe, &handle, &svc.workspace, config)?;
-        register_v12_arah_tools(&pipe, &handle, &svc.tape)?;
+        register_v12_arah_tools(&pipe, &handle, &svc.tape, &svc.workspace, config)?;
         register_arah_guards(&pipe, &handle, config)?;
         register_arah_vfs(&svc, &handle)?;
         register_arah_ttsr(&svc);
@@ -339,7 +342,10 @@ _arah_mcp.handle_request(_rpc)
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "fault_pattern": { "type": "string" },
+                        "fault_pattern": {
+                            "type": "string",
+                            "description": "Fault pattern key. Built-in patterns: causal_to_bidirectional_metamorphosis, multimodal_to_specialized_excision, few_pair_platonic_modality_bridge, cross_model_dark_memory_unlock, data_starved_classification, high_ece_miscalibration, representation_sink_collapse, localized_class_confusion, multiclass_nll_optimization, capacity_rank_starved, redundant_sublayer_depth, correlated_model_ensemble, high_sign_epistasis, robotics_linear_stabilization, multi_donor_imprint, regime_shift_brittleness, domain_shift_prior_anchored_map, inductive_null_space_confounder_centering, high_dim_ledoit_wolf_shrinkage. Unrecognized descriptions automatically fall back to fuzzy keyword matching."
+                        },
                         "capacity_verdict": { "type": "string", "description": "Optional CapacityVerdict string for DiagnosticPrecondition matching" },
                         "causal_share": { "type": "number", "description": "Optional causal share in [0, 1] for DiagnosticPrecondition matching" },
                         "epistasis_ratio": { "type": "number", "description": "Optional non-negative epistasis ratio for DiagnosticPrecondition matching" },
@@ -370,8 +376,87 @@ _arah_mcp.handle_request(_rpc)
                     let code = build_py_script(
                         &args,
                         r#"
+import re
 from arah import ProcedureLibrary
 from arah import fb as _afb
+
+_FUZZY_STOP_WORDS = frozenset({
+    "to", "of", "in", "on", "for", "and", "or", "the", "a", "an", "with", "from", "by", "into",
+})
+
+def _tokenize_fault(text):
+    return [
+        t for t in re.findall(r"[a-z0-9]+", str(text or "").lower())
+        if len(t) >= 2 and t not in _FUZZY_STOP_WORDS
+    ]
+
+def _fuzzy_match_library(_lib, _fault):
+    _q_tokens = _tokenize_fault(_fault)
+    if not _q_tokens:
+        return [], []
+    _q_set = set(_q_tokens)
+    _scored = []
+    for _p in getattr(_lib, "procedures", ()):
+        _fp = str(getattr(getattr(_p, "precondition", None), "fault_pattern", "") or "")
+        _name = str(getattr(_p, "name", "") or "")
+        _pid = str(getattr(_p, "procedure_id", "") or "")
+        _pipe = [str(s) for s in getattr(_p, "edit_pipeline", ())]
+        _checks = [str(c) for c in getattr(_p, "preservation_checks", ())]
+        _fams = [str(f) for f in getattr(_p, "verified_families", ())]
+        _reason = str(getattr(_p, "guardrail_reason", "") or "")
+        _primary_toks = set(_tokenize_fault(_fp) + _tokenize_fault(_name))
+        _secondary_toks = set(
+            _tokenize_fault(_pid)
+            + _tokenize_fault(" ".join(_pipe))
+            + _tokenize_fault(" ".join(_checks))
+            + _tokenize_fault(" ".join(_fams))
+            + _tokenize_fault(_reason)
+        )
+        _score = 0.0
+        for _qt in _q_set:
+            if _qt in _primary_toks:
+                _score += 2.0
+            elif _qt in _secondary_toks:
+                _score += 1.0
+            else:
+                _best_partial = 0.0
+                for _pt in _primary_toks:
+                    if len(_qt) >= 4 and len(_pt) >= 4 and (
+                        _qt in _pt or _pt in _qt or _qt[:4] == _pt[:4]
+                    ):
+                        _best_partial = max(_best_partial, 1.2)
+                for _st in _secondary_toks:
+                    if len(_qt) >= 4 and len(_st) >= 4 and (
+                        _qt in _st or _st in _qt or _qt[:4] == _st[:4]
+                    ):
+                        _best_partial = max(_best_partial, 0.6)
+                _score += _best_partial
+        if _score > 0.0:
+            _norm_score = _score / float(max(1, len(_q_set)))
+            _is_guard = bool(getattr(_p, "is_negative_guardrail", False))
+            _scored.append((_norm_score, _is_guard, float(getattr(_p, "success_rate", 0.0)), _pid, _fp, _p))
+    _scored.sort(key=lambda item: (-item[0], 1 if item[1] else 0, -item[2], item[3]))
+    _top = _scored[:5]
+    _fuzzy = []
+    _suggested = []
+    _seen_fp = set()
+    for _norm_score, _is_guard, _sr, _pid, _fp, _p in _top:
+        if _fp and _fp != "*" and _fp not in _seen_fp:
+            _seen_fp.add(_fp)
+            _suggested.append(_fp)
+        _fuzzy.append({
+            "procedure_id": _pid,
+            "name": str(getattr(_p, "name", "")),
+            "fault_pattern": _fp,
+            "is_negative_guardrail": _is_guard,
+            "edit_pipeline": list(getattr(_p, "edit_pipeline", ())),
+            "preservation_checks": list(getattr(_p, "preservation_checks", ())),
+            "success_rate": _sr,
+            "verified_families": list(getattr(_p, "verified_families", ())),
+            "guardrail_reason": getattr(_p, "guardrail_reason", None),
+            "match_score": round(_norm_score, 4),
+        })
+    return _fuzzy, _suggested
 
 def _arah_director_rank(_inp):
     _fault = str(_inp.get("fault_pattern", "") or "").strip()
@@ -390,8 +475,17 @@ def _arah_director_rank(_inp):
         _sig["epistasis_ratio"] = float(_inp["epistasis_ratio"])
 
     _lib = ProcedureLibrary.default_library()
+    _available_fault_patterns = sorted({
+        str(p.precondition.fault_pattern)
+        for p in getattr(_lib, "procedures", ())
+        if str(getattr(getattr(p, "precondition", None), "fault_pattern", "") or "") not in ("", "*")
+    })
     _matched_procs = _lib.match(_sig) if _sig.get("fault_pattern") else ()
     _matched_guards = _lib.matched_guardrails(_sig) if _sig.get("fault_pattern") else ()
+    _fuzzy_procs = []
+    _suggested_fault_patterns = []
+    if _fault and len(_matched_procs) == 0:
+        _fuzzy_procs, _suggested_fault_patterns = _fuzzy_match_library(_lib, _fault)
 
     _blocked_exact = {}
     _blocked_steps = {}
@@ -471,6 +565,9 @@ def _arah_director_rank(_inp):
             for g in _matched_guards
         ],
         "matched_guardrail_ids": [str(g.procedure_id) for g in _matched_guards],
+        "fuzzy_matched_procedures": _fuzzy_procs,
+        "suggested_fault_patterns": _suggested_fault_patterns,
+        "available_fault_patterns": _available_fault_patterns,
         "ranked": _ranked,
         "recommended": _ranked[0]["id"] if _ranked and not _ranked[0]["blocked_by_guardrail"] else None,
         "effective_independent_k": float(_pbound.k_eff),
@@ -732,18 +829,19 @@ _arah_render_report(_inp)
         )?;
     }
 
-    // 6. arah_donor_inspect (pure Rust symlink, sharded safetensors/index.json, digest_mode & MXFP readiness)
+    // 6. arah_donor_inspect (pure Rust smart HF/workspace resolver, inner symlink detection, sharded safetensors/index.json, digest_mode & MXFP readiness)
     {
+        let ws = workspace.to_path_buf();
         let threshold_mb = config.arah.large_donor_threshold_mb;
         let default_digest_mode = config.arah.donor_digest_mode.clone();
         pipe.register_tool(
             ToolSpec {
                 name: "arah_donor_inspect".into(),
-                description: "Safely inspect a donor file or sharded directory (resolves HF Hub symlinks, catches broken symlinks, honors config.arah.donor_digest_mode, recommends digest_mode='on_access' / allow_symlink_within for large/sharded donors, detects .safetensors / index.json shards and MXFP dtype readiness).".into(),
+                description: "Safely resolve and inspect a donor file, local model directory, or Hugging Face repo ID (org/repo -> workspace repo leaf, models/, checkpoints/, or HF Hub cache). Detects top-level and inner HF cache symlinks, emits exact non-directory open_target and open_hint, recommends digest_mode='on_access' / allow_symlink_within, and inspects .safetensors / index.json shards and MXFP dtype readiness.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
+                        "path": { "type": "string", "description": "Absolute path, workspace-relative path, or Hugging Face repo ID (e.g. google/medgemma-2-E4B-it)" },
                         "digest_mode": { "type": "string", "description": "Optional override: eager | parallel | on_access" }
                     },
                     "required": ["path"]
@@ -752,6 +850,7 @@ _arah_render_report(_inp)
                 owner_plugin: "arah".into(),
             },
             Arc::new(move |args| {
+                let ws = ws.clone();
                 let default_mode = default_digest_mode.clone();
                 Box::pin(async move {
                     let raw = args
@@ -764,7 +863,7 @@ _arah_render_report(_inp)
                         .get("digest_mode")
                         .and_then(Value::as_str)
                         .unwrap_or(&default_mode);
-                    inspect_donor_path(raw, threshold_mb, mode_override)
+                    inspect_donor_path(raw, &ws, threshold_mb, mode_override)
                 })
             }),
         )?;
@@ -809,8 +908,16 @@ _arah_render_report(_inp)
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "protocol_kind": { "type": "string", "description": "fresh_batches | decision_only_reuse | thresholdout_budgeted | final_holdout_only" },
-                        "guarantee_type": { "type": "string", "description": "online_fdr | fwer | bounded_risk | fresh_holdout" },
+                        "protocol_kind": {
+                            "type": "string",
+                            "enum": ["fresh_batches", "decision_only_reuse", "thresholdout_budgeted", "final_holdout_only"],
+                            "description": "fresh_batches | decision_only_reuse | thresholdout_budgeted | final_holdout_only"
+                        },
+                        "guarantee_type": {
+                            "type": "string",
+                            "enum": ["online_fdr", "fwer", "bounded_risk", "fresh_holdout"],
+                            "description": "online_fdr | fwer | bounded_risk | fresh_holdout"
+                        },
                         "null_hypothesis": { "type": "string" },
                         "error_budget_alpha": { "type": "number" },
                         "dependence_assumption": { "type": "string" },
@@ -823,10 +930,28 @@ _arah_render_report(_inp)
                                 "type": "object",
                                 "properties": {
                                     "step_id": { "type": "string" },
-                                    "actor": { "type": "string" },
+                                    "actor": {
+                                        "type": "string",
+                                        "enum": ["author", "evaluator", "dashboard", "operator"],
+                                        "description": "Protocol step actor role: author | evaluator | dashboard | operator"
+                                    },
                                     "action": { "type": "string" },
-                                    "reads": { "type": "array", "items": { "type": "string" } },
-                                    "writes": { "type": "array", "items": { "type": "string" } },
+                                    "reads": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "enum": ["practice", "gate_raw", "gate_decision", "calibration", "holdout"]
+                                        },
+                                        "description": "Information channels read by this step"
+                                    },
+                                    "writes": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "enum": ["practice", "gate_raw", "gate_decision", "calibration", "holdout"]
+                                        },
+                                        "description": "Information channels written by this step"
+                                    },
                                     "panel_id": { "type": "string" },
                                     "item_digests": { "type": "array", "items": { "type": "string" } },
                                     "artifact_frozen": { "type": "boolean" },
@@ -1343,6 +1468,8 @@ fn register_v12_arah_tools(
     pipe: &Arc<ToolExecutionPipeline>,
     handle: &Arc<ArahServiceHandle>,
     tape: &Arc<RwLock<TapeStore>>,
+    workspace: &Path,
+    config: &Config,
 ) -> Result<()> {
     // 13. arah_prediction_cache (Author PID, workspace-scoped PredictionCache)
     {
@@ -1495,20 +1622,53 @@ _arah_prediction_cache(_inp, _cache_dir)
         )?;
     }
 
-    // 14. arah_plan_experiment (Author PID, live PredictionCache + plan_next_experiment + sample/minimax floors + TapeStore drop)
+    // 14. arah_plan_experiment (Author PID, live PredictionCache + plan_next_experiment + cold-start preregistration + sample/minimax/diagnostic floors + TapeStore drop)
     {
         let h = Arc::clone(handle);
         let tape = Arc::clone(tape);
         pipe.register_tool(
             ToolSpec {
                 name: "arah_plan_experiment".into(),
-                description: "Plan the highest-ROI cross-tier experiment using live workspace PredictionCache + arah.eval.sequential.plan_next_experiment + optional Chernoff-Stein / Fano-Le Cam floors; drops ExperimentPreRegistration onto TapeStore (non_markov_drop=true) and unlocks compute guards.".into(),
+                description: "Plan the highest-ROI cross-tier experiment using live workspace PredictionCache + arah.eval.sequential.plan_next_experiment + optional Chernoff-Stein / Fano-Le Cam floors and cold-start diagnostic planning; drops ExperimentPreRegistration onto TapeStore (non_markov_drop=true) and unlocks compute guards only when a real baseline proves orthogonal gain.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "dataset_digest": { "type": "string" },
-                        "baseline_errors": { "type": "object", "description": "Optional mapping of baseline_name -> error vector" },
-                        "baseline_cache_keys": { "type": "array", "items": { "type": "string" }, "description": "Optional PredictionCache keys for cached baseline streams" },
+                        "baseline_errors": { "type": "object", "description": "Required unless cold_start=true (at least one baseline error stream from baseline_errors or baseline_cache_keys). Mapping of baseline_name -> error vector." },
+                        "baseline_cache_keys": { "type": "array", "items": { "type": "string" }, "description": "Required unless cold_start=true (at least one baseline error stream from baseline_errors or baseline_cache_keys). PredictionCache keys for cached baseline streams." },
+                        "cold_start": { "type": "boolean", "description": "Enable cold-start pre-registration when no baseline error stream exists yet (ranks candidates by prior cost/correlation, runs optional sample/minimax/diagnostic planners, keeps remote GPU compute guard locked)." },
+                        "hypotheses": {
+                            "type": "array",
+                            "description": "Optional competing causal hypotheses [{name, prior_prob, description}] for arah.cap.planner.plan_diagnostic_experiment",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "prior_prob": { "type": "number" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["name", "prior_prob"]
+                            }
+                        },
+                        "experiments": {
+                            "type": "array",
+                            "description": "Optional candidate diagnostic experiments [{name, cost, pass_rate, likelihoods, description}] for arah.cap.planner.plan_diagnostic_experiment",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "cost": { "type": "number" },
+                                    "pass_rate": { "type": "number" },
+                                    "likelihoods": { "type": "object" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["name", "cost", "pass_rate", "likelihoods"]
+                            }
+                        },
+                        "current_gap_delta": { "type": "number", "description": "Optional current gap delta for diagnostic planner VoI bound (default: 0.0)" },
+                        "prior_sigma": { "type": "number", "description": "Optional prior sigma for diagnostic planner VoI bound (default: 0.1)" },
+                        "obs_noise_tau": { "type": "number", "description": "Optional observation noise tau for diagnostic planner VoI bound (default: 0.05)" },
+                        "min_info_gain_bits": { "type": "number", "description": "Optional minimum info gain in bits for diagnostic planner (default: 0.02)" },
                         "ground_truth": { "type": "array", "items": { "type": "number" }, "description": "Optional ground-truth vector when baseline_cache_keys store predictions" },
                         "candidates": {
                             "type": "array",
@@ -1549,10 +1709,43 @@ _arah_prediction_cache(_inp, _cache_dir)
                 let h = Arc::clone(&h);
                 let tape = Arc::clone(&tape);
                 Box::pin(async move {
+                    let has_baseline_errors = args
+                        .get("baseline_errors")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    let has_baseline_keys = args
+                        .get("baseline_cache_keys")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if !has_baseline_errors && !has_baseline_keys {
+                        let cold_start = args
+                            .get("cold_start")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let has_sample_floor =
+                            args.get("sample_floor").is_some_and(Value::is_object);
+                        let has_minimax_floor =
+                            args.get("minimax_floor").is_some_and(Value::is_object);
+                        let has_diag = args
+                            .get("hypotheses")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty())
+                            && args
+                                .get("experiments")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                        if !(cold_start || has_sample_floor || has_minimax_floor || has_diag) {
+                            return Err(ArahError::Runtime(
+                                "arah_plan_experiment: no baseline error stream provided. Choose one of two valid options: (1) pass non-empty 'baseline_errors' or 'baseline_cache_keys' from a measured baseline run, or (2) pass 'cold_start': true (optionally with 'sample_floor', 'minimax_floor', or 'hypotheses' + 'experiments') to pre-register a cold-start plan before running your first local/CPU baseline.".into(),
+                            ));
+                        }
+                    }
+
                     let code = build_py_script_with_dir(
                         &args,
                         &h.prediction_cache_dir,
                         r#"
+import hashlib
 from arah.eval.cache import PredictionCache
 from arah.eval.sequential import (
     CandidateStreamSpec,
@@ -1561,56 +1754,7 @@ from arah.eval.sequential import (
     plan_next_experiment,
 )
 
-def _arah_plan_experiment(_inp, _dir):
-    _caches = globals().setdefault("_arah_pred_caches", {})
-    _cache = _caches.get(_dir)
-    if _cache is None:
-        _cache = PredictionCache(_dir)
-        _caches[_dir] = _cache
-    _bkeys = _inp.get("baseline_cache_keys")
-    _cands = []
-    for _c in _inp["candidates"]:
-        _cands.append(CandidateStreamSpec(
-            name=str(_c["name"]),
-            hardware_tier=str(_c.get("hardware_tier", "cpu")),
-            estimated_cost_usd=float(_c.get("estimated_cost_usd", 0.0)),
-            estimated_wall_seconds=float(_c.get("estimated_wall_seconds", 0.0)),
-            pilot_errors=_c.get("pilot_errors"),
-            prior_correlation_with_baseline=(
-                None if _c.get("prior_correlation_with_baseline") is None
-                else float(_c["prior_correlation_with_baseline"])
-            ),
-            expected_error_std=(
-                None if _c.get("expected_error_std") is None
-                else float(_c["expected_error_std"])
-            ),
-            stream_family=str(_c.get("stream_family", "general")),
-            recommended_lever=_c.get("recommended_lever"),
-            metadata=_c.get("metadata") or {},
-        ))
-    _rep = plan_next_experiment(
-        _inp.get("baseline_errors"),
-        _cands,
-        dataset_digest=str(_inp["dataset_digest"]),
-        prediction_cache=(_cache if _bkeys is not None else None),
-        baseline_cache_keys=_bkeys,
-        ground_truth=_inp.get("ground_truth"),
-        primary_metric=str(_inp.get("primary_metric", "mse")),
-        value_per_unit_gain=float(_inp.get("value_per_unit_gain", 1.0)),
-        min_independence_ratio=float(_inp.get("min_independence_ratio", 0.15)),
-        min_voi_roi=float(_inp.get("min_voi_roi", 1.0)),
-        max_budget_usd=(
-            None if _inp.get("max_budget_usd") is None
-            else float(_inp["max_budget_usd"])
-        ),
-        alpha=float(_inp.get("alpha", 0.05)),
-        min_detectable_effect=(
-            None if _inp.get("min_detectable_effect") is None
-            else float(_inp["min_detectable_effect"])
-        ),
-        preregistration_notes=str(_inp.get("preregistration_notes", "")),
-    )
-    _out = _rep.to_json()
+def _compute_optional_floors_and_diag(_inp, _out):
     _sf = _inp.get("sample_floor")
     if isinstance(_sf, dict):
         _out["sample_floor"] = chernoff_stein_sample_floor(
@@ -1645,6 +1789,179 @@ def _arah_plan_experiment(_inp, _dir):
             target_error=float(_mf.get("target_error", 0.1)),
             n_samples=(None if _mf.get("n_samples") is None else int(_mf["n_samples"])),
         ).to_json()
+    _raw_hyps = _inp.get("hypotheses")
+    _raw_exps = _inp.get("experiments")
+    if isinstance(_raw_hyps, list) and len(_raw_hyps) > 0 and isinstance(_raw_exps, list) and len(_raw_exps) > 0:
+        from arah.cap.planner import DiagnosticExperiment, Hypothesis, plan_diagnostic_experiment
+        _hyps = [
+            Hypothesis(
+                name=str(h["name"]),
+                prior_prob=float(h["prior_prob"]),
+                description=str(h.get("description", "")),
+            )
+            for h in _raw_hyps
+        ]
+        _exps = [
+            DiagnosticExperiment(
+                name=str(e["name"]),
+                cost=float(e["cost"]),
+                pass_rate=float(e["pass_rate"]),
+                likelihoods={str(k): float(v) for k, v in dict(e["likelihoods"]).items()},
+                description=str(e.get("description", "")),
+            )
+            for e in _raw_exps
+        ]
+        _diag = plan_diagnostic_experiment(
+            _hyps,
+            _exps,
+            current_gap_delta=float(_inp.get("current_gap_delta", 0.0)),
+            prior_sigma=float(_inp.get("prior_sigma", 0.1)),
+            obs_noise_tau=float(_inp.get("obs_noise_tau", 0.05)),
+            min_info_gain_bits=float(_inp.get("min_info_gain_bits", 0.02)),
+        )
+        _out["diagnostic_plan"] = _diag.to_json()
+
+def _arah_plan_experiment(_inp, _dir):
+    _be = _inp.get("baseline_errors")
+    _bkeys = _inp.get("baseline_cache_keys")
+    _has_be = isinstance(_be, dict) and len(_be) > 0
+    _has_bk = isinstance(_bkeys, list) and len(_bkeys) > 0
+
+    if not _has_be and not _has_bk:
+        _cold = bool(_inp.get("cold_start", False))
+        _has_sf = isinstance(_inp.get("sample_floor"), dict)
+        _has_mf = isinstance(_inp.get("minimax_floor"), dict)
+        _has_diag = (
+            isinstance(_inp.get("hypotheses"), list)
+            and len(_inp["hypotheses"]) > 0
+            and isinstance(_inp.get("experiments"), list)
+            and len(_inp["experiments"]) > 0
+        )
+        if not (_cold or _has_sf or _has_mf or _has_diag):
+            raise ValueError(
+                "no baseline error stream provided; pass baseline_errors/baseline_cache_keys or set cold_start=true"
+            )
+        _tier_rank = {
+            "cpu": 0,
+            "local_gpu": 1,
+            "active_labeling": 2,
+            "architecture_surgery": 3,
+            "remote_pod": 4,
+        }
+        _ranked_cands = []
+        for _c in (_inp.get("candidates") or []):
+            _tier = str(_c.get("hardware_tier", "cpu")).strip().lower()
+            _cost = float(_c.get("estimated_cost_usd", 0.0))
+            _wall = float(_c.get("estimated_wall_seconds", 0.0))
+            _corr = (
+                0.5 if _c.get("prior_correlation_with_baseline") is None
+                else float(_c["prior_correlation_with_baseline"])
+            )
+            _indep_prior = max(0.0, 1.0 - abs(_corr))
+            _eff_cost = max(1e-6, _cost if _cost > 0.0 else (_wall / 3600.0 if _wall > 0.0 else 1e-3))
+            _ranked_cands.append({
+                "name": str(_c["name"]),
+                "hardware_tier": _tier,
+                "estimated_cost_usd": _cost,
+                "estimated_wall_seconds": _wall,
+                "prior_correlation_with_baseline": _corr,
+                "prior_independence_score": _indep_prior,
+                "prior_priority_score": round(_indep_prior / _eff_cost, 6),
+                "stream_family": str(_c.get("stream_family", "general")),
+                "recommended_lever": _c.get("recommended_lever"),
+            })
+        _ranked_cands.sort(
+            key=lambda r: (
+                _tier_rank.get(r["hardware_tier"], 5),
+                r["estimated_cost_usd"],
+                abs(r["prior_correlation_with_baseline"]),
+                r["estimated_wall_seconds"],
+                r["name"],
+            )
+        )
+        _selected = _ranked_cands[0]["name"] if _ranked_cands else None
+        _prereg = {
+            "mode": "cold_start_preregistration",
+            "dataset_digest": str(_inp["dataset_digest"]),
+            "primary_metric": str(_inp.get("primary_metric", "mse")),
+            "alpha": float(_inp.get("alpha", 0.05)),
+            "min_detectable_effect": (
+                None if _inp.get("min_detectable_effect") is None
+                else float(_inp["min_detectable_effect"])
+            ),
+            "notes": str(_inp.get("preregistration_notes", "")),
+            "ranked_candidate_names": [r["name"] for r in _ranked_cands],
+        }
+        _digest = hashlib.sha256(
+            json.dumps(_prereg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        _out = {
+            "mode": "cold_start_preregistration",
+            "dataset_digest": str(_inp["dataset_digest"]),
+            "digest": _digest,
+            "preregistration": _prereg,
+            "selected_candidate": _selected,
+            "selected_verdict": "run_local_baseline_first",
+            "should_escalate_compute": False,
+            "ranked_candidates": _ranked_cands,
+            "next_steps": [
+                "1. Run the cheapest local/CPU baseline candidate first to collect a real per-example error or prediction stream.",
+                "2. Store the baseline stream in PredictionCache via arah_prediction_cache(action='put', stream_name=..., model_digest=..., dataset_digest=..., payload=...).",
+                "3. Re-call arah_plan_experiment with baseline_cache_keys=[<cache_key>] (or baseline_errors={...}) to verify orthogonal residual independence and VOI ROI before escalating compute.",
+            ],
+        }
+        _compute_optional_floors_and_diag(_inp, _out)
+        return _out
+
+    _caches = globals().setdefault("_arah_pred_caches", {})
+    _cache = _caches.get(_dir)
+    if _cache is None:
+        _cache = PredictionCache(_dir)
+        _caches[_dir] = _cache
+    _cands = []
+    for _c in _inp["candidates"]:
+        _cands.append(CandidateStreamSpec(
+            name=str(_c["name"]),
+            hardware_tier=str(_c.get("hardware_tier", "cpu")),
+            estimated_cost_usd=float(_c.get("estimated_cost_usd", 0.0)),
+            estimated_wall_seconds=float(_c.get("estimated_wall_seconds", 0.0)),
+            pilot_errors=_c.get("pilot_errors"),
+            prior_correlation_with_baseline=(
+                None if _c.get("prior_correlation_with_baseline") is None
+                else float(_c["prior_correlation_with_baseline"])
+            ),
+            expected_error_std=(
+                None if _c.get("expected_error_std") is None
+                else float(_c["expected_error_std"])
+            ),
+            stream_family=str(_c.get("stream_family", "general")),
+            recommended_lever=_c.get("recommended_lever"),
+            metadata=_c.get("metadata") or {},
+        ))
+    _rep = plan_next_experiment(
+        _be,
+        _cands,
+        dataset_digest=str(_inp["dataset_digest"]),
+        prediction_cache=(_cache if _bkeys is not None else None),
+        baseline_cache_keys=_bkeys,
+        ground_truth=_inp.get("ground_truth"),
+        primary_metric=str(_inp.get("primary_metric", "mse")),
+        value_per_unit_gain=float(_inp.get("value_per_unit_gain", 1.0)),
+        min_independence_ratio=float(_inp.get("min_independence_ratio", 0.15)),
+        min_voi_roi=float(_inp.get("min_voi_roi", 1.0)),
+        max_budget_usd=(
+            None if _inp.get("max_budget_usd") is None
+            else float(_inp["max_budget_usd"])
+        ),
+        alpha=float(_inp.get("alpha", 0.05)),
+        min_detectable_effect=(
+            None if _inp.get("min_detectable_effect") is None
+            else float(_inp["min_detectable_effect"])
+        ),
+        preregistration_notes=str(_inp.get("preregistration_notes", "")),
+    )
+    _out = _rep.to_json()
+    _compute_optional_floors_and_diag(_inp, _out)
     return _out
 
 _arah_plan_experiment(_inp, _cache_dir)
@@ -2586,10 +2903,13 @@ _arah_taped_and_circuits(_inp)
     // 19. arah_xfer_and_surgery_audit (Author PID, 7 transfer/surgery/MXFP modes)
     {
         let h = Arc::clone(handle);
+        let ws = workspace.to_path_buf();
+        let threshold_mb = config.arah.large_donor_threshold_mb;
+        let default_digest_mode = config.arah.donor_digest_mode.clone();
         pipe.register_tool(
             ToolSpec {
                 name: "arah_xfer_and_surgery_audit".into(),
-                description: "Run Arah v1.2.0 cross-model transfer, dark-memory unlocking, view search, subspace interference, contrastive alignment, modality excision planning, and MXFP dequantization checks (modes: chain_platos_keys | unlock_dark_memories | platonic_view_search | subspace_imprint_interference | contrastive_alignment | excise_modality_plan | mxfp_dequantize_check).".into(),
+                description: "Run Arah v1.2.0 cross-model transfer, dark-memory unlocking, view search, subspace interference, contrastive alignment, modality excision planning (with smart HF/workspace donor resolution and automatic allow_symlink_within), and MXFP dequantization checks (modes: chain_platos_keys | unlock_dark_memories | platonic_view_search | subspace_imprint_interference | contrastive_alignment | excise_modality_plan | mxfp_dequantize_check).".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2666,9 +2986,57 @@ _arah_taped_and_circuits(_inp)
             },
             Arc::new(move |args| {
                 let h = Arc::clone(&h);
+                let ws = ws.clone();
+                let default_digest_mode = default_digest_mode.clone();
                 Box::pin(async move {
+                    let mut sanitized_args = args.clone();
+                    let mut donor_resolution_meta: Option<Value> = None;
+                    if let Some(obj) = sanitized_args.as_object_mut() {
+                        obj.remove("_resolved_donor_target");
+                        let mode_str = obj
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if mode_str == "excise_modality_plan"
+                            && let Some(raw_donor) = obj
+                                .get("donor_path")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        {
+                            let dmode = obj
+                                .get("digest_mode")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&default_digest_mode)
+                                .to_string();
+                            let inspected =
+                                inspect_donor_path(&raw_donor, &ws, threshold_mb, &dmode)?;
+                            if let Some(target) = inspected.get("open_target").cloned() {
+                                obj.insert("_resolved_donor_target".into(), target);
+                            }
+                            if obj.get("allow_symlink_within").is_none_or(|v| {
+                                v.is_null()
+                                    || v.as_str().is_some_and(|s| s.trim().is_empty())
+                            }) && let Some(asw) = inspected.get("allow_symlink_within").cloned()
+                                && !asw.is_null()
+                            {
+                                obj.insert("allow_symlink_within".into(), asw);
+                            }
+                            donor_resolution_meta = Some(json!({
+                                "input_path": raw_donor,
+                                "resolved_path": inspected.get("resolved_path").cloned().unwrap_or(Value::Null),
+                                "resolution_strategy": inspected.get("resolution_strategy").cloned().unwrap_or(Value::Null),
+                                "open_target": inspected.get("open_target").cloned().unwrap_or(Value::Null),
+                                "has_symlinks": inspected.get("has_symlinks").cloned().unwrap_or(json!(false)),
+                                "allow_symlink_within": inspected.get("allow_symlink_within").cloned().unwrap_or(Value::Null),
+                            }));
+                        }
+                    }
                     let code = build_py_script(
-                        &args,
+                        &sanitized_args,
                         r#"
 import math
 import numpy as np
@@ -2835,8 +3203,9 @@ def _arah_xfer_and_surgery(_inp):
 
         if _inp.get("donor_path"):
             import arah.donor as _adonor
+            _donor_target = _inp.get("_resolved_donor_target") or str(_inp["donor_path"])
             _d = _adonor.open(
-                str(_inp["donor_path"]),
+                _donor_target,
                 budget_bytes=int(_inp.get("budget_bytes", 512 * 1024 * 1024)),
                 digest_mode=str(_inp.get("digest_mode", "on_access")),
                 allow_symlink_within=_inp.get("allow_symlink_within"),
@@ -2996,8 +3365,14 @@ _arah_xfer_and_surgery(_inp)
                             res.traceback.as_deref(),
                         ));
                     }
-                    let _ = h.append_journal("xfer_and_surgery_audit", &res.value);
-                    Ok(res.value)
+                    let mut out = res.value;
+                    if let Some(meta) = donor_resolution_meta
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("donor_resolution".into(), meta);
+                    }
+                    let _ = h.append_journal("xfer_and_surgery_audit", &out);
+                    Ok(out)
                 })
             }),
         )?;
@@ -3177,25 +3552,36 @@ fn register_arah_guards(
     // 1. Monotonic Guard: require arah_director_rank before hardcoded model selection
     if config.security.require_director_for_model_selection {
         let consulted = Arc::clone(&handle.director_consulted);
-        let model_re =
-            Regex::new(r"(?i)(qwen3-8b|qwen3-4b|select_donor_model|model_ladder|donor_checkpoint)")
-                .expect("valid regex");
+        let model_re = Regex::new(
+            r"(?i)(?:\b(?:qwen3-8b|qwen3-4b|select_donor_model|model_ladder)\b|\bdonor_checkpoint\s*=)",
+        )
+        .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.require_director",
             Arc::new(move |req| {
                 let is_consulted = consulted.load(Ordering::SeqCst);
                 let tool = req.name.clone();
-                let args_str = req.arguments.to_string();
-                let hit = model_re.is_match(&args_str);
+                let is_tests_edit = matches!(tool.as_str(), "hashline_edit" | "write_file")
+                    && req
+                        .arguments
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_tests_path);
+                let hit = if is_consulted
+                    || tool == "arah_director_rank"
+                    || !matches!(
+                        tool.as_str(),
+                        "python_repl" | "shell_run" | "hashline_edit" | "write_file"
+                    )
+                    || is_tests_edit
+                {
+                    false
+                } else {
+                    let code = extract_executable_code_for_guard(req);
+                    model_re.is_match(&code)
+                };
                 Box::pin(async move {
-                    if !is_consulted
-                        && tool != "arah_director_rank"
-                        && matches!(
-                            tool.as_str(),
-                            "python_repl" | "shell_run" | "hashline_edit" | "write_file"
-                        )
-                        && hit
-                    {
+                    if hit {
                         return Ok(GuardVerdict::Block(
                             "Arah policy: run `arah_director_rank` before selecting or hardcoding donor models/ladders.".into(),
                         ));
@@ -3215,27 +3601,15 @@ fn register_arah_guards(
         pipe.add_monotonic_guard(
             "arah.ban_donor_vendoring",
             Arc::new(move |req| {
-                let tool = req.name.clone();
-                let target_text = match tool.as_str() {
-                    "python_repl" => req
-                        .arguments
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "shell_run" => req
-                        .arguments
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "continual_refine" => req
-                        .arguments
-                        .get("verifier_command")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "hashline_edit" | "write_file" => Some(req.arguments.to_string()),
-                    _ => None,
+                let hit = if matches!(
+                    req.name.as_str(),
+                    "python_repl" | "shell_run" | "continual_refine" | "hashline_edit" | "write_file"
+                ) {
+                    let code = extract_executable_code_for_guard(req);
+                    vendor_re.is_match(&code)
+                } else {
+                    false
                 };
-                let hit = target_text.as_deref().is_some_and(|s| vendor_re.is_match(s));
                 Box::pin(async move {
                     if hit {
                         return Ok(GuardVerdict::Block(
@@ -3250,43 +3624,34 @@ fn register_arah_guards(
 
     // 3. Monotonic Guard: enforce strict training-free authoring when configured
     if config.arah.strict_training_free {
-        let train_re =
-            Regex::new(r"(\.backward\s*\(|optimizer\.step\s*\(|torch\.optim\.|Trainer\s*\()")
-                .expect("valid regex");
+        let allowed_tokenizer_trainers_re = Regex::new(
+            r"(?:\btokenizers\.trainers\.[A-Za-z0-9_]+\s*\(|\b(?:BpeTrainer|WordPieceTrainer|UnigramTrainer|WordLevelTrainer|ParityBpeTrainer|SentencePieceTrainer)\s*\()",
+        )
+        .expect("valid regex");
+        let train_re = Regex::new(
+            r"(?:\.backward\s*\(|\boptimizer\.step\s*\(|\btorch\.optim\.|\b(?:transformers|trl|pytorch_lightning|lightning(?:\.pytorch)?)\.[A-Za-z0-9_.]*Trainer\s*\(|\b(?:SFTTrainer|DPOTrainer|ORPOTrainer|PPOTrainer|GRPOTrainer|RewardTrainer|Seq2SeqTrainer)\s*\(|\bTrainer\s*\()",
+        )
+        .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.strict_training_free",
             Arc::new(move |req| {
-                let tool = req.name.clone();
-                let target_text = match tool.as_str() {
-                    "python_repl" => req
-                        .arguments
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "shell_run" => req
-                        .arguments
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "continual_refine" => req
-                        .arguments
-                        .get("verifier_command")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "write_file" => req
-                        .arguments
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    "hashline_edit" => Some(req.arguments.to_string()),
-                    _ => None,
+                let matched_snippet = if matches!(
+                    req.name.as_str(),
+                    "python_repl" | "shell_run" | "continual_refine" | "write_file" | "hashline_edit"
+                ) {
+                    let code = extract_executable_code_for_guard(req);
+                    let scrubbed = allowed_tokenizer_trainers_re.replace_all(&code, "");
+                    train_re
+                        .find(&scrubbed)
+                        .map(|m| m.as_str().trim().to_string())
+                } else {
+                    None
                 };
-                let hit = target_text.as_deref().is_some_and(|s| train_re.is_match(s));
                 Box::pin(async move {
-                    if hit {
-                        return Ok(GuardVerdict::Block(
-                            "Arah policy (arah.strict_training_free=true): gradient training loops (.backward()/optimizer.step()/Trainer) are blocked in training-free mode.".into(),
-                        ));
+                    if let Some(matched) = matched_snippet {
+                        return Ok(GuardVerdict::Block(format!(
+                            "Arah policy (arah.strict_training_free=true): matched `{matched}` (neural-net gradient training is blocked in training-free mode). Do NOT obfuscate or evade this guard. Use Arah closed-form/zero-SGD primitives (`arah_zero_sgd_solve`, `arah.donor.surgery`, `arah.xfer.*`), or if gradient training is explicitly requested by the operator, report this block and ask the operator to set `arah.strict_training_free = false`."
+                        )));
                     }
                     Ok(GuardVerdict::Allow)
                 })
@@ -3302,7 +3667,7 @@ fn register_arah_guards(
         )
         .expect("valid regex");
         let py_compute_re = Regex::new(
-            r"(?i)(\brunpodctl\b|\brunpod\b|\bsbatch\b|\bsrun\b|\bmodal\s+run\b|\bsky\s+launch\b|\btorchrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|torch\.distributed\.(?:run|launch)|accelerate\.commands\.launch|launch_redundant_correlated_compute|unverified_correlated_stream_compute|\bremote_pod\b)",
+            r"(?i)(?:\brunpodctl\b|\brunpod\.create_pod\b|\btorch\.distributed\.(?:run|launch)\b|\baccelerate\.commands\.launch\b|\blaunch_redundant_correlated_compute\b|\bunverified_correlated_stream_compute\b|subprocess[^\n]*(?:\btorchrun\b|\bsbatch\b|\bsrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|\bmodal\s+run\b|\bsky\s+launch\b|\brunpodctl\b)|os\.system\s*\([^\n]*(?:\btorchrun\b|\bsbatch\b|\bsrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|\bmodal\s+run\b|\bsky\s+launch\b|\brunpodctl\b))",
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
@@ -3327,7 +3692,10 @@ fn register_arah_guards(
                             .arguments
                             .get("code")
                             .and_then(Value::as_str)
-                            .is_some_and(|code| py_compute_re.is_match(code)),
+                            .is_some_and(|code| {
+                                let stripped = strip_python_comments_and_docstrings(code);
+                                py_compute_re.is_match(&stripped)
+                            }),
                         _ => false,
                     }
                 };
@@ -3645,6 +4013,8 @@ impl ReportGuardMatchers {
     }
 
     fn match_python(&self, code: &str) -> Option<String> {
+        let stripped = strip_python_comments_and_docstrings(code);
+        let code = stripped.as_str();
         self.py_open_write_re
             .captures_iter(code)
             .chain(self.py_path_write_re.captures_iter(code))
@@ -3710,9 +4080,248 @@ fn is_excluded_non_report_path(path: &str) -> bool {
     if escaped {
         return false;
     }
-    norm.to_ascii_lowercase()
-        .split('/')
-        .any(|seg| matches!(seg, "tests" | "fixtures" | "schemas" | "coverage"))
+    let lower = norm.to_ascii_lowercase();
+    let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    let dir_segs = &segs[..segs.len() - 1];
+    dir_segs.iter().any(|seg| {
+        matches!(
+            *seg,
+            "tests"
+                | "fixtures"
+                | "schemas"
+                | "coverage"
+                | "artifacts"
+                | "data"
+                | "cache"
+                | "probes"
+                | "tmp"
+        )
+    })
+}
+
+fn is_tests_path(path: &str) -> bool {
+    let (norm, escaped) = normalize_lexical_path(path);
+    if escaped {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    segs[..segs.len() - 1].contains(&"tests")
+}
+
+fn is_python_path(path: Option<&str>) -> bool {
+    let Some(p) = path else {
+        return false;
+    };
+    let lower = p.trim().to_ascii_lowercase();
+    lower.ends_with(".py") || lower.ends_with(".pyi") || lower.ends_with(".pyx")
+}
+
+fn extract_executable_code_for_guard(req: &ToolCallRequest) -> String {
+    match req.name.as_str() {
+        "python_repl" => req
+            .arguments
+            .get("code")
+            .and_then(Value::as_str)
+            .map(strip_python_comments_and_docstrings)
+            .unwrap_or_default(),
+        "shell_run" => req
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        "continual_refine" => req
+            .arguments
+            .get("verifier_command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        "write_file" => {
+            let content = req
+                .arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path = req.arguments.get("path").and_then(Value::as_str);
+            if is_python_path(path) {
+                strip_python_comments_and_docstrings(content)
+            } else {
+                content.to_string()
+            }
+        }
+        "hashline_edit" => {
+            let mut lines = Vec::new();
+            if let Some(edits) = req.arguments.get("edits").and_then(Value::as_array) {
+                for edit in edits {
+                    if let Some(new_lines) = edit.get("new_lines").and_then(Value::as_array) {
+                        for line in new_lines {
+                            if let Some(s) = line.as_str() {
+                                lines.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            let joined = lines.join("\n");
+            let path = req.arguments.get("path").and_then(Value::as_str);
+            if is_python_path(path) {
+                strip_python_comments_and_docstrings(&joined)
+            } else {
+                joined
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn is_py_string_prefix_byte(b: u8) -> bool {
+    matches!(b, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F')
+}
+
+fn is_py_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_stmt_end_after_docstring(bytes: &[u8], mut idx: usize) -> bool {
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b' ' | b'\t' | b'\r' => idx += 1,
+            b'\n' | b';' | b'#' => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Strips Python `#` comments and standalone triple-quoted docstrings while preserving
+/// executable string literals (such as `model = 'Qwen3-8B'` or `exec("""...""")`).
+fn strip_python_comments_and_docstrings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+
+    while i < len {
+        let b = bytes[i];
+        // 1. Line comment outside strings
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'\n' {
+                out.push('\n');
+                i += 1;
+                at_stmt_start = true;
+            }
+            continue;
+        }
+
+        // 2. Potential string literal (with optional 1-2 char r/u/b/f prefix)
+        let prev_is_ident = i > 0 && is_py_ident_byte(bytes[i - 1]);
+        let mut quote_pos: Option<usize> = None;
+        if b == b'"' || b == b'\'' {
+            quote_pos = Some(i);
+        } else if !prev_is_ident && is_py_string_prefix_byte(b) {
+            if i + 1 < len && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'') {
+                quote_pos = Some(i + 1);
+            } else if i + 2 < len
+                && is_py_string_prefix_byte(bytes[i + 1])
+                && (bytes[i + 2] == b'"' || bytes[i + 2] == b'\'')
+            {
+                quote_pos = Some(i + 2);
+            }
+        }
+
+        if let Some(qpos) = quote_pos {
+            let q = bytes[qpos];
+            let is_triple = qpos + 2 < len && bytes[qpos + 1] == q && bytes[qpos + 2] == q;
+            if is_triple {
+                let mut j = qpos + 3;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 1;
+                        if let Some(ch) = src[j..].chars().next() {
+                            j += ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    if j + 2 < len && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                        j += 3;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if at_stmt_start && closed && is_stmt_end_after_docstring(bytes, j) {
+                    // Standalone docstring: replace with matching newlines only
+                    for &c in &bytes[i..j] {
+                        if c == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                // Non-docstring triple-quoted string (expression/argument): keep verbatim
+                out.push_str(&src[i..j]);
+                i = j;
+                at_stmt_start = false;
+                continue;
+            } else {
+                // Single-quoted string literal: keep verbatim
+                let mut j = qpos + 1;
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 1;
+                        if let Some(ch) = src[j..].chars().next() {
+                            j += ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    if bytes[j] == q {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == b'\n' {
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push_str(&src[i..j]);
+                i = j;
+                at_stmt_start = false;
+                continue;
+            }
+        }
+
+        // 3. Regular code character (UTF-8 safe)
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+            match b {
+                b'\n' | b'\r' | b';' => at_stmt_start = true,
+                b' ' | b'\t' => {}
+                _ => at_stmt_start = false,
+            }
+        } else if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+            at_stmt_start = false;
+        } else {
+            break;
+        }
+    }
+
+    out
 }
 
 fn is_python_ident(s: &str) -> bool {
@@ -3884,17 +4493,251 @@ fn inspect_safetensors_index(path: &Path) -> Option<(Vec<PathBuf>, usize)> {
     Some((shard_paths, wmap.len()))
 }
 
+fn parse_hf_repo_id(raw: &str) -> Option<(&str, &str)> {
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\\') {
+        return None;
+    }
+    let mut parts = raw.split('/');
+    let org = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if valid_seg(org) && valid_seg(repo) {
+        Some((org, repo))
+    } else {
+        None
+    }
+}
+
+fn hf_hub_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Ok(v) = std::env::var("HF_HUB_CACHE")
+        && !v.trim().is_empty()
+    {
+        push_unique(PathBuf::from(v.trim()));
+    }
+    if let Ok(v) = std::env::var("HF_HOME")
+        && !v.trim().is_empty()
+    {
+        push_unique(PathBuf::from(v.trim()).join("hub"));
+    }
+    if let Ok(v) = std::env::var("XDG_CACHE_HOME")
+        && !v.trim().is_empty()
+    {
+        push_unique(PathBuf::from(v.trim()).join("huggingface").join("hub"));
+    }
+    if let Ok(v) = std::env::var("HOME")
+        && !v.trim().is_empty()
+    {
+        push_unique(
+            PathBuf::from(v.trim())
+                .join(".cache")
+                .join("huggingface")
+                .join("hub"),
+        );
+    }
+    roots
+}
+
+fn list_workspace_top_dirs(workspace: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(rd) = fs::read_dir(workspace) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | "__pycache__" | "venv"
+                )
+            {
+                continue;
+            }
+            if fs::metadata(ent.path()).is_ok_and(|m| m.is_dir()) {
+                dirs.push(name);
+            }
+        }
+    }
+    dirs.sort();
+    dirs.truncate(25);
+    dirs
+}
+
+fn resolve_donor_path(raw: &str, workspace: &Path) -> Result<(PathBuf, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ArahError::Runtime("donor path must be non-empty".into()));
+    }
+    let mut searched: Vec<String> = Vec::new();
+    let p = Path::new(trimmed);
+
+    // 1. Exact absolute path
+    if p.is_absolute() {
+        searched.push(p.display().to_string());
+        if fs::symlink_metadata(p).is_ok() {
+            return Ok((p.to_path_buf(), "exact_absolute".to_string()));
+        }
+    } else {
+        // 2. Workspace-relative path
+        let rel_cand = workspace.join(p);
+        searched.push(rel_cand.display().to_string());
+        if fs::symlink_metadata(&rel_cand).is_ok() {
+            return Ok((rel_cand, "workspace_relative".to_string()));
+        }
+
+        // 3. Hugging Face repo ID `org/repo`
+        if let Some((org, repo)) = parse_hf_repo_id(trimmed) {
+            let repo_leaf = workspace.join(repo);
+            searched.push(repo_leaf.display().to_string());
+            if fs::symlink_metadata(&repo_leaf).is_ok() {
+                return Ok((repo_leaf, "workspace_repo_leaf".to_string()));
+            }
+
+            let models_leaf = workspace.join("models").join(repo);
+            searched.push(models_leaf.display().to_string());
+            if fs::symlink_metadata(&models_leaf).is_ok() {
+                return Ok((models_leaf, "workspace_models_dir".to_string()));
+            }
+
+            let ckpt_leaf = workspace.join("checkpoints").join(repo);
+            searched.push(ckpt_leaf.display().to_string());
+            if fs::symlink_metadata(&ckpt_leaf).is_ok() {
+                return Ok((ckpt_leaf, "workspace_checkpoints_dir".to_string()));
+            }
+
+            let model_cache_name = format!("models--{org}--{repo}");
+            for hub_root in hf_hub_cache_roots() {
+                let model_dir = hub_root.join(&model_cache_name);
+                let refs_main = model_dir.join("refs").join("main");
+                if let Ok(rev_raw) = fs::read_to_string(&refs_main) {
+                    let rev = rev_raw.trim();
+                    if !rev.is_empty()
+                        && !rev.contains('/')
+                        && !rev.contains('\\')
+                        && !rev.contains("..")
+                    {
+                        let snap = model_dir.join("snapshots").join(rev);
+                        searched.push(snap.display().to_string());
+                        if fs::symlink_metadata(&snap).is_ok() {
+                            return Ok((snap, "hf_hub_cache".to_string()));
+                        }
+                    }
+                }
+                let snaps_dir = model_dir.join("snapshots");
+                searched.push(snaps_dir.display().to_string());
+                if let Ok(rd) = fs::read_dir(&snaps_dir) {
+                    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        if let Ok(meta) = fs::metadata(&ep)
+                            && meta.is_dir()
+                        {
+                            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            let name = ent.file_name().to_string_lossy().to_string();
+                            candidates.push((mtime, name, ep));
+                        }
+                    }
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    if let Some((_, _, latest)) = candidates.into_iter().next() {
+                        return Ok((latest, "hf_hub_cache".to_string()));
+                    }
+                }
+            }
+        } else if !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && trimmed != "."
+            && trimmed != ".."
+        {
+            for subdir in ["models", "checkpoints"] {
+                let cand = workspace.join(subdir).join(trimmed);
+                searched.push(cand.display().to_string());
+                if fs::symlink_metadata(&cand).is_ok() {
+                    return Ok((cand, format!("workspace_{subdir}_dir")));
+                }
+            }
+        }
+    }
+
+    let ws_dirs = list_workspace_top_dirs(workspace);
+    let dirs_summary = if ws_dirs.is_empty() {
+        "(none)".to_string()
+    } else {
+        ws_dirs.join(", ")
+    };
+    Err(ArahError::Runtime(format!(
+        "donor path '{raw}' not found. Searched: [{}]. Workspace directories in '{}': [{}].",
+        searched.join(", "),
+        workspace.display(),
+        dirs_summary
+    )))
+}
+
+fn common_ancestor_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let first = dirs.first()?;
+    let mut prefix: Vec<Component<'_>> = first.components().collect();
+    for d in &dirs[1..] {
+        let comps: Vec<Component<'_>> = d.components().collect();
+        let common_len = prefix
+            .iter()
+            .zip(comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix.truncate(common_len);
+    }
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in prefix {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+fn format_python_open_target(target: &Value) -> String {
+    match target {
+        Value::String(s) => format!("{s:?}"),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| format!("{s:?}"))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
 fn inspect_donor_path(
     raw: &str,
+    workspace: &Path,
     threshold_mb: u64,
     configured_digest_mode_raw: &str,
 ) -> Result<Value> {
     let configured_digest_mode = normalize_digest_mode(configured_digest_mode_raw)?;
-    let p = Path::new(raw);
-    let lmeta = fs::symlink_metadata(p)
-        .map_err(|e| ArahError::Runtime(format!("donor path '{raw}' unreadable: {e}")))?;
+    let (candidate_path, resolution_strategy) = resolve_donor_path(raw, workspace)?;
+    let lmeta = fs::symlink_metadata(&candidate_path).map_err(|e| {
+        ArahError::Runtime(format!(
+            "donor path '{raw}' ('{}') unreadable: {e}",
+            candidate_path.display()
+        ))
+    })?;
     let is_symlink = lmeta.file_type().is_symlink();
-    let resolved = fs::canonicalize(p).map_err(|e| {
+    let resolved = fs::canonicalize(&candidate_path).map_err(|e| {
         ArahError::Runtime(format!(
             "donor path '{raw}' is a broken symlink or unreachable: {e}"
         ))
@@ -3903,6 +4746,7 @@ fn inspect_donor_path(
     let mut is_safetensors = false;
     let mut index_json_path: Option<String> = None;
     let mut shard_paths: Vec<PathBuf> = Vec::new();
+    let mut fallback_ckpt_files: Vec<PathBuf> = Vec::new();
     let mut tensor_count = 0usize;
     let mut dtypes: BTreeSet<String> = BTreeSet::new();
     let mut size_bytes: u64 = 0;
@@ -3913,20 +4757,47 @@ fn inspect_donor_path(
             for ent in rd.flatten() {
                 let ep = ent.path();
                 let fname = ent.file_name().to_string_lossy().to_string();
-                if let Ok(m) = fs::metadata(&ep)
-                    && m.is_file()
-                {
-                    all_files_bytes = all_files_bytes.saturating_add(m.len());
-                    if fname.ends_with(".safetensors.index.json") || fname.ends_with(".index.json")
-                    {
-                        index_json_path = Some(ep.display().to_string());
-                    } else if fname.ends_with(".safetensors") {
-                        shard_paths.push(ep);
+                let is_ckpt_name = fname.ends_with(".safetensors.index.json")
+                    || fname.ends_with(".index.json")
+                    || fname.ends_with(".safetensors")
+                    || fname.ends_with(".pt")
+                    || fname.ends_with(".pth")
+                    || fname.ends_with(".ckpt")
+                    || fname.ends_with(".bin");
+                match fs::metadata(&ep) {
+                    Ok(m) if m.is_file() => {
+                        all_files_bytes = all_files_bytes.saturating_add(m.len());
+                        if fname.ends_with(".safetensors.index.json")
+                            || fname.ends_with(".index.json")
+                        {
+                            index_json_path = Some(ep.display().to_string());
+                        } else if fname.ends_with(".safetensors") {
+                            shard_paths.push(ep);
+                        } else if fname.ends_with(".pt")
+                            || fname.ends_with(".pth")
+                            || fname.ends_with(".ckpt")
+                            || fname.ends_with(".bin")
+                        {
+                            fallback_ckpt_files.push(ep);
+                        }
                     }
+                    Err(e)
+                        if is_ckpt_name
+                            && fs::symlink_metadata(&ep)
+                                .is_ok_and(|lm| lm.file_type().is_symlink()) =>
+                    {
+                        return Err(ArahError::Runtime(format!(
+                            "donor directory '{}' contains broken symlink '{}': {e}",
+                            resolved.display(),
+                            ep.display()
+                        )));
+                    }
+                    _ => {}
                 }
             }
         }
         shard_paths.sort();
+        fallback_ckpt_files.sort();
         if let Some(ref idx_str) = index_json_path
             && let Some((idx_shards, wmap_count)) = inspect_safetensors_index(Path::new(idx_str))
         {
@@ -3955,13 +4826,29 @@ fn inspect_donor_path(
             size_bytes = all_files_bytes;
         }
     } else {
-        let fname = resolved
+        let cand_fname = candidate_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if fname.ends_with(".safetensors.index.json") || fname.ends_with(".index.json") {
-            index_json_path = Some(resolved.display().to_string());
-            if let Some((idx_shards, wmap_count)) = inspect_safetensors_index(&resolved) {
+        let res_fname = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let is_index_file = cand_fname.ends_with(".safetensors.index.json")
+            || cand_fname.ends_with(".index.json")
+            || res_fname.ends_with(".safetensors.index.json")
+            || res_fname.ends_with(".index.json");
+        let is_st_file =
+            cand_fname.ends_with(".safetensors") || res_fname.ends_with(".safetensors");
+
+        if is_index_file {
+            let idx_path = if cand_fname.ends_with(".json") {
+                candidate_path.clone()
+            } else {
+                resolved.clone()
+            };
+            index_json_path = Some(idx_path.display().to_string());
+            if let Some((idx_shards, wmap_count)) = inspect_safetensors_index(&idx_path) {
                 is_safetensors = true;
                 tensor_count = wmap_count;
                 shard_paths = idx_shards;
@@ -3981,9 +4868,14 @@ fn inspect_donor_path(
             }
         } else {
             size_bytes = fs::metadata(&resolved)?.len();
-            if fname.ends_with(".safetensors") {
+            if is_st_file {
                 is_safetensors = true;
-                shard_paths.push(resolved.clone());
+                let st_path = if is_symlink {
+                    candidate_path.clone()
+                } else {
+                    resolved.clone()
+                };
+                shard_paths.push(st_path);
                 if let Some((tc, dts)) = inspect_safetensors_header(&resolved) {
                     tensor_count = tc;
                     dtypes = dts;
@@ -3991,6 +4883,57 @@ fn inspect_donor_path(
             }
         }
     }
+
+    // Detect BOTH top-level AND inner HF Hub cache symlinks on index_json_path and EVERY shard
+    let mut has_symlinks = is_symlink;
+    let mut symlink_dirs: Vec<PathBuf> = Vec::new();
+    if is_symlink && !resolved.is_dir() {
+        if let Some(p_parent) = candidate_path.parent()
+            && let Ok(c) = fs::canonicalize(p_parent)
+        {
+            symlink_dirs.push(c);
+        }
+        if let Some(r_parent) = resolved.parent() {
+            symlink_dirs.push(r_parent.to_path_buf());
+        }
+    }
+    let mut record_entry_symlink = |entry_path: &Path| {
+        if let Ok(lm) = fs::symlink_metadata(entry_path)
+            && lm.file_type().is_symlink()
+        {
+            has_symlinks = true;
+            if let Some(ep_parent) = entry_path.parent()
+                && let Ok(c) = fs::canonicalize(ep_parent)
+            {
+                symlink_dirs.push(c);
+            }
+            if let Ok(canon_target) = fs::canonicalize(entry_path)
+                && let Some(t_parent) = canon_target.parent()
+            {
+                symlink_dirs.push(t_parent.to_path_buf());
+            }
+        }
+    };
+    if let Some(ref idx_str) = index_json_path {
+        record_entry_symlink(Path::new(idx_str));
+    }
+    for sp in &shard_paths {
+        record_entry_symlink(sp);
+    }
+    for ckpt in &fallback_ckpt_files {
+        record_entry_symlink(ckpt);
+    }
+    if has_symlinks && resolved.is_dir() {
+        symlink_dirs.push(resolved.clone());
+    }
+
+    let allow_symlink_within = if has_symlinks {
+        common_ancestor_dir(&symlink_dirs)
+            .or_else(|| resolved.parent().map(Path::to_path_buf))
+            .map(|d| d.display().to_string())
+    } else {
+        None
+    };
 
     let shard_count = shard_paths.len();
     let is_sharded = shard_count > 1 || index_json_path.is_some();
@@ -4001,11 +4944,6 @@ fn inspect_donor_path(
         "on_access"
     } else {
         configured_digest_mode
-    };
-    let allow_symlink_within = if is_symlink {
-        resolved.parent().map(|d| d.display().to_string())
-    } else {
-        None
     };
 
     let detected_dtypes: Vec<String> = dtypes.into_iter().collect();
@@ -4021,19 +4959,41 @@ fn inspect_donor_path(
     let mxfp_block_scale_ready = mxfp_detected && has_e8m0_scales;
 
     let resolved_str = resolved.display().to_string();
+    let shard_path_strings: Vec<String> = shard_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    // NEVER emit a directory path in open_target / open_hint when a file/index/shard list exists!
+    let open_target: Value = if let Some(ref idx_str) = index_json_path {
+        Value::String(idx_str.clone())
+    } else if shard_path_strings.len() == 1 {
+        Value::String(shard_path_strings[0].clone())
+    } else if shard_path_strings.len() > 1 {
+        json!(shard_path_strings)
+    } else if fallback_ckpt_files.len() == 1 {
+        Value::String(fallback_ckpt_files[0].display().to_string())
+    } else {
+        Value::String(resolved_str.clone())
+    };
+
+    let open_target_py = format_python_open_target(&open_target);
     let open_hint = match &allow_symlink_within {
         Some(dir) => format!(
-            "arah.donor.open({resolved_str:?}, budget_bytes=..., digest_mode={recommended_digest_mode:?}, allow_symlink_within={dir:?})"
+            "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?}, allow_symlink_within={dir:?})"
         ),
         None => format!(
-            "arah.donor.open({resolved_str:?}, budget_bytes=..., digest_mode={recommended_digest_mode:?})"
+            "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?})"
         ),
     };
 
     Ok(json!({
         "input_path": raw,
         "resolved_path": resolved_str,
+        "resolution_strategy": resolution_strategy,
+        "open_target": open_target,
         "is_symlink": is_symlink,
+        "has_symlinks": has_symlinks,
         "allow_symlink_within": allow_symlink_within,
         "size_bytes": size_bytes,
         "size_mb": size_mb,
@@ -4043,6 +5003,7 @@ fn inspect_donor_path(
         "is_safetensors": is_safetensors,
         "is_sharded": is_sharded,
         "shard_count": shard_count,
+        "shard_paths": shard_path_strings,
         "index_json_path": index_json_path,
         "tensor_count": tensor_count,
         "detected_dtypes": detected_dtypes,
@@ -4050,8 +5011,8 @@ fn inspect_donor_path(
         "mxfp_dtypes": mxfp_dtypes,
         "mxfp_block_scale_ready": mxfp_block_scale_ready,
         "open_hint": open_hint,
-        "warning": if is_symlink {
-            Some("Symlink detected (e.g. HF Hub cache). Pass resolved_path or allow_symlink_within to arah.donor.open.")
+        "warning": if has_symlinks {
+            Some("Symlink(s) detected (e.g. HF Hub cache snapshot/blobs). Pass open_target and allow_symlink_within to arah.donor.open.")
         } else if is_large || is_sharded {
             Some("Large or sharded donor detected; prefer digest_mode='on_access' to avoid blocking full-shard upfront hashing.")
         } else {
@@ -4239,6 +5200,16 @@ fn read_prediction_cache_index(cache_dir: &Path) -> Value {
     })
 }
 
+static PY_EXC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Interrupt))(?::\s*(.*))?$")
+        .expect("valid regex")
+});
+
+static WORKER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:/[^\s:,"']*/)?arah-agent-workers/worker_[A-Za-z0-9]+\.py"#)
+        .expect("valid regex")
+});
+
 fn format_arah_worker_error(python_exe: &Path, op: &str, tb: Option<&str>) -> ArahError {
     let raw = tb.unwrap_or("worker execution failed");
     if raw.contains("No module named 'arah'") {
@@ -4247,7 +5218,88 @@ fn format_arah_worker_error(python_exe: &Path, op: &str, tb: Option<&str>) -> Ar
             python_exe.display()
         ));
     }
-    ArahError::Runtime(raw.to_string())
+
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut exc_type: Option<String> = None;
+    let mut exc_msg = String::new();
+
+    for idx in (0..lines.len()).rev() {
+        let line = lines[idx];
+        if line.starts_with("File \"")
+            || line.starts_with("Traceback (most recent call last)")
+            || line.chars().all(|c| matches!(c, '^' | '~' | '-' | ' '))
+        {
+            continue;
+        }
+        if let Some(caps) = PY_EXC_LINE_RE.captures(line) {
+            let full_ty = caps.get(1).map_or("RuntimeError", |m| m.as_str());
+            let short_ty = full_ty.rsplit('.').next().unwrap_or(full_ty);
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(m) = caps.get(2) {
+                let first = m.as_str().trim();
+                if !first.is_empty() {
+                    parts.push(first.to_string());
+                }
+            }
+            for tail in &lines[(idx + 1)..] {
+                if tail.starts_with("File \"")
+                    || tail.starts_with("Traceback (")
+                    || tail.chars().all(|c| matches!(c, '^' | '~' | '-' | ' '))
+                {
+                    continue;
+                }
+                parts.push((*tail).to_string());
+            }
+            exc_type = Some(short_ty.to_string());
+            exc_msg = parts.join(" ");
+            break;
+        }
+    }
+
+    let clean_msg = |s: &str| -> String {
+        let scrubbed = WORKER_PATH_RE.replace_all(s, "<worker>");
+        scrubbed.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    let (ty, msg) = match exc_type {
+        Some(ty) => (ty, clean_msg(&exc_msg)),
+        None => {
+            let fallback = lines
+                .iter()
+                .rev()
+                .find(|l| !l.starts_with("File \"") && !l.starts_with("Traceback ("))
+                .copied()
+                .unwrap_or("worker execution failed");
+            return ArahError::Runtime(format!("{op}: {}", clean_msg(fallback)));
+        }
+    };
+
+    let hint = if op == "arah_protocol_certify"
+        && (msg.contains("ActorRole")
+            || msg.contains("InfoChannel")
+            || msg.contains("ProtocolKind")
+            || msg.contains("GuaranteeType"))
+    {
+        " (valid actor: author|evaluator|dashboard|operator; reads/writes: practice|gate_raw|gate_decision|calibration|holdout; protocol_kind: fresh_batches|decision_only_reuse|thresholdout_budgeted|final_holdout_only; guarantee_type: online_fdr|fwer|bounded_risk|fresh_holdout)"
+    } else if op == "arah_plan_experiment" && (ty == "EvalError" || msg.contains("baseline")) {
+        " (hint: pass non-empty baseline_errors/baseline_cache_keys or set cold_start=true)"
+    } else if ty == "DonorError" && msg.to_ascii_lowercase().contains("symlink") {
+        " (hint: call arah_donor_inspect first and pass its open_target and allow_symlink_within)"
+    } else if ty == "DonorError" && msg.to_ascii_lowercase().contains("directory") {
+        " (hint: pass a .safetensors file or .safetensors.index.json from arah_donor_inspect.open_target, not a directory)"
+    } else {
+        ""
+    };
+
+    if msg.is_empty() {
+        ArahError::Runtime(format!("{op}: {ty}{hint}"))
+    } else {
+        ArahError::Runtime(format!("{op}: {ty}: {msg}{hint}"))
+    }
 }
 
 pub fn scan_donor_vendoring(root: &Path) -> Result<Vec<Value>> {

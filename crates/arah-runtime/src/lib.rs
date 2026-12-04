@@ -9,6 +9,7 @@ pub mod dag;
 pub mod fleet;
 pub mod harness_detect;
 pub mod hibernation;
+pub mod swarm_worktree;
 pub mod watchdog;
 pub mod worker_pool;
 
@@ -18,7 +19,8 @@ pub use compute::{
     ShellRecipeSpec,
 };
 pub use dag::{
-    DecisionGateRecord, DispatchRecord, DispatchStatus, OrchestrationDAG, TaskRecord, TaskStatus,
+    DecisionGateRecord, DispatchRecord, DispatchStatus, LeaseConflict, LeaseMode, OrchestrationDAG,
+    SwarmFileLease, SwarmRunRecord, TaskRecord, TaskStatus,
 };
 pub use fleet::{
     AgentLaunchSpec, AgentStateTransition, DEFAULT_STALL_TIMEOUT_MS, DEFAULT_WAIT_TIMEOUT_MS,
@@ -35,6 +37,11 @@ pub use harness_detect::{
     strip_ansi_escapes,
 };
 pub use hibernation::{HibernationController, HibernationSnapshot, HibernationState};
+pub use swarm_worktree::{
+    BaseSnapshot, IsolationMode, MAX_UNIFIED_DIFF_BYTES, MergeOutcome, SwarmWorktreeManager,
+    WorktreeDiffSummary, WorktreeHandle, WorktreeOwnerMarker, canonicalize_within_root,
+    capture_base_wip_snapshot, is_owner_process_alive, process_start_ticks, scrubbed_git_command,
+};
 pub use watchdog::{ComputeWatchdog, ResourceSnapshot, WatchdogVerdict};
 pub use worker_pool::{
     BUNDLED_WORKER_PY, MultiVenvKernelPool, WorkerExecResult, WorkerKernel, WorkerLifecycle,

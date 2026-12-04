@@ -5,7 +5,8 @@
 use crate::autocomplete::is_currency_amount_query;
 use crate::theme::{
     ResolvedTheme, display_width, next_display_cluster, osc8_hyperlink, sanitize_display_text,
-    truncate_ansi_to_width, truncate_to_width,
+    style_wrapping_resets, truncate_ansi_to_width, truncate_ansi_with_ellipsis, truncate_to_width,
+    visible_width,
 };
 
 pub const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -156,7 +157,7 @@ pub fn render_thinking_block(
             theme.paint(
                 &theme.dim_sgr,
                 &format!(
-                    "… +{} more lines (Ctrl+O to expand)",
+                    "… +{} more lines (Ctrl+O to inspect)",
                     clean_lines.len() - max_lines
                 )
             )
@@ -165,6 +166,28 @@ pub fn render_thinking_block(
         out.push_str(&format!("  {}\n", theme.paint(&theme.border_sgr, "╰────")));
     }
     out
+}
+
+/// Renders a quiet single-line per-turn thinking summary
+/// (`  ◇ thought (N lines · Ctrl+O to inspect)`), clamped cleanly to `width`.
+pub fn render_thinking_summary_line(
+    theme: &ResolvedTheme,
+    line_count: usize,
+    width: usize,
+) -> String {
+    if width == 0 || line_count == 0 {
+        return String::new();
+    }
+    let unit = if line_count == 1 { "line" } else { "lines" };
+    let styled = format!(
+        "  {} {}",
+        theme.paint(&theme.dim_sgr, "◇"),
+        theme.paint(
+            &format!("{}{}", theme.dim_sgr, theme.italic_sgr),
+            &format!("thought ({line_count} {unit} · Ctrl+O to inspect)"),
+        ),
+    );
+    format!("{}\n", truncate_ansi_with_ellipsis(&styled, width))
 }
 
 /// Renders a refined, uncluttered welcome header block committed once into scrollback.
@@ -750,18 +773,24 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
             && i + 1 < raw_lines.len()
             && is_table_separator_row(raw_lines[i + 1])
         {
+            let alignments = parse_table_alignments(raw_lines[i + 1]);
             let mut table_rows = Vec::new();
             table_rows.push(parse_table_cells(raw_line));
             i += 2; // skip separator
-            while i < raw_lines.len() && raw_lines[i].trim().contains('|') {
-                let row_t = raw_lines[i].trim();
-                if row_t.is_empty() {
+            while i < raw_lines.len() {
+                let row_t = raw_lines[i].trim_start();
+                if row_t.is_empty()
+                    || row_t.starts_with("```")
+                    || row_t.starts_with('#')
+                    || row_t.starts_with('>')
+                    || !row_t.contains('|')
+                {
                     break;
                 }
                 table_rows.push(parse_table_cells(raw_lines[i]));
                 i += 1;
             }
-            out.push_str(&render_gfm_table(theme, &table_rows, w));
+            out.push_str(&render_gfm_table(theme, &table_rows, &alignments, w));
             continue;
         }
 
@@ -770,35 +799,41 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
             .strip_prefix("#### ")
             .or_else(|| trimmed.strip_prefix("### "))
         {
+            let heading_sgr = format!("{}{}", theme.accent_sgr, theme.bold_sgr);
             out.push_str(&format!(
-                "{}{}{}{}\n",
-                theme.accent_sgr,
-                theme.bold_sgr,
-                render_inline_spans(theme, h),
-                theme.reset_sgr
+                "{}\n",
+                style_wrapping_resets(
+                    &heading_sgr,
+                    &render_inline_spans(theme, h),
+                    &theme.reset_sgr
+                )
             ));
             i += 1;
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("## ") {
+            let heading_sgr = format!("{}{}", theme.accent_sgr, theme.bold_sgr);
             out.push_str(&format!(
-                "\n{}{}{}{}\n",
-                theme.accent_sgr,
-                theme.bold_sgr,
-                render_inline_spans(theme, h),
-                theme.reset_sgr
+                "\n{}\n",
+                style_wrapping_resets(
+                    &heading_sgr,
+                    &render_inline_spans(theme, h),
+                    &theme.reset_sgr
+                )
             ));
             i += 1;
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("# ") {
             let clean = sanitize_display_text(h);
+            let heading_sgr = format!("{}{}", theme.fg_sgr, theme.bold_sgr);
             out.push_str(&format!(
-                "\n{}{}{}{}\n{}\n",
-                theme.fg_sgr,
-                theme.bold_sgr,
-                render_inline_spans(theme, h),
-                theme.reset_sgr,
+                "\n{}\n{}\n",
+                style_wrapping_resets(
+                    &heading_sgr,
+                    &render_inline_spans(theme, h),
+                    &theme.reset_sgr
+                ),
                 theme.paint(
                     &theme.border_sgr,
                     &"─".repeat(display_width(&clean).clamp(8, w.min(72)))
@@ -820,13 +855,11 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
 
         // Blockquote
         if let Some(q) = trimmed.strip_prefix("> ") {
+            let quote_sgr = format!("{}{}", theme.muted_sgr, theme.italic_sgr);
             out.push_str(&format!(
-                "  {} {}{}{}{}\n",
+                "  {} {}\n",
                 theme.paint(&theme.border_sgr, "│"),
-                theme.muted_sgr,
-                theme.italic_sgr,
-                render_inline_spans(theme, q),
-                theme.reset_sgr
+                style_wrapping_resets(&quote_sgr, &render_inline_spans(theme, q), &theme.reset_sgr)
             ));
             i += 1;
             continue;
@@ -907,48 +940,237 @@ fn split_ordered_list(trimmed: &str) -> Option<(&str, &str)> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let s = cell.trim();
+    let inner = s.strip_prefix(':').unwrap_or(s);
+    let inner = inner.strip_suffix(':').unwrap_or(inner);
+    !inner.is_empty() && inner.bytes().all(|b| b == b'-')
+}
+
 fn is_table_separator_row(line: &str) -> bool {
     let t = line.trim();
     if !t.contains('-') || !t.contains('|') {
         return false;
     }
-    t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    let cells = parse_table_cells(t);
+    !cells.is_empty() && cells.iter().map(String::as_str).all(is_separator_cell)
 }
 
-fn parse_table_cells(line: &str) -> Vec<String> {
-    let mut s = line.trim();
-    if let Some(rest) = s.strip_prefix('|') {
-        s = rest;
-    }
-    if let Some(rest) = s.strip_suffix('|') {
-        s = rest;
-    }
-    s.split('|')
-        .map(|c| sanitize_display_text(c.trim()))
+fn parse_table_alignments(line: &str) -> Vec<TableAlign> {
+    parse_table_cells(line)
+        .into_iter()
+        .map(|cell| {
+            let s = cell.trim();
+            match (s.starts_with(':'), s.ends_with(':')) {
+                (true, true) => TableAlign::Center,
+                (false, true) => TableAlign::Right,
+                _ => TableAlign::Left,
+            }
+        })
         .collect()
 }
 
-fn render_gfm_table(theme: &ResolvedTheme, rows: &[Vec<String>], width: usize) -> String {
-    if rows.is_empty() {
+fn parse_table_cells(line: &str) -> Vec<String> {
+    let s = line.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let started_with_pipe = chars[0] == '|';
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut code_ticks = 0usize;
+    let mut last_was_split = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '|' {
+                cur.push('|');
+                i += 2;
+                last_was_split = false;
+                continue;
+            }
+            if code_ticks == 0 && (next == '\\' || next == '`') {
+                cur.push('\\');
+                cur.push(next);
+                i += 2;
+                last_was_split = false;
+                continue;
+            }
+        }
+        if ch == '`' {
+            let mut run = 0usize;
+            while i + run < chars.len() && chars[i + run] == '`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                let mut j = i + run;
+                let mut has_close = false;
+                while j < chars.len() {
+                    if chars[j] == '`' {
+                        let mut close_run = 0usize;
+                        while j + close_run < chars.len() && chars[j + close_run] == '`' {
+                            close_run += 1;
+                        }
+                        if close_run == run {
+                            has_close = true;
+                            break;
+                        }
+                        j += close_run;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if has_close {
+                    code_ticks = run;
+                }
+            } else if run == code_ticks {
+                code_ticks = 0;
+            }
+            for _ in 0..run {
+                cur.push('`');
+            }
+            i += run;
+            last_was_split = false;
+            continue;
+        }
+        if ch == '|' && code_ticks == 0 {
+            cells.push(sanitize_display_text(cur.trim()));
+            cur.clear();
+            i += 1;
+            last_was_split = true;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+        last_was_split = false;
+    }
+
+    if !last_was_split {
+        cells.push(sanitize_display_text(cur.trim()));
+    }
+    if started_with_pipe && !cells.is_empty() {
+        cells.remove(0);
+    }
+    cells
+}
+
+fn render_gfm_table(
+    theme: &ResolvedTheme,
+    rows: &[Vec<String>],
+    alignments: &[TableAlign],
+    width: usize,
+) -> String {
+    if rows.is_empty() || width == 0 {
         return String::new();
     }
     let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
     if col_count == 0 {
         return String::new();
     }
-    let mut widths = vec![3usize; col_count];
-    for r in rows {
+
+    let header_prefix = format!("{}{}", theme.accent_sgr, theme.bold_sgr);
+    let rendered_rows: Vec<Vec<String>> = rows
+        .iter()
+        .enumerate()
+        .map(|(r_idx, row)| {
+            (0..col_count)
+                .map(|c| {
+                    let raw = row.get(c).map_or("", String::as_str);
+                    let inline = render_inline_spans(theme, raw);
+                    if r_idx == 0 {
+                        style_wrapping_resets(&header_prefix, &inline, &theme.reset_sgr)
+                    } else {
+                        inline
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    // Box chrome: 2-space indent + leading `│` + (` ` + cell + ` ` + `│`) per column
+    let chrome = 2 + col_count * 3 + 1;
+    if width < chrome + col_count {
+        // Ultra-narrow terminal fallback: render clean non-box list strictly within `width`
+        let mut out = String::new();
+        if rendered_rows.len() == 1 {
+            for cell in &rendered_rows[0] {
+                let line = format!("  {} {cell}", theme.paint(&theme.accent_sgr, "•"));
+                out.push_str(&truncate_ansi_with_ellipsis(&line, width));
+                out.push('\n');
+            }
+        } else {
+            let headers = &rendered_rows[0];
+            for row in &rendered_rows[1..] {
+                for (c, cell) in row.iter().enumerate() {
+                    let hdr = headers.get(c).map_or("", String::as_str);
+                    let prefix = if c == 0 {
+                        format!("  {} ", theme.paint(&theme.accent_sgr, "•"))
+                    } else {
+                        "    ".to_string()
+                    };
+                    let line = if hdr.is_empty() {
+                        format!("{prefix}{cell}")
+                    } else {
+                        format!("{prefix}{hdr}: {cell}")
+                    };
+                    out.push_str(&truncate_ansi_with_ellipsis(&line, width));
+                    out.push('\n');
+                }
+            }
+        }
+        return out;
+    }
+
+    let mut widths = vec![1usize; col_count];
+    for r in &rendered_rows {
         for (c, cell) in r.iter().enumerate() {
-            widths[c] = widths[c].max(display_width(cell));
+            widths[c] = widths[c].max(visible_width(cell));
         }
     }
-    // Proportionally shrink columns if wider than terminal
-    let chrome = 2 + col_count * 3 + 1;
-    let max_cells_w = width.saturating_sub(chrome).max(col_count * 4);
+
+    // Proportionally shrink columns when `chrome + widths.sum() > width`, enforcing exact fit
+    let max_cells_w = width - chrome;
     let total_w: usize = widths.iter().sum();
     if total_w > max_cells_w {
-        for cw in &mut widths {
-            *cw = ((*cw * max_cells_w) / total_w).max(4);
+        let natural = widths.clone();
+        let floor = (max_cells_w / col_count).clamp(1, 3);
+        for (cw, &nat) in widths.iter_mut().zip(natural.iter()) {
+            let lo = floor.min(nat);
+            *cw = ((nat * max_cells_w) / total_w).clamp(lo, nat);
+        }
+        while widths.iter().sum::<usize>() > max_cells_w {
+            let Some((max_idx, _)) = widths
+                .iter()
+                .enumerate()
+                .filter(|&(_, &cw)| cw > 1)
+                .max_by_key(|&(_, &cw)| cw)
+            else {
+                break;
+            };
+            widths[max_idx] -= 1;
+        }
+        while widths.iter().sum::<usize>() < max_cells_w {
+            let Some((best_idx, _)) = widths
+                .iter()
+                .zip(natural.iter())
+                .enumerate()
+                .filter(|&(_, (&cw, &nat))| cw < nat)
+                .max_by_key(|&(_, (&cw, &nat))| nat - cw)
+            else {
+                break;
+            };
+            widths[best_idx] += 1;
         }
     }
 
@@ -965,29 +1187,32 @@ fn render_gfm_table(theme: &ResolvedTheme, rows: &[Vec<String>], width: usize) -
 
     let mut out = String::new();
     out.push_str(&make_border("┌", "┬", "┐"));
-    for (r_idx, row) in rows.iter().enumerate() {
+    for (r_idx, row) in rendered_rows.iter().enumerate() {
         out.push_str("  ");
         out.push_str(&theme.paint(&theme.border_sgr, "│"));
         for (c, &col_w) in widths.iter().enumerate() {
-            let raw = row.get(c).map(String::as_str).unwrap_or("");
-            let trimmed = truncate_to_width(raw, col_w);
-            let pad = col_w.saturating_sub(display_width(&trimmed));
-            if r_idx == 0 {
-                out.push_str(&format!(
-                    " {}{}{trimmed}{}{}",
-                    theme.accent_sgr,
-                    theme.bold_sgr,
-                    " ".repeat(pad),
-                    theme.reset_sgr
-                ));
-            } else {
-                out.push_str(&format!(" {trimmed}{}", " ".repeat(pad)));
+            let rendered = row.get(c).map_or("", String::as_str);
+            let clipped = truncate_ansi_with_ellipsis(rendered, col_w);
+            let pad = col_w.saturating_sub(visible_width(&clipped));
+            let align = alignments.get(c).copied().unwrap_or(TableAlign::Left);
+            let (left_pad, right_pad) = match align {
+                TableAlign::Left => (0, pad),
+                TableAlign::Right => (pad, 0),
+                TableAlign::Center => (pad / 2, pad - pad / 2),
+            };
+            out.push(' ');
+            if left_pad > 0 {
+                out.push_str(&" ".repeat(left_pad));
+            }
+            out.push_str(&clipped);
+            if right_pad > 0 {
+                out.push_str(&" ".repeat(right_pad));
             }
             out.push(' ');
             out.push_str(&theme.paint(&theme.border_sgr, "│"));
         }
         out.push('\n');
-        if r_idx == 0 && rows.len() > 1 {
+        if r_idx == 0 && rendered_rows.len() > 1 {
             out.push_str(&make_border("├", "┼", "┤"));
         }
     }
@@ -1294,12 +1519,13 @@ pub fn render_tool_card(
     width: usize,
 ) -> String {
     let w = width.clamp(24, 100);
+    let dur = format_duration_compact(elapsed_ms);
     let (glyph, status_sgr, status_txt) = if let Some(guard) = blocked_by {
         ("⊘", &theme.warn_sgr, format!("blocked by {guard}"))
     } else if ok {
-        ("✓", &theme.ok_sgr, format!("{elapsed_ms}ms"))
+        ("✓", &theme.ok_sgr, dur)
     } else {
-        ("✗", &theme.error_sgr, format!("failed · {elapsed_ms}ms"))
+        ("✗", &theme.error_sgr, format!("failed · {dur}"))
     };
     let head = format!(
         "  {} {} {}",
@@ -1402,9 +1628,21 @@ pub struct ToolCardData<'a> {
     pub detail: DetailLevel,
 }
 
-fn format_duration_compact(elapsed_ms: u64) -> String {
-    if elapsed_ms >= 1000 {
-        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+/// Formats a millisecond duration into a compact human-readable string:
+/// `< 1s` -> `Xms`, `< 60s` -> `X.Ys`, `< 1h` -> `Xm Ys`, `>= 1h` -> `Xh Ym`.
+pub fn format_duration_compact(elapsed_ms: u64) -> String {
+    if elapsed_ms >= 3_600_000 {
+        let total_secs = elapsed_ms / 1_000;
+        let hours = total_secs / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        format!("{hours}h {mins}m")
+    } else if elapsed_ms >= 60_000 {
+        let total_secs = elapsed_ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    } else if elapsed_ms >= 1_000 {
+        format!("{:.1}s", elapsed_ms as f64 / 1_000.0)
     } else {
         format!("{elapsed_ms}ms")
     }
@@ -1506,69 +1744,139 @@ pub fn render_tool_card_compressed(
                 removed += 1;
             }
         }
-        let path_raw = clean_args
-            .clone()
-            .or_else(|| extract_diff_path(diff_text))
+        let path_raw = extract_diff_path(diff_text)
+            .or_else(|| clean_args.clone())
             .unwrap_or_else(|| "file".to_string());
-        let add_txt = format!("+{added}");
-        let del_txt = format!("-{removed}");
-        let stats_w = 1 + display_width(&add_txt) + 1 + display_width(&del_txt);
-        let path_budget = w.saturating_sub(5 + stats_w).max(1);
-        let path_fit = truncate_to_width(&path_raw, path_budget);
-        let summary_row = format!(
-            "  {} {} {} {}",
-            theme.paint(&theme.border_sgr, "╰─"),
-            theme.paint(&theme.fg_sgr, &path_fit),
-            theme.paint(&theme.ins_sgr, &add_txt),
-            theme.paint(&theme.del_sgr, &del_txt),
-        );
-        out.push_str(&truncate_ansi_to_width(&summary_row, w));
-        out.push('\n');
+        let is_new_file = name_l == "write_file"
+            && removed == 0
+            && (diff_text.contains("--- /dev/null") || diff_text.contains("@@ -0,0 "));
 
-        let hunk_cap = match data.detail {
-            DetailLevel::Compact => 0,
-            DetailLevel::Details => 18,
-            DetailLevel::Expanded => 60,
-        };
-        if hunk_cap > 0 {
-            let diff_lines: Vec<&str> = diff_text.lines().collect();
-            for l in diff_lines.iter().take(hunk_cap) {
-                let safe = truncate_to_width(l, body_w);
-                if l.starts_with('+') && !l.starts_with("+++") {
-                    let colored = theme.fill_bg_line(
-                        &theme.ins_bg_sgr,
-                        &format!("{}{safe}", theme.ins_sgr),
-                        body_w,
-                    );
-                    out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
-                    out.push('\n');
-                } else if l.starts_with('-') && !l.starts_with("---") {
-                    let colored = theme.fill_bg_line(
-                        &theme.del_bg_sgr,
-                        &format!("{}{safe}", theme.del_sgr),
-                        body_w,
-                    );
-                    out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
-                    out.push('\n');
-                } else if l.starts_with("@@") {
+        if is_new_file {
+            let suffix_plain = format!(" · created (+{added} lines, Ctrl+O to inspect)");
+            let suffix_w = display_width(&suffix_plain);
+            let path_budget = if w >= 5 + suffix_w + 4 {
+                w - 5 - suffix_w
+            } else {
+                w.saturating_sub(5).max(1)
+            };
+            let path_fit = truncate_to_width(&path_raw, path_budget);
+            let summary_row = format!(
+                "  {} {}{}",
+                theme.paint(&theme.border_sgr, "╰─"),
+                theme.paint(&theme.fg_sgr, &path_fit),
+                theme.paint(&theme.ins_sgr, &suffix_plain),
+            );
+            out.push_str(&truncate_ansi_with_ellipsis(&summary_row, w));
+            out.push('\n');
+
+            if data.detail == DetailLevel::Expanded {
+                let preview_cap = 24usize;
+                let mut seen_hunk = false;
+                let preview_lines: Vec<&str> = diff_text
+                    .lines()
+                    .filter(|l| {
+                        if l.starts_with("@@") {
+                            seen_hunk = true;
+                            return false;
+                        }
+                        seen_hunk || (!l.starts_with("---") && !l.starts_with("+++"))
+                    })
+                    .collect();
+                for l in preview_lines.iter().take(preview_cap) {
+                    let content = l.strip_prefix('+').unwrap_or(l);
+                    let safe = truncate_to_width(content, body_w);
                     out.push_str(&truncate_ansi_to_width(
-                        &format!("    {}", theme.paint(&theme.accent_sgr, &safe)),
+                        &format!("    {}", theme.muted(&safe)),
                         w,
                     ));
                     out.push('\n');
-                } else {
+                }
+                if preview_lines.len() > preview_cap {
+                    let extra = preview_lines.len() - preview_cap;
+                    let note = truncate_to_width(
+                        &format!("... +{extra} lines (Ctrl+O to inspect)"),
+                        hint_w,
+                    );
                     out.push_str(&truncate_ansi_to_width(
-                        &format!("    {}", theme.paint(&theme.muted_sgr, &safe)),
+                        &format!("  {}", theme.dim(&note)),
                         w,
                     ));
                     out.push('\n');
                 }
             }
-            if diff_lines.len() > hunk_cap {
-                let extra = diff_lines.len() - hunk_cap;
-                let note =
-                    truncate_to_width(&format!("... +{extra} lines (Ctrl+O to inspect)"), body_w);
-                out.push_str(&format!("    {}\n", theme.dim(&note)));
+        } else {
+            let add_txt = format!("+{added}");
+            let del_txt = format!("-{removed}");
+            let stats_w = 1 + display_width(&add_txt) + 1 + display_width(&del_txt);
+            let path_budget = w.saturating_sub(5 + stats_w).max(1);
+            let path_fit = truncate_to_width(&path_raw, path_budget);
+            let summary_row = format!(
+                "  {} {} {} {}",
+                theme.paint(&theme.border_sgr, "╰─"),
+                theme.paint(&theme.fg_sgr, &path_fit),
+                theme.paint(&theme.ins_sgr, &add_txt),
+                theme.paint(&theme.del_sgr, &del_txt),
+            );
+            out.push_str(&truncate_ansi_to_width(&summary_row, w));
+            out.push('\n');
+
+            let hunk_cap = match data.detail {
+                DetailLevel::Compact => 0,
+                DetailLevel::Details => 18,
+                DetailLevel::Expanded => 60,
+            };
+            if hunk_cap > 0 {
+                let mut seen_hunk = false;
+                let diff_lines: Vec<&str> = diff_text
+                    .lines()
+                    .filter(|l| {
+                        if l.starts_with("@@") {
+                            seen_hunk = true;
+                            return true;
+                        }
+                        seen_hunk || (!l.starts_with("--- ") && !l.starts_with("+++ "))
+                    })
+                    .collect();
+                for l in diff_lines.iter().take(hunk_cap) {
+                    let safe = truncate_to_width(l, body_w);
+                    if l.starts_with('+') && !l.starts_with("+++") {
+                        let colored = theme.fill_bg_line(
+                            &theme.ins_bg_sgr,
+                            &format!("{}{safe}", theme.ins_sgr),
+                            body_w,
+                        );
+                        out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
+                        out.push('\n');
+                    } else if l.starts_with('-') && !l.starts_with("---") {
+                        let colored = theme.fill_bg_line(
+                            &theme.del_bg_sgr,
+                            &format!("{}{safe}", theme.del_sgr),
+                            body_w,
+                        );
+                        out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
+                        out.push('\n');
+                    } else if l.starts_with("@@") {
+                        out.push_str(&truncate_ansi_to_width(
+                            &format!("    {}", theme.paint(&theme.accent_sgr, &safe)),
+                            w,
+                        ));
+                        out.push('\n');
+                    } else {
+                        out.push_str(&truncate_ansi_to_width(
+                            &format!("    {}", theme.paint(&theme.muted_sgr, &safe)),
+                            w,
+                        ));
+                        out.push('\n');
+                    }
+                }
+                if diff_lines.len() > hunk_cap {
+                    let extra = diff_lines.len() - hunk_cap;
+                    let note = truncate_to_width(
+                        &format!("... +{extra} lines (Ctrl+O to inspect)"),
+                        body_w,
+                    );
+                    out.push_str(&format!("    {}\n", theme.dim(&note)));
+                }
             }
         }
         if !data.ok

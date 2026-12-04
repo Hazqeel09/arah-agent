@@ -539,6 +539,41 @@ fn reopen_bg_on_sgr_resets(ansi: &str, bg_sgr: &str) -> String {
     out
 }
 
+/// Wraps `inner_ansi` in `prefix_sgr` and re-opens `prefix_sgr` after any internal
+/// `\x1b[0m` / `\x1b[m` reset so table headers, headings, and blockquotes retain their
+/// outer styling after inline `` `code` `` or link spans.
+pub fn style_wrapping_resets(prefix_sgr: &str, inner_ansi: &str, reset_sgr: &str) -> String {
+    if prefix_sgr.is_empty() || inner_ansi.is_empty() {
+        return inner_ansi.to_string();
+    }
+    let mut out = String::with_capacity(prefix_sgr.len() * 2 + inner_ansi.len() + reset_sgr.len());
+    out.push_str(prefix_sgr);
+    let mut rest = inner_ansi;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
+            let esc_len = ansi_escape_len(rest);
+            let seq = &rest[..esc_len];
+            rest = &rest[esc_len..];
+            out.push_str(seq);
+            let is_reset = seq
+                .strip_prefix("\x1b[")
+                .and_then(|body| body.strip_suffix('m'))
+                .is_some_and(|params| params.is_empty() || params.bytes().all(|b| b == b'0'));
+            if is_reset && !rest.is_empty() {
+                out.push_str(prefix_sgr);
+            }
+            continue;
+        }
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        out.push_str(&rest[..seg_end]);
+        rest = &rest[seg_end..];
+    }
+    if !reset_sgr.is_empty() && !out.ends_with(reset_sgr) {
+        out.push_str(reset_sgr);
+    }
+    out
+}
+
 /// Returns the leading display cluster (base char plus combining marks, VS15/VS16,
 /// emoji skin-tone modifiers, ZWJ chains, or Regional Indicator flag pair) from a
 /// non-empty plain string so truncation and horizontal slicing never split ZWJ/VS16 glyphs.
@@ -763,6 +798,73 @@ pub fn truncate_ansi_to_width(ansi: &str, max_cols: usize) -> String {
     }
     if had_escape {
         out.push_str("\x1b]8;;\x1b\\\x1b[0m");
+    }
+    out
+}
+
+/// Truncates an ANSI-styled string to at most `max_cols` visible display columns,
+/// preserving SGR and OSC 8 sequences emitted before the cutoff. Returns `ansi`
+/// unchanged when its visible width is already `<= max_cols`; otherwise truncates to
+/// `max_cols.saturating_sub(1)`, appends `"…"` (or `""` if `max_cols == 0`), closes
+/// any active OSC 8 hyperlink (`\x1b]8;;\x1b\\`), and appends `\x1b[0m` if any SGR
+/// sequence was emitted.
+pub fn truncate_ansi_with_ellipsis(ansi: &str, max_cols: usize) -> String {
+    if visible_width(ansi) <= max_cols {
+        return ansi.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::with_capacity(ansi.len() + 16);
+    let mut used = 0usize;
+    let mut had_sgr = false;
+    let mut osc8_open = false;
+    let mut rest = ansi;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
+            let esc_len = ansi_escape_len(rest);
+            let seq = &rest[..esc_len];
+            if seq.starts_with("\x1b[") && seq.ends_with('m') {
+                had_sgr = true;
+            } else if let Some(body) = seq.strip_prefix("\x1b]8;") {
+                let payload = body
+                    .strip_suffix("\x1b\\")
+                    .or_else(|| body.strip_suffix('\x07'))
+                    .unwrap_or(body);
+                osc8_open = payload
+                    .split_once(';')
+                    .is_some_and(|(_, uri)| !uri.is_empty());
+            }
+            out.push_str(seq);
+            rest = &rest[esc_len..];
+            continue;
+        }
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        let mut seg = &rest[..seg_end];
+        let mut clipped = false;
+        while !seg.is_empty() {
+            let cluster = next_display_cluster(seg);
+            let w = plain_segment_width(cluster);
+            if used + w > budget {
+                clipped = true;
+                break;
+            }
+            out.push_str(cluster);
+            used += w;
+            seg = &seg[cluster.len()..];
+        }
+        if clipped {
+            break;
+        }
+        rest = &rest[seg_end..];
+    }
+    out.push('…');
+    if osc8_open {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    if had_sgr {
+        out.push_str("\x1b[0m");
     }
     out
 }

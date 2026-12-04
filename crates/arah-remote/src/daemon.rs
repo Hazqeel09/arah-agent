@@ -6,9 +6,9 @@
 //! - Persistent multi-harness orchestration plane (`agent.*` RPCs + real-time lifecycle events)
 //! - Clean fenced shutdown returning `503 Service Unavailable`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -109,6 +109,18 @@ fn is_private_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
 }
 
+/// Explicit security classification for daemon RPC methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcAccessClass {
+    /// Read-only inspection RPC (no workspace, process, or persistent state mutation).
+    ReadOnly,
+    /// State-mutating RPC (modifies session, board, goal, or halts running work).
+    Mutating,
+    /// Privileged high-impact mutation (spawns workers/processes, executes verifier commands,
+    /// or merges worktree patches into the shared workspace).
+    PrivilegedMutation,
+}
+
 /// Security policy enforced on daemon RPCs (especially remote WebSocket clients).
 #[derive(Debug, Clone)]
 pub struct DaemonSecurityPolicy {
@@ -129,6 +141,428 @@ impl Default for DaemonSecurityPolicy {
     }
 }
 
+impl DaemonSecurityPolicy {
+    /// Classifies a daemon RPC method into read-only, mutating, or privileged mutation.
+    ///
+    /// Unknown methods fail closed as [`RpcAccessClass::Mutating`] so new write RPCs never
+    /// accidentally inherit read-only access.
+    pub fn classify_rpc(method: &str) -> RpcAccessClass {
+        match method {
+            // Read-only daemon, workspace, swarm, and goal inspection RPCs
+            "ping"
+            | "status"
+            | "doctor"
+            | "poll_events"
+            | "list_peers"
+            | "list_sessions"
+            | "get_session_entries"
+            | "list_gates"
+            | "list_guards"
+            | "workspace_diff"
+            | "list_proof_bundles"
+            | "verify_proof_bundle"
+            | "byos_status"
+            | "list_models"
+            | "list_files"
+            | "list_tools"
+            | "vfs_read"
+            | "list_subagents"
+            | "list_tasks"
+            | "tape_verify"
+            | "refine.status"
+            | "refine.list"
+            | "agent.list"
+            | "agent.get"
+            | "agent.wait"
+            | "agent.read"
+            | "agent.explain"
+            | "swarm.status"
+            | "swarm.board"
+            | "swarm.diff"
+            | "goal.status" => RpcAccessClass::ReadOnly,
+
+            // Privileged high-impact mutations (worker spawn, verification exec, worktree merge)
+            "agent.start" | "agent.report_state" | "refine.configure" | "swarm.spawn"
+            | "swarm.verify" | "swarm.merge" => RpcAccessClass::PrivilegedMutation,
+
+            // Standard mutating RPCs
+            "swarm.init"
+            | "swarm.post"
+            | "swarm.stop"
+            | "goal.update"
+            | "run_prompt"
+            | "steer_turn"
+            | "queue_followup"
+            | "cancel_turn"
+            | "create_session"
+            | "switch_session"
+            | "set_model"
+            | "set_effort"
+            | "open_gate"
+            | "decide_gate"
+            | "expire_gates"
+            | "create_task"
+            | "issue_peer_ticket"
+            | "agent.prompt"
+            | "agent.mark_seen"
+            | "agent.stop"
+            | "agent.reload_manifests"
+            | "refine.rollback" => RpcAccessClass::Mutating,
+
+            // Fail-closed default for unknown / newly added methods
+            _ => RpcAccessClass::Mutating,
+        }
+    }
+
+    /// Returns `true` iff `method` is explicitly classified as read-only.
+    pub fn is_read_only_rpc(method: &str) -> bool {
+        Self::classify_rpc(method) == RpcAccessClass::ReadOnly
+    }
+
+    /// Returns `true` iff `method` is explicitly classified as a privileged mutation.
+    pub fn is_privileged_rpc(method: &str) -> bool {
+        Self::classify_rpc(method) == RpcAccessClass::PrivilegedMutation
+    }
+
+    /// Enforces transport-origin, read-only client, shell-execution, blocked-pattern,
+    /// workspace-confinement, and verification-bypass guardrails for `method`.
+    pub fn authorize_rpc(
+        &self,
+        origin: RpcOrigin,
+        read_only_client: bool,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let class = Self::classify_rpc(method);
+        if read_only_client && class != RpcAccessClass::ReadOnly {
+            return Err(ArahError::Security(format!(
+                "{method} rejected: read-only client is restricted to read-only RPCs"
+            )));
+        }
+        if class == RpcAccessClass::ReadOnly {
+            return Ok(());
+        }
+
+        const SHELL_CMD_KEYS: &[&str] = &[
+            "custom_cmd",
+            "command",
+            "cmd",
+            "commands",
+            "verifier_commands",
+            "verify_commands",
+            "verify_cmd",
+        ];
+        const DIR_KEYS: &[&str] = &["cwd", "work_dir", "root_dir", "workspace", "target_dir"];
+        const PATH_LIST_KEYS: &[&str] = &["paths", "lease_paths", "files", "file_leases", "scope"];
+
+        match method {
+            "swarm.spawn" => {
+                if !self.allow_shell_tool {
+                    return Err(ArahError::Security(
+                        "swarm.spawn rejected: allow_shell_tool=false".into(),
+                    ));
+                }
+                self.validate_shell_command_params(origin, method, params, SHELL_CMD_KEYS)?;
+                if origin == RpcOrigin::RemoteWs {
+                    self.validate_remote_dir_params(method, params, DIR_KEYS)?;
+                    self.validate_remote_path_list_params(method, params, PATH_LIST_KEYS)?;
+                }
+            }
+            "swarm.verify" => {
+                if !self.allow_shell_tool {
+                    return Err(ArahError::Security(
+                        "swarm.verify rejected: allow_shell_tool=false".into(),
+                    ));
+                }
+                self.validate_shell_command_params(origin, method, params, SHELL_CMD_KEYS)?;
+                if origin == RpcOrigin::RemoteWs {
+                    self.validate_remote_dir_params(method, params, DIR_KEYS)?;
+                }
+            }
+            "swarm.merge" => {
+                if !self.allow_shell_tool {
+                    return Err(ArahError::Security(
+                        "swarm.merge rejected: allow_shell_tool=false".into(),
+                    ));
+                }
+                if origin == RpcOrigin::RemoteWs {
+                    for flag in ["force", "skip_verify", "allow_unverified", "unverified"] {
+                        if let Some(val) = params.get(flag)
+                            && json_flag_is_truthy(val)
+                        {
+                            return Err(ArahError::Security(format!(
+                                "swarm.merge '{flag}' verification bypass rejected over remote WebSocket"
+                            )));
+                        }
+                    }
+                    self.validate_remote_dir_params(method, params, DIR_KEYS)?;
+                }
+            }
+            "swarm.init" => {
+                self.validate_shell_command_params(origin, method, params, SHELL_CMD_KEYS)?;
+                if origin == RpcOrigin::RemoteWs {
+                    self.validate_remote_dir_params(method, params, DIR_KEYS)?;
+                }
+            }
+            "goal.update" => {
+                self.validate_shell_command_params(
+                    origin,
+                    method,
+                    params,
+                    &["verifier_commands", "verify_commands", "verify_cmd"],
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn validate_shell_command_params(
+        &self,
+        origin: RpcOrigin,
+        method: &str,
+        params: &Value,
+        keys: &[&str],
+    ) -> Result<()> {
+        for key in keys {
+            let Some(raw) = params.get(*key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let cmds: Vec<String> = match raw {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed.to_string()]
+                    }
+                }
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            ArahError::Remote(format!("{method} '{key}' entries must be strings"))
+                        })?;
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    out
+                }
+                _ => {
+                    return Err(ArahError::Remote(format!(
+                        "{method} '{key}' must be a string or array of strings"
+                    )));
+                }
+            };
+            if cmds.is_empty() {
+                continue;
+            }
+            if !self.allow_shell_tool {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} rejected: allow_shell_tool=false"
+                )));
+            }
+            if origin == RpcOrigin::RemoteWs && !self.allow_remote_custom_cmd {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} rejected over remote WebSocket (allow_remote_custom_cmd=false)"
+                )));
+            }
+            let joined_lower = cmds.join(" ").to_ascii_lowercase();
+            for pat in &self.blocked_shell_patterns {
+                let trimmed = pat.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let pat_lower = trimmed.to_ascii_lowercase();
+                if joined_lower.contains(&pat_lower)
+                    || cmds
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&pat_lower))
+                {
+                    return Err(ArahError::Security(format!(
+                        "{method} {key} matches blocked shell pattern '{trimmed}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_remote_dir_params(
+        &self,
+        method: &str,
+        params: &Value,
+        keys: &[&str],
+    ) -> Result<()> {
+        let Some(ref root) = self.workspace_root else {
+            return Ok(());
+        };
+        let mut canonical_root_cache: Option<PathBuf> = None;
+        for key in keys {
+            let Some(raw) = params.get(*key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let dir_str = raw
+                .as_str()
+                .ok_or_else(|| ArahError::Remote(format!("{method} '{key}' must be a string")))?;
+            let trimmed = dir_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\0') {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} contains invalid NUL byte"
+                )));
+            }
+            let canonical_root = match canonical_root_cache {
+                Some(ref r) => r.clone(),
+                None => {
+                    let r = std::fs::canonicalize(root).map_err(|e| {
+                        ArahError::Security(format!(
+                            "{method} workspace_root '{}' could not be resolved: {e}",
+                            root.display()
+                        ))
+                    })?;
+                    canonical_root_cache = Some(r.clone());
+                    r
+                }
+            };
+            let dir_path = Path::new(trimmed);
+            let candidate = if dir_path.is_relative() {
+                canonical_root.join(dir_path)
+            } else {
+                dir_path.to_path_buf()
+            };
+            let canonical_dir = std::fs::canonicalize(&candidate).map_err(|e| {
+                ArahError::Security(format!(
+                    "{method} {key} '{}' could not be resolved inside workspace_root: {e}",
+                    candidate.display()
+                ))
+            })?;
+            if !canonical_dir.starts_with(&canonical_root) {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} '{}' escapes workspace_root '{}'",
+                    canonical_dir.display(),
+                    canonical_root.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_remote_path_list_params(
+        &self,
+        method: &str,
+        params: &Value,
+        keys: &[&str],
+    ) -> Result<()> {
+        let canonical_root = match self.workspace_root.as_ref() {
+            Some(root) => Some(std::fs::canonicalize(root).map_err(|e| {
+                ArahError::Security(format!(
+                    "{method} workspace_root '{}' could not be resolved: {e}",
+                    root.display()
+                ))
+            })?),
+            None => None,
+        };
+        for key in keys {
+            let Some(raw) = params.get(*key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let entries: Vec<&str> = match raw {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            ArahError::Remote(format!("{method} '{key}' entries must be strings"))
+                        })?;
+                        out.push(s);
+                    }
+                    out
+                }
+                _ => {
+                    return Err(ArahError::Remote(format!(
+                        "{method} '{key}' must be a string or array of strings"
+                    )));
+                }
+            };
+            for entry in entries {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('\0') {
+                    return Err(ArahError::Security(format!(
+                        "{method} {key} entry contains invalid NUL byte"
+                    )));
+                }
+                let p = Path::new(trimmed);
+                if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err(ArahError::Security(format!(
+                        "{method} {key} entry '{trimmed}' escapes workspace_root via parent traversal"
+                    )));
+                }
+                if p.is_absolute() {
+                    let Some(ref root) = canonical_root else {
+                        return Err(ArahError::Security(format!(
+                            "{method} {key} absolute path '{trimmed}' rejected over remote WebSocket"
+                        )));
+                    };
+                    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                    if !resolved.starts_with(root) {
+                        return Err(ArahError::Security(format!(
+                            "{method} {key} path '{}' escapes workspace_root '{}'",
+                            resolved.display(),
+                            root.display()
+                        )));
+                    }
+                } else if let Some(ref root) = canonical_root {
+                    let candidate = root.join(p);
+                    if let Ok(resolved) = std::fs::canonicalize(&candidate)
+                        && !resolved.starts_with(root)
+                    {
+                        return Err(ArahError::Security(format!(
+                            "{method} {key} path '{}' escapes workspace_root '{}'",
+                            resolved.display(),
+                            root.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_flag_is_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => {
+            n.as_i64().is_some_and(|x| x != 0)
+                || n.as_u64().is_some_and(|x| x != 0)
+                || n.as_f64().is_some_and(|x| x != 0.0)
+        }
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => true,
+    }
+}
+
 /// Transport origin of an incoming daemon RPC request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcOrigin {
@@ -141,6 +575,7 @@ struct TokenRecord {
     revoked: bool,
     single_use: bool,
     used: bool,
+    read_only: bool,
 }
 
 pub struct DaemonState {
@@ -150,6 +585,7 @@ pub struct DaemonState {
     pub events: Arc<EventStreamRing>,
     pub managed_agents: Arc<ManagedAgentSupervisor>,
     security_policy: std::sync::RwLock<DaemonSecurityPolicy>,
+    read_only_peers: std::sync::RwLock<HashSet<String>>,
     dag: Arc<std::sync::RwLock<Option<Arc<OrchestrationDAG>>>>,
     shutting_down: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
@@ -186,6 +622,7 @@ impl DaemonState {
             events,
             managed_agents,
             security_policy: std::sync::RwLock::new(DaemonSecurityPolicy::default()),
+            read_only_peers: std::sync::RwLock::new(HashSet::new()),
             dag,
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
@@ -208,6 +645,25 @@ impl DaemonState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Marks or clears `peer_id` as a read-only remote client restricted to read-only RPCs.
+    pub fn set_peer_read_only(&self, peer_id: &str, read_only: bool) {
+        if let Ok(mut guard) = self.read_only_peers.write() {
+            if read_only {
+                guard.insert(peer_id.to_string());
+            } else {
+                guard.remove(peer_id);
+            }
+        }
+    }
+
+    /// Returns `true` when `peer_id` is restricted to read-only RPCs.
+    pub fn is_peer_read_only(&self, peer_id: &str) -> bool {
+        self.read_only_peers
+            .read()
+            .map(|g| g.contains(peer_id))
+            .unwrap_or(true)
     }
 
     /// Attaches a SQLite WAL [`OrchestrationDAG`] so managed agents linked via `dag_node_id`
@@ -283,6 +739,7 @@ impl DaemonState {
 
     async fn unregister_peer(&self, session_id: &str) {
         self.peers.lock().await.remove(session_id);
+        self.set_peer_read_only(session_id, false);
         self.events
             .publish("peer.disconnected", json!({"session_id": session_id}));
     }
@@ -307,6 +764,29 @@ impl DaemonState {
                 revoked: false,
                 single_use: false,
                 used: false,
+                read_only: false,
+            },
+        );
+        tok
+    }
+
+    /// Issues a revocable read-only remote token restricted to [`RpcAccessClass::ReadOnly`] RPCs.
+    pub async fn issue_read_only_token(&self, ttl_s: Option<u64>) -> String {
+        let tok = format!("ro_{}", Uuid::new_v4().simple());
+        let ttl = ttl_s.unwrap_or(self.config.pairing_token_ttl_s.max(5));
+        let mut map = self.tokens.lock().await;
+        Self::prune_tokens(&mut map);
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(ttl))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+        map.insert(
+            tok.clone(),
+            TokenRecord {
+                expires_at,
+                revoked: false,
+                single_use: false,
+                used: false,
+                read_only: true,
             },
         );
         tok
@@ -341,6 +821,7 @@ impl DaemonState {
                 revoked: false,
                 single_use: true,
                 used: false,
+                read_only: false,
             },
         );
         tok
@@ -357,20 +838,22 @@ impl DaemonState {
     }
 
     pub async fn verify_and_consume_token(&self, token: &str) -> bool {
+        self.verify_and_consume_token_access(token).await.is_some()
+    }
+
+    async fn verify_and_consume_token_access(&self, token: &str) -> Option<bool> {
         let mut map = self.tokens.lock().await;
-        let Some(rec) = map.get_mut(token) else {
-            return false;
-        };
+        let rec = map.get_mut(token)?;
         if rec.revoked || Instant::now() > rec.expires_at {
-            return false;
+            return None;
         }
         if rec.single_use {
             if rec.used {
-                return false;
+                return None;
             }
             rec.used = true;
         }
-        true
+        Some(rec.read_only)
     }
 
     pub fn begin_shutdown(&self) {
@@ -1142,14 +1625,17 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         return;
     }
 
-    if !state.verify_and_consume_token(&hello.auth_token).await {
+    let Some(token_read_only) = state
+        .verify_and_consume_token_access(&hello.auth_token)
+        .await
+    else {
         let _ = sender
             .send(Message::Text(
                 json!({"ok": false, "error": "unauthorized: invalid, expired, revoked, or already-used token"}).to_string().into(),
             ))
             .await;
         return;
-    }
+    };
 
     let client_pub = match decode_pub_b64(&hello.client_pub_b64) {
         Ok(k) => k,
@@ -1205,6 +1691,9 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         return;
     }
 
+    if token_read_only {
+        state.set_peer_read_only(&session_id, true);
+    }
     state.register_peer(&session_id, remote).await;
 
     // Split E2EE channel into independent send & receive halves so long-running RPCs
@@ -1418,6 +1907,10 @@ pub async fn dispatch_rpc_with_origin(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    let policy = state.security_policy();
+    let read_only_client = origin == RpcOrigin::RemoteWs && state.is_peer_read_only(peer_id);
+    policy.authorize_rpc(origin, read_only_client, method, &params)?;
+
     match method {
         "poll_events" => {
             let since: Option<EventCursor> = params
@@ -1742,7 +2235,17 @@ pub async fn dispatch_rpc_with_origin(
                 .rpc
                 .handle_rpc_with_events(method, params, Arc::clone(&state.events))
                 .await;
-            if out.is_ok() && !matches!(method, "ping" | "status") {
+            if out.is_ok()
+                && !matches!(
+                    method,
+                    "ping"
+                        | "status"
+                        | "swarm.status"
+                        | "swarm.board"
+                        | "swarm.diff"
+                        | "goal.status"
+                )
+            {
                 state
                     .events
                     .publish("rpc.completed", json!({"method": method, "peer": peer_id}));
@@ -2742,5 +3245,338 @@ mod unix_rpc_tests {
             matches!(&no_shell_err, ArahError::Security(msg) if msg.contains("allow_shell_tool=false")),
             "expected Security error when allow_shell_tool=false, got: {no_shell_err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod swarm_security_policy_tests {
+    use super::*;
+    use crate::client::RemoteClient;
+
+    #[test]
+    fn classifies_v052_swarm_and_goal_rpcs_explicitly_and_fails_closed() {
+        for ro in ["swarm.status", "swarm.board", "swarm.diff", "goal.status"] {
+            assert_eq!(
+                DaemonSecurityPolicy::classify_rpc(ro),
+                RpcAccessClass::ReadOnly,
+                "expected {ro} to be ReadOnly"
+            );
+            assert!(DaemonSecurityPolicy::is_read_only_rpc(ro));
+            assert!(!DaemonSecurityPolicy::is_privileged_rpc(ro));
+        }
+
+        for priv_mut in ["swarm.spawn", "swarm.verify", "swarm.merge"] {
+            assert_eq!(
+                DaemonSecurityPolicy::classify_rpc(priv_mut),
+                RpcAccessClass::PrivilegedMutation,
+                "expected {priv_mut} to be PrivilegedMutation"
+            );
+            assert!(!DaemonSecurityPolicy::is_read_only_rpc(priv_mut));
+            assert!(DaemonSecurityPolicy::is_privileged_rpc(priv_mut));
+        }
+
+        for mut_rpc in ["swarm.init", "swarm.post", "swarm.stop", "goal.update"] {
+            assert_eq!(
+                DaemonSecurityPolicy::classify_rpc(mut_rpc),
+                RpcAccessClass::Mutating,
+                "expected {mut_rpc} to be Mutating"
+            );
+            assert!(!DaemonSecurityPolicy::is_read_only_rpc(mut_rpc));
+        }
+
+        // Unknown RPCs fail closed as Mutating (never accidentally ReadOnly)
+        assert_eq!(
+            DaemonSecurityPolicy::classify_rpc("swarm.future_unclassified"),
+            RpcAccessClass::Mutating
+        );
+        assert!(!DaemonSecurityPolicy::is_read_only_rpc(
+            "swarm.future_unclassified"
+        ));
+    }
+
+    #[tokio::test]
+    async fn enforces_read_only_write_and_privileged_gates_on_swarm_and_goal_rpcs() {
+        let uid = Uuid::new_v4().simple().to_string();
+        let base_dir = std::env::temp_dir().join(format!("arah_swarm_sec_{}", &uid[..12]));
+        let ws_dir = base_dir.join("ws");
+        let outside_dir = base_dir.join("outside");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let state = Arc::new(DaemonState::new(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: "none".into(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        ));
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: true,
+            blocked_shell_patterns: vec!["rm -rf".into(), "curl | sh".into()],
+            workspace_root: Some(ws_dir.clone()),
+            allow_remote_custom_cmd: false,
+        });
+
+        // 1. Read-only RemoteWs peer: read-only RPCs allowed, all mutating/privileged RPCs fail closed
+        state.set_peer_read_only("ws_ro_1", true);
+        for ro in ["swarm.status", "swarm.board", "swarm.diff", "goal.status"] {
+            let ok = dispatch_rpc_with_origin(
+                &state,
+                "ws_ro_1",
+                RpcOrigin::RemoteWs,
+                ro,
+                json!({"worker": "author-1"}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("read-only RPC {ro} should be allowed: {e}"));
+            assert_eq!(ok["method"], json!(ro));
+        }
+
+        for blocked in [
+            "swarm.init",
+            "swarm.spawn",
+            "swarm.post",
+            "swarm.verify",
+            "swarm.merge",
+            "swarm.stop",
+            "goal.update",
+            "issue_peer_ticket",
+            "swarm.unknown_op",
+        ] {
+            let err = dispatch_rpc_with_origin(
+                &state,
+                "ws_ro_1",
+                RpcOrigin::RemoteWs,
+                blocked,
+                json!({}),
+            )
+            .await
+            .expect_err(&format!("{blocked} must fail closed for read-only peer"));
+            assert!(
+                matches!(&err, ArahError::Security(msg) if msg.contains("read-only")),
+                "expected Security read-only denial for {blocked}, got: {err:?}"
+            );
+        }
+
+        // 2. Read-write RemoteWs peer: swarm.spawn enforces custom_cmd, blocked patterns, cwd, and lease paths
+        let spawn_cmd_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.spawn",
+            json!({"name": "w1", "role": "author", "custom_cmd": ["sh", "-c", "echo hi"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&spawn_cmd_err, ArahError::Security(msg) if msg.contains("allow_remote_custom_cmd")),
+            "expected remote custom_cmd denial, got: {spawn_cmd_err:?}"
+        );
+
+        let spawn_cwd_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.spawn",
+            json!({"name": "w1", "cwd": outside_dir.display().to_string()}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&spawn_cwd_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+            "expected cwd escape denial, got: {spawn_cwd_err:?}"
+        );
+
+        let spawn_traversal_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.spawn",
+            json!({"name": "w1", "lease_paths": ["../secrets.env"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&spawn_traversal_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+            "expected lease path traversal denial, got: {spawn_traversal_err:?}"
+        );
+
+        // LocalUnix still enforces blocked_shell_patterns on swarm.spawn and swarm.verify
+        let spawn_blocked_err = dispatch_rpc_with_origin(
+            &state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "swarm.spawn",
+            json!({"name": "w1", "custom_cmd": ["sh", "-c", "rm -rf /tmp/x"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&spawn_blocked_err, ArahError::Security(msg) if msg.contains("blocked shell pattern")),
+            "expected blocked pattern denial, got: {spawn_blocked_err:?}"
+        );
+
+        let verify_remote_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.verify",
+            json!({"worker": "w1", "verifier_commands": ["cargo test"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&verify_remote_err, ArahError::Security(msg) if msg.contains("allow_remote_custom_cmd")),
+            "expected remote verify command denial, got: {verify_remote_err:?}"
+        );
+
+        // 3. Privileged swarm.merge rejects unverified bypass flags and workspace escapes over RemoteWs,
+        //    while allowing verified merge requests and swarm.stop / swarm.post for authorized rw peers
+        for flag in ["force", "skip_verify", "allow_unverified", "unverified"] {
+            let bypass_err = dispatch_rpc_with_origin(
+                &state,
+                "ws_rw_1",
+                RpcOrigin::RemoteWs,
+                "swarm.merge",
+                json!({"worker": "w1", flag: true}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&bypass_err, ArahError::Security(msg) if msg.contains("verification bypass")),
+                "expected verification bypass denial for {flag}, got: {bypass_err:?}"
+            );
+        }
+
+        let merge_escape_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.merge",
+            json!({"worker": "w1", "cwd": outside_dir.display().to_string()}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&merge_escape_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+            "expected merge cwd escape denial, got: {merge_escape_err:?}"
+        );
+
+        let merge_ok = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.merge",
+            json!({"worker": "w1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(merge_ok["method"], json!("swarm.merge"));
+
+        let stop_ok = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.stop",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_ok["method"], json!("swarm.stop"));
+
+        // 4. allow_shell_tool=false blocks privileged swarm.spawn, swarm.verify, swarm.merge even on LocalUnix,
+        //    while still allowing read-only swarm.status / swarm.board / swarm.diff / goal.status!
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: false,
+            blocked_shell_patterns: Vec::new(),
+            workspace_root: Some(ws_dir.clone()),
+            allow_remote_custom_cmd: true,
+        });
+        for priv_rpc in ["swarm.spawn", "swarm.verify", "swarm.merge"] {
+            let err = dispatch_rpc_with_origin(
+                &state,
+                "unix_1",
+                RpcOrigin::LocalUnix,
+                priv_rpc,
+                json!({"worker": "w1"}),
+            )
+            .await
+            .expect_err(&format!(
+                "{priv_rpc} must reject when allow_shell_tool=false"
+            ));
+            assert!(
+                matches!(&err, ArahError::Security(msg) if msg.contains("allow_shell_tool=false")),
+                "expected allow_shell_tool=false denial for {priv_rpc}, got: {err:?}"
+            );
+        }
+        for ro in ["swarm.status", "swarm.board", "swarm.diff", "goal.status"] {
+            let ok =
+                dispatch_rpc_with_origin(&state, "ws_ro_1", RpcOrigin::RemoteWs, ro, json!({}))
+                    .await
+                    .unwrap();
+            assert_eq!(ok["method"], json!(ro));
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn live_e2ee_read_only_token_allows_swarm_reads_and_blocks_mutations() {
+        let daemon = start_daemon(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: "none".into(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let ro_tok = daemon.state.issue_read_only_token(Some(60)).await;
+        assert!(ro_tok.starts_with("ro_"));
+        let mut ro_client = RemoteClient::connect(&daemon.ws_url(), &ro_tok)
+            .await
+            .unwrap();
+
+        for ro in ["swarm.status", "swarm.board", "swarm.diff", "goal.status"] {
+            let res = ro_client.rpc(ro, json!({})).await.unwrap();
+            assert_eq!(res["method"], json!(ro));
+        }
+
+        for denied in [
+            "swarm.spawn",
+            "swarm.merge",
+            "swarm.stop",
+            "swarm.post",
+            "goal.update",
+            "issue_peer_ticket",
+        ] {
+            let err = ro_client.rpc(denied, json!({})).await.unwrap_err();
+            assert!(
+                err.to_string().contains("read-only"),
+                "expected read-only denial for {denied}, got: {err}"
+            );
+        }
+        ro_client.close().await;
+
+        let rw_tok = daemon.state.issue_pairing_token(Some(60)).await;
+        let mut rw_client = RemoteClient::connect(&daemon.ws_url(), &rw_tok)
+            .await
+            .unwrap();
+        let stop_res = rw_client.rpc("swarm.stop", json!({})).await.unwrap();
+        assert_eq!(stop_res["method"], json!("swarm.stop"));
+        rw_client.close().await;
+
+        daemon.stop().await;
     }
 }

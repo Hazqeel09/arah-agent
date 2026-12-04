@@ -342,11 +342,23 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
         },
         SlashCommandEntry {
             name: "goal".into(),
-            args_hint: "<objective|clear>".into(),
+            args_hint: "<objective>|status|pause|resume|clear".into(),
             category: "Session".into(),
-            description: "Set or clear an active autonomous goal".into(),
+            description:
+                "Drive a durable multi-round autonomous goal (/goal <objective>|status|pause|resume|clear)"
+                    .into(),
             takes_required_arg: true,
             streaming_policy: SlashStreamingPolicy::Immediate,
+        },
+        SlashCommandEntry {
+            name: "swarm".into(),
+            args_hint: "<goal>|status|board|post|diff|merge|stop".into(),
+            category: "Session".into(),
+            description:
+                "Run or manage a multi-agent stigmergic swarm (/swarm <goal>|status|board|post|diff|merge|stop)"
+                    .into(),
+            takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "daemon".into(),
@@ -603,6 +615,8 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                         | "copy"
                         | "refine"
                         | "auto-refine"
+                        | "goal"
+                        | "swarm"
                 )
             {
                 let leading_ws = rest.chars().take_while(|c| c.is_whitespace()).count();
@@ -629,6 +643,8 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                         | "theme"
                         | "profile"
                         | "auto-refine"
+                        | "goal"
+                        | "swarm"
                 ) && arg_query.contains(char::is_whitespace)
                 {
                     return None;
@@ -1201,6 +1217,98 @@ impl AutocompletePopup {
                     })
                 })
                 .collect(),
+                "goal" => [
+                    (
+                        "status",
+                        "status",
+                        "Show durable multi-round goal progress, checklist & round budget",
+                        true,
+                    ),
+                    (
+                        "pause",
+                        "pause",
+                        "Pause autonomous goal continuation while preserving saved state",
+                        true,
+                    ),
+                    (
+                        "resume",
+                        "resume",
+                        "Resume a paused durable autonomous goal from saved checkpoint",
+                        true,
+                    ),
+                    (
+                        "clear",
+                        "clear",
+                        "Clear the active durable goal and remove saved goal state",
+                        true,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(label, insert, desc, exec)| {
+                    let s = fuzzy_score(label, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: insert.into(),
+                        label: label.into(),
+                        detail: "goal".into(),
+                        description: desc.into(),
+                        category: "Session".into(),
+                        execute_immediately: exec,
+                        score: s,
+                    })
+                })
+                .collect(),
+                "swarm" => [
+                    (
+                        "status",
+                        "status",
+                        "Show active swarm status, workers, board count & merge state",
+                        true,
+                    ),
+                    (
+                        "board",
+                        "board",
+                        "Inspect stigmergic swarm board posts, claims & receipts",
+                        true,
+                    ),
+                    (
+                        "post",
+                        "post ",
+                        "Post a coordination message or directive to the swarm board (<message>)",
+                        false,
+                    ),
+                    (
+                        "diff",
+                        "diff",
+                        "Inspect worker worktree diffs & pending swarm patches",
+                        true,
+                    ),
+                    (
+                        "merge",
+                        "merge",
+                        "Verify and merge completed swarm worker worktrees into workspace",
+                        true,
+                    ),
+                    (
+                        "stop",
+                        "stop",
+                        "Gracefully stop active swarm workers and preserve board state",
+                        true,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(label, insert, desc, exec)| {
+                    let s = fuzzy_score(label, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: insert.into(),
+                        label: label.into(),
+                        detail: "swarm".into(),
+                        description: desc.into(),
+                        category: "Swarm".into(),
+                        execute_immediately: exec,
+                        score: s,
+                    })
+                })
+                .collect(),
                 _ => Vec::new(),
             },
             CompletionTrigger::FileMention { query, .. } => file_candidates
@@ -1386,6 +1494,8 @@ impl AutocompletePopup {
                 "copy" => "Copy to Clipboard",
                 "refine" => "Continual Refine",
                 "auto-refine" => "Auto-Refine",
+                "goal" => "Autonomous Goal",
+                "swarm" => "Swarm Orchestrator",
                 _ => "Options",
             },
             Some(CompletionTrigger::FileMention { .. }) => "Workspace Files (@attach)",
@@ -1543,5 +1653,144 @@ impl AutocompletePopup {
             lines.push(theme.paint(&theme.border_sgr, &format!("╰{}╯", "─".repeat(inner_w))));
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorCapability, visible_width};
+
+    #[test]
+    fn swarm_and_goal_slash_command_registry_filtering_and_subcommands() {
+        let cmds = builtin_slash_commands();
+        let theme = ResolvedTheme::resolve("dark");
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+        let mut popup = AutocompletePopup::new(8);
+
+        // 1. Both /swarm and /goal appear in the root `/` catalog
+        popup.update("/", 1, &cmds, &[], &[], &[]);
+        assert!(popup.is_open());
+        assert!(popup.items.iter().any(|c| c.label == "/swarm"));
+        assert!(popup.items.iter().any(|c| c.label == "/goal"));
+
+        // 2. Filtering `/sw` and `/swarm` ranks `/swarm` first cleanly
+        for query in ["/sw", "/swarm"] {
+            popup.update(query, query.len(), &cmds, &[], &[], &[]);
+            assert!(popup.is_open());
+            let top = popup.selected_item().expect("swarm candidate");
+            assert_eq!(top.label, "/swarm");
+            assert_eq!(top.insert_text, "/swarm ");
+            assert!(!top.execute_immediately);
+            assert!(top.description.contains("stigmergic swarm"));
+            assert!(!top.description.contains('—') && !top.description.contains("--"));
+        }
+
+        // 3. `/swarm ` subcommand completions, partial filtering & freeform goal closure
+        assert!(matches!(
+            detect_completion_trigger("/swarm ", 7),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "swarm" && query.is_empty()
+        ));
+        popup.update("/swarm ", 7, &cmds, &[], &[], &[]);
+        assert!(popup.is_open());
+        let swarm_subs: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            swarm_subs,
+            vec!["status", "board", "post", "diff", "merge", "stop"]
+        );
+        let post_item = popup.items.iter().find(|i| i.label == "post").unwrap();
+        assert_eq!(post_item.insert_text, "post ");
+        assert!(!post_item.execute_immediately);
+        for immediate_sub in ["status", "board", "diff", "merge", "stop"] {
+            let item = popup
+                .items
+                .iter()
+                .find(|i| i.label == immediate_sub)
+                .unwrap();
+            assert!(item.execute_immediately);
+        }
+        assert!(popup.render_lines(64, &theme)[0].contains("Swarm Orchestrator"));
+
+        popup.update("/swarm st", 9, &cmds, &[], &[], &[]);
+        let st_subs: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(st_subs, vec!["stop", "status", "post"]);
+
+        popup.update("/swarm sta", 10, &cmds, &[], &[], &[]);
+        assert_eq!(popup.selected_item().unwrap().label, "status");
+
+        popup.update("/swarm bo", 9, &cmds, &[], &[], &[]);
+        assert_eq!(popup.selected_item().unwrap().label, "board");
+
+        popup.update("/swarm me", 9, &cmds, &[], &[], &[]);
+        assert_eq!(popup.selected_item().unwrap().label, "merge");
+
+        assert!(detect_completion_trigger("/swarm post hello board", 23).is_none());
+        assert!(detect_completion_trigger("/swarm refactor parser", 22).is_none());
+
+        // 4. `/goal` durable multi-round metadata, subcommands & freeform objective closure
+        popup.update("/go", 3, &cmds, &[], &[], &[]);
+        let goal_top = popup.selected_item().expect("goal candidate");
+        assert_eq!(goal_top.label, "/goal");
+        assert_eq!(goal_top.insert_text, "/goal ");
+        assert!(goal_top.description.contains("multi-round"));
+        assert!(goal_top.detail.contains("pause") && goal_top.detail.contains("resume"));
+
+        assert!(matches!(
+            detect_completion_trigger("/goal ", 6),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "goal" && query.is_empty()
+        ));
+        popup.update("/goal ", 6, &cmds, &[], &[], &[]);
+        assert!(popup.is_open());
+        let goal_subs: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(goal_subs, vec!["status", "pause", "resume", "clear"]);
+        assert!(popup.items.iter().all(|i| i.execute_immediately));
+        assert!(popup.render_lines(64, &theme)[0].contains("Autonomous Goal"));
+
+        popup.update("/goal pa", 8, &cmds, &[], &[], &[]);
+        assert_eq!(popup.selected_item().unwrap().label, "pause");
+        assert!(detect_completion_trigger("/goal build test suite", 22).is_none());
+
+        // 5. Ghost hints, streaming policy, typo suggestion & narrow-width rendering safety
+        assert_eq!(
+            ghost_arg_hint("/swarm ", &cmds).as_deref(),
+            Some("<goal>|status|board|post|diff|merge|stop")
+        );
+        assert_eq!(
+            ghost_arg_hint("/goal ", &cmds).as_deref(),
+            Some("<objective>|status|pause|resume|clear")
+        );
+        assert_eq!(
+            streaming_policy_for("swarm", &cmds),
+            SlashStreamingPolicy::QueueForBoundary
+        );
+        assert_eq!(
+            streaming_policy_for("goal", &cmds),
+            SlashStreamingPolicy::Immediate
+        );
+        assert_eq!(
+            find_slash_command_suggestion("/swram", &cmds),
+            Some("swarm")
+        );
+
+        for input in ["/swarm ", "/goal "] {
+            popup.update(input, input.len(), &cmds, &[], &[], &[]);
+            for th in [&theme, &plain] {
+                for w in [18usize, 24, 40, 80] {
+                    let lines = popup.render_lines(w, th);
+                    assert!(lines.len() >= 3);
+                    for l in lines {
+                        assert!(
+                            visible_width(&l) <= w,
+                            "popup overflowed width {w}: {} cols",
+                            visible_width(&l)
+                        );
+                        assert!(!l.contains('—') && !l.contains("--"));
+                        assert!(!l.contains('▌') && !l.contains('┃'));
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! Official MCP 2025-03-26 JSON-RPC 2.0 `stdio` Server (`arah-agent mcp`) and
-//! one-command subscription bridge installer (`arah-agent setup-mcp <antigravity|claude|codex|kimi>`).
+//! one-command subscription bridge installer (`arah-agent setup-mcp <antigravity|claude|codex|kimi|opencode>`).
 //!
-//! Lets Google Antigravity (`agy` / Antigravity App / IDE), Claude Code, Codex CLI, and Kimi Code
-//! run on YOUR existing subscription while executing all Arah + Demotic tools, monotonic guards,
-//! VFS, SQLite WAL Decision Gates, and Proof-Carrying Tape verification through `arah-agent`.
+//! Lets Google Antigravity (`agy` / Antigravity App / IDE), Claude Code, Codex CLI, Kimi Code, and
+//! OpenCode run on YOUR existing subscription while executing all Arah + Demotic tools, monotonic
+//! guards, VFS, SQLite WAL Decision Gates, and Proof-Carrying Tape verification through `arah-agent`.
 //! Also exposes an official Antigravity MCP App (`ui://arah-agent/console.html`,
 //! `io.modelcontextprotocol/ui` + `com.google.antigravity/ui` `aux_pane` & `global` entrypoints).
 
@@ -26,6 +26,8 @@ use crate::app::ArahAgentApp;
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_APP_RESOURCE_URI: &str = "ui://arah-agent/console.html";
 pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
+pub const OPENCODE_SCHEMA_URL: &str = "https://opencode.ai/config.json";
+pub const SUPPORTED_MCP_TARGETS: &[&str] = &["antigravity", "claude", "codex", "kimi", "opencode"];
 
 fn is_valid_jsonrpc_id(v: &Value) -> bool {
     v.is_string() || v.is_i64() || v.is_u64()
@@ -588,6 +590,100 @@ fn merge_json_mcp_server(
     atomic_write_file(path, &formatted, private_0600)
 }
 
+fn resolve_opencode_global_config_dir(
+    opencode_config_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = opencode_config_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(xdg.join("opencode"));
+    }
+    home.filter(|p| !p.as_os_str().is_empty())
+        .map(|h| h.join(".config").join("opencode"))
+}
+
+fn is_direct_legacy_opencode_mcp_entry(val: &Value) -> bool {
+    val.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "local" | "remote"))
+}
+
+/// Atomically merges an OpenCode v2 local MCP server entry into `opencode.json` under
+/// `mcp.servers.<server_key>` (`{ "type": "local", "command": [...] }`), preserving all
+/// unrelated keys and `$schema` if already present, and refusing to overwrite malformed JSON.
+fn merge_opencode_mcp_server(
+    path: &Path,
+    server_key: &str,
+    command: Vec<String>,
+    private_0600: bool,
+) -> Result<()> {
+    let mut root: Value = if path.exists() {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "refusing to overwrite malformed JSON in {} (fix syntax first)",
+                    path.display()
+                )
+            })?
+        }
+    } else {
+        json!({})
+    };
+    let Some(obj) = root.as_object_mut() else {
+        bail!(
+            "refusing to overwrite {}: root JSON value must be an object",
+            path.display()
+        );
+    };
+    if !obj.contains_key("$schema") {
+        obj.insert(
+            "$schema".to_string(),
+            Value::String(OPENCODE_SCHEMA_URL.to_string()),
+        );
+    }
+    let mcp_val = obj
+        .entry("mcp")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(mcp_map) = mcp_val.as_object_mut() else {
+        bail!(
+            "refusing to overwrite {}: 'mcp' must be a JSON object",
+            path.display()
+        );
+    };
+    if mcp_map
+        .get(server_key)
+        .is_some_and(is_direct_legacy_opencode_mcp_entry)
+    {
+        mcp_map.remove(server_key);
+    }
+    let servers_val = mcp_map
+        .entry("servers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(servers_map) = servers_val.as_object_mut() else {
+        bail!(
+            "refusing to overwrite {}: 'mcp.servers' must be a JSON object",
+            path.display()
+        );
+    };
+    servers_map.insert(
+        server_key.to_string(),
+        json!({
+            "type": "local",
+            "command": command
+        }),
+    );
+    let formatted = serde_json::to_string_pretty(&root)? + "\n";
+    atomic_write_file(path, &formatted, private_0600)
+}
+
 fn arah_paradigm_skill_markdown(profile: &str) -> String {
     format!(
         r#"---
@@ -606,9 +702,9 @@ When working in this workspace, prefer the connected **`arah-agent`** MCP server
     )
 }
 
-/// Atomically installs `arah-agent mcp` into Antigravity, Claude Code, Codex CLI, or Kimi Code
-/// config files (preserving all existing MCP servers and refusing to wipe malformed configs!)
-/// plus the Arah paradigm skill file.
+/// Atomically installs `arah-agent mcp` into Antigravity, Claude Code, Codex CLI, Kimi Code,
+/// or OpenCode config files (preserving all existing MCP servers and refusing to wipe malformed
+/// configs!) plus the Arah paradigm skill file.
 pub fn install_mcp_bridge(
     target: &str,
     workspace: &Path,
@@ -791,8 +887,207 @@ pub fn install_mcp_bridge(
                 next_step: "Run `codex` (or select `OpenAI Codex` inside `arah-agent /login`) to use your ChatGPT Plus/Pro subscription with all arah-agent tools.".into(),
             })
         }
+        "opencode" | "opencode-cli" => {
+            let cfg_path = if global {
+                let oc_cfg_dir = std::env::var_os("OPENCODE_CONFIG_DIR").map(PathBuf::from);
+                let xdg_cfg_dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                let opencode_dir = resolve_opencode_global_config_dir(
+                    oc_cfg_dir.as_deref(),
+                    xdg_cfg_dir.as_deref(),
+                    home.as_deref(),
+                )
+                .ok_or_else(|| {
+                    anyhow::anyhow!("HOME/XDG_CONFIG_HOME/OPENCODE_CONFIG_DIR not set for --global")
+                })?;
+                opencode_dir.join("opencode.json")
+            } else {
+                canon_ws.join("opencode.json")
+            };
+            let mut command = Vec::with_capacity(1 + args.len());
+            command.push(exe);
+            command.extend(args);
+            merge_opencode_mcp_server(&cfg_path, "arah-agent", command, global)?;
+            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile), false)?;
+            Ok(McpSetupOutcome {
+                target: "opencode".into(),
+                config_path: cfg_path,
+                skill_path: Some(skill_path),
+                next_step: "Run `opencode` (or select `OpenCode` inside `arah-agent /login`) to use your OpenCode login with all arah-agent MCP tools and the Arah paradigm skill.".into(),
+            })
+        }
         other => bail!(
-            "unsupported MCP bridge target '{other}'. Use one of: antigravity, claude, codex, kimi"
+            "unsupported MCP bridge target '{other}'. Use one of: antigravity, claude, codex, kimi, opencode"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_workspace_setup_creates_valid_v2_schema_and_skill() {
+        let ws = tempfile::tempdir().expect("temp workspace");
+        let outcome =
+            install_mcp_bridge("opencode", ws.path(), "arah", false).expect("setup-mcp opencode");
+
+        let canon_ws = fs::canonicalize(ws.path()).expect("canonical workspace");
+        assert_eq!(outcome.target, "opencode");
+        assert_eq!(outcome.config_path, canon_ws.join("opencode.json"));
+        let skill_path = outcome
+            .skill_path
+            .as_ref()
+            .expect("skill_path must be installed");
+        assert_eq!(
+            skill_path,
+            &canon_ws
+                .join(".agents")
+                .join("skills")
+                .join("arah-agent")
+                .join("SKILL.md")
+        );
+        let skill_text = fs::read_to_string(skill_path).expect("read SKILL.md");
+        assert!(skill_text.contains("name: arah-agent"));
+        assert!(skill_text.contains("(arah profile)"));
+        assert!(!outcome.next_step.contains('\u{2014}'));
+
+        let raw = fs::read_to_string(&outcome.config_path).expect("read opencode.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid opencode.json");
+        assert_eq!(parsed["$schema"], OPENCODE_SCHEMA_URL);
+        let entry = &parsed["mcp"]["servers"]["arah-agent"];
+        assert_eq!(entry["type"], "local");
+        let cmd = entry["command"]
+            .as_array()
+            .expect("command must be a JSON string array");
+        assert_eq!(cmd.len(), 6);
+        assert!(!cmd[0].as_str().unwrap_or_default().is_empty());
+        assert_eq!(cmd[1], "--profile");
+        assert_eq!(cmd[2], "arah");
+        assert_eq!(cmd[3], "--workspace");
+        assert_eq!(cmd[4], canon_ws.display().to_string());
+        assert_eq!(cmd[5], "mcp");
+
+        // Alias `opencode-cli` routes identically to `opencode`
+        let alias_outcome = install_mcp_bridge("opencode-cli", ws.path(), "core", false)
+            .expect("setup-mcp opencode-cli");
+        assert_eq!(alias_outcome.target, "opencode");
+        assert_eq!(alias_outcome.config_path, canon_ws.join("opencode.json"));
+    }
+
+    #[test]
+    fn opencode_setup_merges_existing_keys_without_clobbering() {
+        let ws = tempfile::tempdir().expect("temp workspace");
+        let cfg_path = ws.path().join("opencode.json");
+        let existing = json!({
+            "$schema": "https://example.com/custom-opencode-schema.json",
+            "model": "anthropic/claude-sonnet-4-5",
+            "default_agent": "build",
+            "mcp": {
+                "timeout": { "startup": 15000 },
+                "arah-agent": {
+                    "type": "local",
+                    "command": ["legacy-arah-agent", "mcp"]
+                },
+                "legacy-other": {
+                    "type": "local",
+                    "command": ["npx", "-y", "other-mcp"]
+                },
+                "servers": {
+                    "remote-docs": {
+                        "type": "remote",
+                        "url": "https://mcp.example.com/sse"
+                    }
+                }
+            }
+        });
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&existing).expect("serialize existing"),
+        )
+        .expect("write existing opencode.json");
+
+        let outcome =
+            install_mcp_bridge("opencode", ws.path(), "demotic", false).expect("merge opencode");
+        let raw = fs::read_to_string(&outcome.config_path).expect("read merged opencode.json");
+        let merged: Value = serde_json::from_str(&raw).expect("parse merged opencode.json");
+
+        // Unrelated top-level and nested keys are preserved verbatim
+        assert_eq!(
+            merged["$schema"],
+            "https://example.com/custom-opencode-schema.json"
+        );
+        assert_eq!(merged["model"], "anthropic/claude-sonnet-4-5");
+        assert_eq!(merged["default_agent"], "build");
+        assert_eq!(merged["mcp"]["timeout"]["startup"], 15000);
+        assert_eq!(merged["mcp"]["legacy-other"]["type"], "local");
+        assert_eq!(
+            merged["mcp"]["servers"]["remote-docs"]["url"],
+            "https://mcp.example.com/sse"
+        );
+        // Stale legacy direct `mcp.arah-agent` entry is cleared so V2 does not warn on conflict
+        assert!(merged["mcp"].get("arah-agent").is_none());
+        // Native V2 `mcp.servers.arah-agent` is installed cleanly
+        assert_eq!(merged["mcp"]["servers"]["arah-agent"]["type"], "local");
+        assert_eq!(
+            merged["mcp"]["servers"]["arah-agent"]["command"][2],
+            "demotic"
+        );
+        assert_eq!(merged["mcp"]["servers"]["arah-agent"]["command"][5], "mcp");
+    }
+
+    #[test]
+    fn opencode_setup_rejects_malformed_json_and_invalid_mcp_shapes() {
+        let ws = tempfile::tempdir().expect("temp workspace");
+        let cfg_path = ws.path().join("opencode.json");
+
+        fs::write(&cfg_path, "{ not valid json").expect("write malformed");
+        let err = install_mcp_bridge("opencode", ws.path(), "core", false)
+            .expect_err("must reject malformed opencode.json");
+        assert!(err.to_string().contains("malformed JSON"));
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read preserved"),
+            "{ not valid json"
+        );
+
+        fs::write(&cfg_path, r#"{"mcp": []}"#).expect("write non-object mcp");
+        let err = install_mcp_bridge("opencode", ws.path(), "core", false)
+            .expect_err("must reject non-object mcp");
+        assert!(err.to_string().contains("'mcp' must be a JSON object"));
+
+        fs::write(&cfg_path, r#"{"mcp": {"servers": "bad"}}"#)
+            .expect("write non-object mcp.servers");
+        let err = install_mcp_bridge("opencode", ws.path(), "core", false)
+            .expect_err("must reject non-object mcp.servers");
+        assert!(
+            err.to_string()
+                .contains("'mcp.servers' must be a JSON object")
+        );
+    }
+
+    #[test]
+    fn opencode_global_config_dir_resolution_and_unsupported_target_msg() {
+        let oc = Path::new("/custom/opencode");
+        let xdg = Path::new("/custom/xdg");
+        let home = Path::new("/home/alice");
+
+        assert_eq!(
+            resolve_opencode_global_config_dir(Some(oc), Some(xdg), Some(home)),
+            Some(PathBuf::from("/custom/opencode"))
+        );
+        assert_eq!(
+            resolve_opencode_global_config_dir(Some(Path::new("")), Some(xdg), Some(home)),
+            Some(PathBuf::from("/custom/xdg/opencode"))
+        );
+        assert_eq!(
+            resolve_opencode_global_config_dir(None, None, Some(home)),
+            Some(PathBuf::from("/home/alice/.config/opencode"))
+        );
+        assert_eq!(resolve_opencode_global_config_dir(None, None, None), None);
+
+        let ws = tempfile::tempdir().expect("temp workspace");
+        let err = install_mcp_bridge("unknown-harness", ws.path(), "core", false)
+            .expect_err("must reject unknown target");
+        assert!(err.to_string().contains("opencode"));
+        assert!(SUPPORTED_MCP_TARGETS.contains(&"opencode"));
     }
 }

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 arah-config.workspace = true
 arah-kernel.workspace = true
+arah-runtime.workspace = true
 arah-tape.workspace = true
 arah-types.workspace = true
 async-trait.workspace = true

@@ -5,7 +5,7 @@
 //! - 4-hex BLAKE2s `[N#TAG]` anchors + `enforce_seen_lines` + overlap rejection
 //! - Atomic same-directory temp-write + rename + unified diff via `similar`
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, FileType};
 use std::path::{Component, Path, PathBuf};
 
@@ -23,7 +23,8 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub struct HashlineEditOp {
     /// 1-based start line number.
     pub start_line: usize,
-    /// Expected 4-hex tag for `start_line`.
+    /// Expected 4-hex tag for `start_line` (may be empty only when verified by `file_tag`).
+    #[serde(default)]
     pub start_tag: String,
     /// Optional 1-based inclusive end line number (defaults to `start_line`).
     #[serde(default)]
@@ -45,6 +46,12 @@ pub struct HashlineEditOutcome {
     pub relocated_anchors: Vec<String>,
     #[serde(default)]
     pub normalized_prefixes: usize,
+    #[serde(default)]
+    pub file_tag: String,
+    #[serde(default)]
+    pub is_new_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_anchors: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +69,30 @@ pub fn compute_line_tag(line: &str) -> String {
     hex::encode(&digest[..2])
 }
 
+/// Computes the canonical 4-hex BLAKE2s whole-file tag over LF-normalized file content.
+pub fn compute_file_tag(content: &str) -> String {
+    let (_, _, lf) = normalize_text(content);
+    let mut hasher = Blake2s256::new();
+    hasher.update(lf.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..2])
+}
+
+fn normalize_tag(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(after_open) = s.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            s = after_open[..close].trim();
+        } else {
+            s = after_open.trim();
+        }
+    }
+    if let Some((_, after_hash)) = s.rsplit_once('#') {
+        s = after_hash.trim();
+    }
+    s.to_ascii_lowercase()
+}
+
 /// Formats lines with 1-based `[N#TAG]` anchors.
 pub fn format_tagged_lines(lines: &[&str], start_line: usize) -> String {
     let mut out = String::new();
@@ -73,11 +104,12 @@ pub fn format_tagged_lines(lines: &[&str], start_line: usize) -> String {
     out
 }
 
-/// Workspace-scoped Hashline editor tracking every line seen by the agent.
+/// Workspace-scoped Hashline editor tracking every line and whole-file tag seen by the agent.
 #[derive(Debug)]
 pub struct HashlineEditor {
     workspace_root: PathBuf,
     seen_lines: HashMap<PathBuf, HashMap<usize, String>>,
+    seen_file_tags: HashMap<PathBuf, String>,
 }
 
 impl HashlineEditor {
@@ -87,11 +119,26 @@ impl HashlineEditor {
         Ok(Self {
             workspace_root: canon,
             seen_lines: HashMap::new(),
+            seen_file_tags: HashMap::new(),
         })
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    /// Returns the effective workspace root for the current async task, honoring any task-local
+    /// swarm worktree override (canonicalized when present on disk).
+    pub fn effective_workspace_root(&self) -> PathBuf {
+        let raw = crate::swarm::current_workspace_override()
+            .unwrap_or_else(|| self.workspace_root.clone());
+        fs::canonicalize(&raw).unwrap_or(raw)
+    }
+
+    /// Returns the last observed whole-file tag for `raw_path`, if it has been read or written.
+    pub fn seen_file_tag(&self, raw_path: &str) -> Option<String> {
+        let canon = self.resolve_safe_path(raw_path, true).ok()?;
+        self.seen_file_tags.get(&canon).cloned()
     }
 
     /// Records a line+tag already observed via `grep_search` so subsequent `hashline_edit` calls
@@ -101,17 +148,18 @@ impl HashlineEditor {
         self.seen_lines
             .entry(resolved)
             .or_default()
-            .insert(line, tag.to_string());
+            .insert(line, normalize_tag(tag));
         Ok(())
     }
 
-    /// Resolves `raw_path` under `workspace_root`, rejecting `..` or symlink escapes outside root.
+    /// Resolves `raw_path` under the effective workspace root, rejecting `..` or symlink escapes outside root.
     pub fn resolve_safe_path(&self, raw_path: &str, must_exist: bool) -> Result<PathBuf> {
+        let root = self.effective_workspace_root();
         let p = Path::new(raw_path);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.workspace_root.join(p)
+            root.join(p)
         };
 
         let resolved = if must_exist || candidate.exists() {
@@ -130,10 +178,10 @@ impl HashlineEditor {
             canon_parent.join(fname)
         };
 
-        if !resolved.starts_with(&self.workspace_root) {
+        if !resolved.starts_with(&root) {
             return Err(ArahError::Security(format!(
                 "path escape denied: '{raw_path}' resolves outside workspace root '{}'",
-                self.workspace_root.display()
+                root.display()
             )));
         }
         Ok(resolved)
@@ -151,6 +199,8 @@ impl HashlineEditor {
         enforce_max_file_size(&canon)?;
         let raw = fs::read_to_string(&canon)?;
         let (_, _, lf_text) = normalize_text(&raw);
+        let file_tag = compute_file_tag(&lf_text);
+        self.seen_file_tags.insert(canon.clone(), file_tag);
         let lines = split_logical_lines(&lf_text);
         let total = lines.len();
         let s = start_line.unwrap_or(1).max(1);
@@ -177,22 +227,70 @@ impl HashlineEditor {
         edits: &[HashlineEditOp],
         enforce_seen_lines: bool,
     ) -> Result<HashlineEditOutcome> {
+        self.apply_edits_with_file_tag(raw_path, edits, None, enforce_seen_lines)
+    }
+
+    /// Applies one or more edits atomically with optional whole-file `file_tag` verification,
+    /// normalized tag matching (`[N#TAG]`, `N#TAG`, `#TAG`, uppercase hex), batch mismatch
+    /// context reporting, and post-edit `updated_anchors` for follow-up edits without re-reading.
+    pub fn apply_edits_with_file_tag(
+        &mut self,
+        rel_path: &str,
+        edits: &[HashlineEditOp],
+        file_tag: Option<&str>,
+        enforce_seen: bool,
+    ) -> Result<HashlineEditOutcome> {
         if edits.is_empty() {
             return Err(ArahError::Edit("edits list cannot be empty".into()));
         }
-        let canon = self.resolve_safe_path(raw_path, true)?;
+        let canon = self.resolve_safe_path(rel_path, true)?;
         reject_special_file(&canon)?;
         enforce_max_file_size(&canon)?;
         let raw = fs::read_to_string(&canon)?;
         let (bom, ending, lf_text) = normalize_text(&raw);
         let had_trailing_nl = lf_text.ends_with('\n');
         let lines = split_logical_lines(&lf_text);
+        let cur_file_tag = compute_file_tag(&lf_text);
 
-        // 1. Validate ranges, tags (with unambiguous shifted-anchor auto-recovery), and enforce_seen_lines
+        let req_file_tag = file_tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let seen_ft = self.seen_file_tags.get(&canon);
+        let file_tag_verified = req_file_tag
+            .as_ref()
+            .is_some_and(|ft| ft == &cur_file_tag && seen_ft == Some(ft));
+
         let mut spans: Vec<(usize, usize, &HashlineEditOp)> = Vec::with_capacity(edits.len());
         let mut relocated_anchors: Vec<String> = Vec::new();
         let seen_map = self.seen_lines.get(&canon);
         let all_tags: Vec<String> = lines.iter().map(|l| compute_line_tag(l)).collect();
+        let mut anchor_failures: Vec<String> = Vec::new();
+        let mut failing_lines: BTreeSet<usize> = BTreeSet::new();
+
+        // Fail closed immediately if caller supplied a stale file_tag that disagrees with disk.
+        if let Some(ref ft) = req_file_tag
+            && ft != &cur_file_tag
+        {
+            for op in edits {
+                failing_lines.insert(op.start_line);
+                if let Some(el) = op.end_line {
+                    failing_lines.insert(el);
+                }
+            }
+            anchor_failures.push(format!(
+                "stale file_tag for '{rel_path}': expected #{ft}, actual #{cur_file_tag}"
+            ));
+            return Err(ArahError::Edit(format_batch_anchor_failures(
+                rel_path,
+                &cur_file_tag,
+                &anchor_failures,
+                &failing_lines,
+                &lines,
+                &all_tags,
+            )));
+        }
+
+        // 1. Validate ranges, normalized tags (with unambiguous shifted-anchor auto-recovery),
+        //    file_tag proof, and enforce_seen across the entire batch before rejecting.
+        let mut first_seen_violation: Option<String> = None;
 
         for op in edits {
             let orig_s = op.start_line;
@@ -204,53 +302,88 @@ impl HashlineEditor {
                 )));
             }
 
+            let norm_start = normalize_tag(&op.start_tag);
+            let norm_end = op
+                .end_tag
+                .as_deref()
+                .map(normalize_tag)
+                .filter(|t| !t.is_empty());
+
             let mut s = orig_s;
             let mut e = orig_e;
             let span_len = orig_e - orig_s;
 
-            // Check start anchor; if shifted (and file was previously seen), attempt unambiguous relocation
-            let start_matches = s <= lines.len() && all_tags[s - 1] == op.start_tag;
-            if !start_matches {
-                let matching_lines: Vec<usize> = all_tags
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, t)| {
-                        if t == &op.start_tag {
-                            Some(idx + 1)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let can_relocate = matching_lines.len() == 1
-                    && (!enforce_seen_lines
-                        || seen_map.is_some_and(|m| m.get(&orig_s) == Some(&op.start_tag)));
-                let relocated_s = if can_relocate {
-                    let cand_s = matching_lines[0];
-                    let cand_e = cand_s + span_len;
-                    let end_ok = cand_e <= lines.len()
-                        && op
-                            .end_tag
-                            .as_ref()
-                            .is_none_or(|et| all_tags[cand_e - 1] == *et);
-                    if end_ok { Some((cand_s, cand_e)) } else { None }
-                } else {
-                    None
-                };
-
-                if let Some((new_s, new_e)) = relocated_s {
-                    relocated_anchors.push(format!("{orig_s}->{new_s}"));
-                    s = new_s;
-                    e = new_e;
-                } else {
-                    return Err(ArahError::Edit(format_anchor_mismatch(
-                        raw_path,
-                        orig_s,
-                        &op.start_tag,
-                        &lines,
-                        &all_tags,
-                        &matching_lines,
+            if norm_start.is_empty() {
+                if !file_tag_verified {
+                    failing_lines.insert(orig_s);
+                    failing_lines.insert(orig_e);
+                    let detail = if req_file_tag.is_some() {
+                        format!(
+                            "missing start_tag at '{rel_path}' line {orig_s}: provided file_tag was not previously read/written in this session"
+                        )
+                    } else {
+                        format!(
+                            "missing start_tag at '{rel_path}' line {orig_s}: supply start_tag or a verified file_tag"
+                        )
+                    };
+                    anchor_failures.push(detail);
+                    continue;
+                }
+                if orig_s > lines.len() || orig_e > lines.len() {
+                    return Err(ArahError::Edit(format!(
+                        "invalid line span {orig_s}..={orig_e} for file with {} lines",
+                        lines.len()
                     )));
+                }
+            } else {
+                let start_matches = s <= lines.len() && all_tags[s - 1] == norm_start;
+                if !start_matches {
+                    let matching_lines: Vec<usize> = all_tags
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, t)| {
+                            if t == &norm_start {
+                                Some(idx + 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let can_relocate = matching_lines.len() == 1
+                        && (!enforce_seen
+                            || file_tag_verified
+                            || seen_map.is_some_and(|m| {
+                                m.get(&orig_s)
+                                    .is_some_and(|t| normalize_tag(t) == norm_start)
+                            }));
+                    let relocated_s = if can_relocate {
+                        let cand_s = matching_lines[0];
+                        let cand_e = cand_s + span_len;
+                        let end_ok = cand_e <= lines.len()
+                            && norm_end
+                                .as_ref()
+                                .is_none_or(|et| all_tags[cand_e - 1] == *et);
+                        if end_ok { Some((cand_s, cand_e)) } else { None }
+                    } else {
+                        None
+                    };
+
+                    if let Some((new_s, new_e)) = relocated_s {
+                        relocated_anchors.push(format!("{orig_s}->{new_s}"));
+                        s = new_s;
+                        e = new_e;
+                    } else {
+                        failing_lines.insert(orig_s);
+                        failing_lines.insert(orig_e);
+                        anchor_failures.push(format_single_stale_anchor(
+                            rel_path,
+                            orig_s,
+                            &norm_start,
+                            &all_tags,
+                            &matching_lines,
+                        ));
+                        continue;
+                    }
                 }
             }
 
@@ -260,7 +393,7 @@ impl HashlineEditor {
                     lines.len()
                 )));
             }
-            if let Some(et) = &op.end_tag {
+            if let Some(ref et) = norm_end {
                 let actual_end_tag = &all_tags[e - 1];
                 if actual_end_tag != et {
                     let matching_end: Vec<usize> = all_tags
@@ -268,38 +401,62 @@ impl HashlineEditor {
                         .enumerate()
                         .filter_map(|(idx, t)| if t == et { Some(idx + 1) } else { None })
                         .collect();
-                    return Err(ArahError::Edit(format_anchor_mismatch(
-                        raw_path,
+                    failing_lines.insert(s);
+                    failing_lines.insert(e);
+                    anchor_failures.push(format_single_stale_anchor(
+                        rel_path,
                         e,
                         et,
-                        &lines,
                         &all_tags,
                         &matching_end,
-                    )));
+                    ));
+                    continue;
                 }
             }
-            if enforce_seen_lines {
-                let seen_start = seen_map.and_then(|m| m.get(&orig_s));
-                if seen_start != Some(&op.start_tag) {
-                    return Err(ArahError::Edit(format!(
-                        "enforce_seen_lines violation: line {orig_s} of '{raw_path}' was not read with matching tag before editing"
-                    )));
+            if enforce_seen && !file_tag_verified {
+                let seen_start = seen_map
+                    .and_then(|m| m.get(&orig_s))
+                    .map(|t| normalize_tag(t.as_str()));
+                if seen_start.as_deref() != Some(norm_start.as_str()) {
+                    if first_seen_violation.is_none() {
+                        first_seen_violation = Some(format!(
+                            "enforce_seen_lines violation: line {orig_s} of '{rel_path}' was not read with matching tag before editing"
+                        ));
+                    }
+                    continue;
                 }
                 if orig_e != orig_s {
-                    let expected_end = op
-                        .end_tag
+                    let expected_end = norm_end
                         .as_deref()
                         .unwrap_or_else(|| all_tags[e - 1].as_str());
-                    if seen_map.and_then(|m| m.get(&orig_e)).map(String::as_str)
-                        != Some(expected_end)
-                    {
-                        return Err(ArahError::Edit(format!(
-                            "enforce_seen_lines violation: end line {orig_e} of '{raw_path}' was not read with matching tag before editing"
-                        )));
+                    let seen_end = seen_map
+                        .and_then(|m| m.get(&orig_e))
+                        .map(|t| normalize_tag(t.as_str()));
+                    if seen_end.as_deref() != Some(expected_end) {
+                        if first_seen_violation.is_none() {
+                            first_seen_violation = Some(format!(
+                                "enforce_seen_lines violation: end line {orig_e} of '{rel_path}' was not read with matching tag before editing"
+                            ));
+                        }
+                        continue;
                     }
                 }
             }
             spans.push((s, e, op));
+        }
+
+        if !anchor_failures.is_empty() {
+            return Err(ArahError::Edit(format_batch_anchor_failures(
+                rel_path,
+                &cur_file_tag,
+                &anchor_failures,
+                &failing_lines,
+                &lines,
+                &all_tags,
+            )));
+        }
+        if let Some(seen_err) = first_seen_violation {
+            return Err(ArahError::Edit(seen_err));
         }
 
         // 2. Reject overlapping spans
@@ -314,12 +471,29 @@ impl HashlineEditor {
             }
         }
 
-        // 3. Normalize accidentally copied `[N#TAG] ` or uniform `+` diff prefixes & apply in reverse
-        let mut updated = lines.clone();
+        // 3. Normalize accidentally copied `[N#TAG] ` or uniform `+` diff prefixes & compute post-edit ranges
         let mut normalized_prefixes = 0usize;
-        for (s, e, op) in spans.into_iter().rev() {
+        let mut prepared: Vec<(usize, usize, Vec<String>)> = Vec::with_capacity(spans.len());
+        let mut edited_ranges: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        let mut line_offset: isize = 0;
+        for (s, e, op) in spans {
             let (clean_lines, stripped) = normalize_copied_prefixes(&op.new_lines);
             normalized_prefixes += stripped;
+            let new_start = ((s as isize) + line_offset).max(1) as usize;
+            let old_len = e - s + 1;
+            let new_len = clean_lines.len();
+            let new_end = if new_len == 0 {
+                new_start
+            } else {
+                new_start + new_len - 1
+            };
+            edited_ranges.push((new_start, new_end));
+            line_offset += (new_len as isize) - (old_len as isize);
+            prepared.push((s, e, clean_lines));
+        }
+
+        let mut updated = lines.clone();
+        for (s, e, clean_lines) in prepared.into_iter().rev() {
             updated.splice((s - 1)..e, clean_lines);
         }
 
@@ -329,7 +503,7 @@ impl HashlineEditor {
         }
         let diff = TextDiff::from_lines(&lf_text, &after_lf)
             .unified_diff()
-            .header(&format!("a/{raw_path}"), &format!("b/{raw_path}"))
+            .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
             .to_string();
 
         // 4. Restore BOM + line endings and write atomically via same-dir temp + rename
@@ -354,20 +528,28 @@ impl HashlineEditor {
             return Err(e.into());
         }
 
-        // Refresh seen lines map for the updated file
+        // Refresh seen lines & file tag for the updated file
+        let new_file_tag = compute_file_tag(&after_lf);
+        let new_tags: Vec<String> = updated.iter().map(|l| compute_line_tag(l)).collect();
         let mut new_seen = HashMap::new();
-        for (idx, line) in updated.iter().enumerate() {
-            new_seen.insert(idx + 1, compute_line_tag(line));
+        for (idx, tag) in new_tags.iter().enumerate() {
+            new_seen.insert(idx + 1, tag.clone());
         }
-        self.seen_lines.insert(canon, new_seen);
+        self.seen_lines.insert(canon.clone(), new_seen);
+        self.seen_file_tags.insert(canon, new_file_tag.clone());
+
+        let updated_anchors = format_updated_anchors(&updated, &new_tags, &edited_ranges, 40);
 
         Ok(HashlineEditOutcome {
-            path: raw_path.to_string(),
+            path: rel_path.to_string(),
             lines_before: lines.len(),
             lines_after: updated.len(),
             diff,
             relocated_anchors,
             normalized_prefixes,
+            file_tag: new_file_tag,
+            is_new_file: false,
+            updated_anchors,
         })
     }
 
@@ -380,19 +562,20 @@ impl HashlineEditor {
         content: &str,
         create_parents: bool,
     ) -> Result<HashlineEditOutcome> {
+        let root = self.effective_workspace_root();
         let p = Path::new(raw_path);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.workspace_root.join(p)
+            root.join(p)
         };
         // 1. Lexically normalize BEFORE touching the filesystem so `nonexistent/../../outside`
-        //    can NEVER create directories outside `workspace_root`!
+        //    can NEVER create directories outside `root`!
         let lexical = lexical_normalize(&candidate);
-        if !lexical.starts_with(&self.workspace_root) {
+        if !lexical.starts_with(&root) {
             return Err(ArahError::Security(format!(
                 "path escape denied: '{raw_path}' lexically resolves outside workspace root '{}'",
-                self.workspace_root.display()
+                root.display()
             )));
         }
         // Reject symlinks (including dangling symlinks) at target location
@@ -405,7 +588,7 @@ impl HashlineEditor {
         }
 
         if create_parents && let Some(parent) = lexical.parent() {
-            // Walk every existing prefix component to ensure no symlink ancestor escapes workspace_root
+            // Walk every existing prefix component to ensure no symlink ancestor escapes root
             let mut ancestor = parent;
             while !ancestor.exists() {
                 ancestor = ancestor.parent().ok_or_else(|| {
@@ -413,16 +596,17 @@ impl HashlineEditor {
                 })?;
             }
             let canon_anc = fs::canonicalize(ancestor)?;
-            if !canon_anc.starts_with(&self.workspace_root) {
+            if !canon_anc.starts_with(&root) {
                 return Err(ArahError::Security(format!(
                     "path escape denied: '{raw_path}' resolves outside workspace root '{}'",
-                    self.workspace_root.display()
+                    root.display()
                 )));
             }
             fs::create_dir_all(parent)?;
         }
         let target = self.resolve_safe_path(lexical.to_str().unwrap_or(raw_path), false)?;
-        let (before_text, orig_perms) = if target.exists() {
+        let existed = target.exists();
+        let (before_text, orig_perms) = if existed {
             reject_special_file(&target)?;
             enforce_max_file_size(&target)?;
             let perms = fs::metadata(&target).ok().map(|m| m.permissions());
@@ -449,15 +633,22 @@ impl HashlineEditor {
         }
 
         let canon = fs::canonicalize(&target).unwrap_or(target);
+        let file_tag = compute_file_tag(&after_lf);
         let mut new_seen = HashMap::new();
         for (idx, line) in after_lines.iter().enumerate() {
             new_seen.insert(idx + 1, compute_line_tag(line));
         }
-        self.seen_lines.insert(canon, new_seen);
+        self.seen_lines.insert(canon.clone(), new_seen);
+        self.seen_file_tags.insert(canon, file_tag.clone());
 
+        let old_header = if existed {
+            format!("a/{raw_path}")
+        } else {
+            "/dev/null".to_string()
+        };
         let diff = TextDiff::from_lines(&before_lf, &after_lf)
             .unified_diff()
-            .header(&format!("a/{raw_path}"), &format!("b/{raw_path}"))
+            .header(&old_header, &format!("b/{raw_path}"))
             .to_string();
 
         Ok(HashlineEditOutcome {
@@ -467,6 +658,9 @@ impl HashlineEditor {
             diff,
             relocated_anchors: Vec::new(),
             normalized_prefixes: 0,
+            file_tag,
+            is_new_file: !existed,
+            updated_anchors: None,
         })
     }
 }
@@ -530,11 +724,10 @@ fn strip_hashline_marker(line: &str) -> Option<&str> {
     }
 }
 
-fn format_anchor_mismatch(
+fn format_single_stale_anchor(
     raw_path: &str,
     lineno: usize,
     expected_tag: &str,
-    lines: &[String],
     all_tags: &[String],
     matching_lines: &[usize],
 ) -> String {
@@ -553,15 +746,90 @@ fn format_anchor_mismatch(
             .collect();
         msg.push_str(&format!(" Matching tag found at: {}.", locs.join(", ")));
     }
-    if !lines.is_empty() {
-        let ctx_start = lineno.saturating_sub(2).max(1).min(lines.len());
-        let ctx_end = (lineno + 2).min(lines.len());
+    msg
+}
+
+fn format_batch_anchor_failures(
+    raw_path: &str,
+    cur_file_tag: &str,
+    failures: &[String],
+    failing_lines: &BTreeSet<usize>,
+    lines: &[String],
+    all_tags: &[String],
+) -> String {
+    let mut msg = failures.join("\n");
+    msg.push_str(&format!(
+        "\nfile='{raw_path}' current file_tag=#{cur_file_tag}"
+    ));
+    if !lines.is_empty() && !failing_lines.is_empty() {
+        let mut ctx_lines: BTreeSet<usize> = BTreeSet::new();
+        for &ln in failing_lines {
+            let ctx_start = ln.saturating_sub(2).clamp(1, lines.len());
+            let ctx_end = ln.saturating_add(2).min(lines.len());
+            for i in ctx_start..=ctx_end {
+                ctx_lines.insert(i);
+            }
+        }
         msg.push_str("\nCurrent context:\n");
-        for i in ctx_start..=ctx_end {
+        let mut prev: Option<usize> = None;
+        for i in ctx_lines {
+            if let Some(p) = prev
+                && i > p + 1
+            {
+                msg.push_str("  ...\n");
+            }
             msg.push_str(&format!("  [{}#{}] {}\n", i, all_tags[i - 1], lines[i - 1]));
+            prev = Some(i);
         }
     }
     msg
+}
+
+fn format_updated_anchors(
+    updated_lines: &[String],
+    updated_tags: &[String],
+    edited_ranges: &[(usize, usize)],
+    max_lines: usize,
+) -> Option<String> {
+    if updated_lines.is_empty() || edited_ranges.is_empty() {
+        return None;
+    }
+    let total = updated_lines.len();
+    let mut wanted: BTreeSet<usize> = BTreeSet::new();
+    for &(s, e) in edited_ranges {
+        let lo = s.saturating_sub(2).clamp(1, total);
+        let hi = e.saturating_add(2).min(total);
+        for i in lo..=hi {
+            wanted.insert(i);
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut prev: Option<usize> = None;
+    let total_wanted = wanted.len();
+    for (emitted, i) in wanted.into_iter().enumerate() {
+        if emitted >= max_lines {
+            out.push_str(&format!(
+                "... ({} more anchor line(s) omitted)\n",
+                total_wanted - emitted
+            ));
+            break;
+        }
+        if let Some(p) = prev
+            && i > p + 1
+        {
+            out.push_str("...\n");
+        }
+        out.push_str(&format!(
+            "[{i}#{}] {}\n",
+            updated_tags[i - 1],
+            updated_lines[i - 1]
+        ));
+        prev = Some(i);
+    }
+    Some(out)
 }
 
 pub fn enforce_max_file_size(path: &Path) -> Result<()> {

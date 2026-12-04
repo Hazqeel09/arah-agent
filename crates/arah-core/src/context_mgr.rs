@@ -26,6 +26,12 @@ pub enum MaskingPolicy {
     CheckpointOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchoredTokenHint {
+    pub prompt_tokens: usize,
+    pub history_len: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextBuildResult {
     pub messages: Vec<ChatMessage>,
@@ -33,6 +39,10 @@ pub struct ContextBuildResult {
     pub compacted: bool,
     pub masked_observations: usize,
     pub preserved_tape_uids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compacted_tail: Vec<ChatMessage>,
 }
 
 /// Manages prompt assembly with an immutable `StablePrefix` (maximizing KV-cache hits),
@@ -42,6 +52,7 @@ pub struct ContextManager {
     stable_prefix: String,
     immutable_directives: Vec<String>,
     token_budget: usize,
+    auto_compact_cap_tokens: Option<usize>,
     compaction_trigger_ratio: f64,
     keep_recent_messages: usize,
     masking_policy: MaskingPolicy,
@@ -59,6 +70,7 @@ impl ContextManager {
             stable_prefix: stable_prefix.into(),
             immutable_directives: Vec::new(),
             token_budget: token_budget.max(256),
+            auto_compact_cap_tokens: None,
             compaction_trigger_ratio: compaction_trigger_ratio.clamp(0.1, 0.99),
             keep_recent_messages: 6,
             masking_policy: MaskingPolicy::Rolling,
@@ -79,10 +91,24 @@ impl ContextManager {
         self
     }
 
-    /// Controls automatic threshold compaction (FreeHand recommends `false` for frontier models
-    /// so they self-manage context unless HTTP 413 forces recovery compaction).
+    /// Controls automatic threshold compaction.
     pub fn with_auto_compact(mut self, enabled: bool) -> Self {
         self.auto_compact = enabled;
+        self
+    }
+
+    /// Caps the proactive auto-compaction trigger window (useful on 1M-context models so
+    /// compaction fires cleanly around e.g. 160k tokens rather than waiting until 800k tokens).
+    pub fn with_auto_compact_cap(mut self, cap_tokens: usize) -> Self {
+        self.auto_compact_cap_tokens = Some(cap_tokens.max(256));
+        self
+    }
+
+    /// Applies `cap_tokens` only when no explicit auto-compact cap was already configured.
+    pub fn with_default_auto_compact_cap(mut self, cap_tokens: usize) -> Self {
+        if self.auto_compact_cap_tokens.is_none() {
+            self.auto_compact_cap_tokens = Some(cap_tokens.max(256));
+        }
         self
     }
 
@@ -92,6 +118,12 @@ impl ContextManager {
 
     pub fn token_budget(&self) -> usize {
         self.token_budget
+    }
+
+    pub fn effective_compact_cap(&self) -> usize {
+        self.auto_compact_cap_tokens
+            .unwrap_or(self.token_budget)
+            .min(self.token_budget)
     }
 
     pub fn add_immutable_directive(&mut self, directive: impl Into<String>) {
@@ -144,7 +176,7 @@ impl ContextManager {
     }
 
     /// Full cache-aware prompt builder accounting for `tool_schema_tokens` and optional trailing
-    /// FreeHand resource meter (placed at tail so leading KV-cache prefix stays byte-identical!).
+    /// operational meter (placed at tail so leading KV-cache prefix stays byte-identical).
     pub fn build_context_full(
         &self,
         history: &[ChatMessage],
@@ -153,6 +185,65 @@ impl ContextManager {
         tool_schema_tokens: usize,
         tail_meter: Option<&str>,
         force_compact: bool,
+    ) -> ContextBuildResult {
+        let tail_notes: Vec<String> = tail_meter
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        if tool_schema_tokens == 0 {
+            return self.build_context_with_anchor(
+                history,
+                harness_digest,
+                live_drop_uids,
+                force_compact,
+                &tail_notes,
+                None,
+            );
+        }
+        self.build_context_impl(
+            history,
+            harness_digest,
+            live_drop_uids,
+            tool_schema_tokens,
+            &tail_notes,
+            force_compact,
+            None,
+        )
+    }
+
+    /// Usage-anchored prompt builder that combines the last real provider `prompt_tokens` reading
+    /// with incremental heuristic deltas on newly appended messages so dense JSON/code transcripts
+    /// trigger proactive compaction right on schedule instead of hitting a late cliff.
+    pub fn build_context_with_anchor(
+        &self,
+        history: &[ChatMessage],
+        continual_digest: Option<&str>,
+        live_drop_uids: &BTreeSet<String>,
+        force_compact: bool,
+        tail_notes: &[String],
+        anchor: Option<AnchoredTokenHint>,
+    ) -> ContextBuildResult {
+        self.build_context_impl(
+            history,
+            continual_digest,
+            live_drop_uids,
+            0,
+            tail_notes,
+            force_compact,
+            anchor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_context_impl(
+        &self,
+        history: &[ChatMessage],
+        continual_digest: Option<&str>,
+        live_drop_uids: &BTreeSet<String>,
+        tool_schema_tokens: usize,
+        extra_tail_notes: &[String],
+        force_compact: bool,
+        anchor: Option<AnchoredTokenHint>,
     ) -> ContextBuildResult {
         let mut prefix_msgs = vec![ChatMessage::simple("system", self.stable_prefix.clone())];
         let mut tail_notes: Vec<String> = Vec::new();
@@ -166,18 +257,28 @@ impl ContextManager {
             // leading slot so KV-cache breakpoints cover it cleanly across turns!
             prefix_msgs.push(ChatMessage::simple("system", block));
         }
-        if let Some(digest) = harness_digest.filter(|s| !s.trim().is_empty()) {
+        if let Some(digest) = continual_digest.filter(|s| !s.trim().is_empty()) {
             if self.cache_stable_tail_injection {
                 tail_notes.push(digest.to_string());
             } else {
                 prefix_msgs.push(ChatMessage::simple("user", digest.to_string()));
             }
         }
-        if let Some(meter) = tail_meter.filter(|s| !s.trim().is_empty()) {
-            tail_notes.push(meter.to_string());
+        for note in extra_tail_notes {
+            if !note.trim().is_empty() {
+                tail_notes.push(note.clone());
+            }
         }
 
-        let trigger = ((self.token_budget as f64) * self.compaction_trigger_ratio) as usize;
+        let cap = self.effective_compact_cap();
+        let trigger = ((cap as f64) * self.compaction_trigger_ratio) as usize;
+        let anchored_est = anchor.map_or(0, |a| {
+            let delta: usize = history[a.history_len.min(history.len())..]
+                .iter()
+                .map(Self::estimate_message_tokens)
+                .sum();
+            a.prompt_tokens.saturating_add(delta)
+        });
         let raw_tokens: usize = tool_schema_tokens
             + prefix_msgs
                 .iter()
@@ -188,6 +289,7 @@ impl ContextManager {
                 .iter()
                 .map(|t| Self::estimate_tokens(t) + 4)
                 .sum::<usize>();
+        let raw_effective_tokens = raw_tokens.max(anchored_est);
 
         // Phase 1: Observation Masking
         // Under `CheckpointOnly`, NEVER mutate historical turns while comfortably under threshold
@@ -195,7 +297,7 @@ impl ContextManager {
         let should_mask = match self.masking_policy {
             MaskingPolicy::Rolling => true,
             MaskingPolicy::CheckpointOnly => {
-                force_compact || raw_tokens > ((trigger as f64) * 0.80) as usize
+                force_compact || raw_effective_tokens > ((trigger as f64) * 0.80) as usize
             }
         };
 
@@ -262,10 +364,10 @@ impl ContextManager {
                 .iter()
                 .map(|t| Self::estimate_tokens(t) + 4)
                 .sum::<usize>();
+        let effective_tokens = total_tokens.max(anchored_est);
 
-        let allow_compact = force_compact || (self.auto_compact && total_tokens > trigger);
-        if !allow_compact || (!force_compact && working_history.len() <= self.keep_recent_messages)
-        {
+        let allow_compact = force_compact || (self.auto_compact && effective_tokens > trigger);
+        if !allow_compact || (!force_compact && working_history.len() <= 2) {
             let mut messages = prefix_msgs;
             messages.extend(working_history);
             if !tail_notes.is_empty() {
@@ -273,17 +375,18 @@ impl ContextManager {
             }
             return ContextBuildResult {
                 messages,
-                estimated_tokens: total_tokens,
+                estimated_tokens: effective_tokens,
                 compacted: false,
                 masked_observations,
                 preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
+                compacted_summary: None,
+                compacted_tail: Vec::new(),
             };
         }
 
         // Phase 2: Non-Destructive Tape-safe compaction never splitting assistant(tool_calls)->tool.
-        // Under `force_compact` (HTTP 413 recovery), still compact even short histories (`<= 6` msgs)
-        // by narrowing the kept tail and middle-truncating any remaining oversized payloads.
-        let keep_window = if force_compact && working_history.len() <= self.keep_recent_messages {
+        // Narrow the kept tail when short histories still exceed threshold or hit HTTP 413.
+        let keep_window = if working_history.len() <= self.keep_recent_messages {
             working_history.len().min(2)
         } else {
             self.keep_recent_messages
@@ -292,6 +395,23 @@ impl ContextManager {
         while split_idx > 0 && working_history[split_idx].role == "tool" {
             split_idx -= 1;
         }
+        if !force_compact && split_idx == 0 {
+            let mut messages = prefix_msgs;
+            messages.extend(working_history);
+            if !tail_notes.is_empty() {
+                messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
+            }
+            return ContextBuildResult {
+                messages,
+                estimated_tokens: effective_tokens,
+                compacted: false,
+                masked_observations,
+                preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
+                compacted_summary: None,
+                compacted_tail: Vec::new(),
+            };
+        }
+
         let older = &working_history[..split_idx];
         let recent_slice = &working_history[split_idx..];
 
@@ -333,7 +453,8 @@ impl ContextManager {
         };
 
         let mut preserved_uid_msgs = Vec::new();
-        let mut summary_bullets = Vec::new();
+        let mut uid_bullets = Vec::new();
+        let mut regular_bullets = Vec::new();
 
         for msg in older {
             let matched_uid = live_drop_uids.iter().any(|u| msg.content.contains(u));
@@ -346,11 +467,27 @@ impl ContextManager {
                     .chars()
                     .take(if matched_uid { 240 } else { 120 })
                     .collect();
-                summary_bullets.push(format!("- [{}] {}", msg.role, snippet));
+                let bullet = format!("- [{}] {}", msg.role, snippet);
+                if matched_uid {
+                    uid_bullets.push(bullet);
+                } else {
+                    regular_bullets.push(bullet);
+                }
             }
         }
 
+        const MAX_REGULAR_BULLETS: usize = 60;
+        let omitted_bullets = regular_bullets.len().saturating_sub(MAX_REGULAR_BULLETS);
+        let kept_regular: Vec<String> = if omitted_bullets > 0 {
+            regular_bullets.split_off(omitted_bullets)
+        } else {
+            regular_bullets
+        };
+
         let mut messages = prefix_msgs;
+        let mut compacted_summary = None;
+        let mut compacted_tail = Vec::new();
+
         if !older.is_empty() {
             let mut summary_text = format!(
                 "[NON-DESTRUCTIVE COMPACTION SUMMARY - {} older messages condensed]",
@@ -363,13 +500,39 @@ impl ContextManager {
                     uid_list.join(", ")
                 ));
             }
-            if !summary_bullets.is_empty() {
+            if !uid_bullets.is_empty() {
                 summary_text.push('\n');
-                summary_text.push_str(&summary_bullets.join("\n"));
+                summary_text.push_str(&uid_bullets.join("\n"));
             }
+            if omitted_bullets > 0 {
+                summary_text.push_str(&format!(
+                    "\n- [note] {omitted_bullets} earlier history entries condensed prior to recent summary window"
+                ));
+            }
+            if !kept_regular.is_empty() {
+                summary_text.push('\n');
+                summary_text.push_str(&kept_regular.join("\n"));
+            }
+            compacted_summary = Some(summary_text.clone());
             messages.push(ChatMessage::simple("user", summary_text));
+            compacted_tail.extend(preserved_uid_msgs.iter().cloned());
             messages.extend(preserved_uid_msgs);
+        } else if force_compact {
+            let mut summary_text =
+                "[NON-DESTRUCTIVE COMPACTION SUMMARY - oversized recent messages condensed]"
+                    .to_string();
+            if !live_drop_uids.is_empty() {
+                let uid_list: Vec<&str> = live_drop_uids.iter().map(String::as_str).collect();
+                summary_text.push_str(&format!(
+                    "\nLive non-Markov tape UIDs: {}",
+                    uid_list.join(", ")
+                ));
+            }
+            compacted_summary = Some(summary_text.clone());
+            messages.push(ChatMessage::simple("user", summary_text));
         }
+
+        compacted_tail.extend(recent.iter().cloned());
         messages.extend(recent);
         if !tail_notes.is_empty() {
             messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
@@ -387,6 +550,8 @@ impl ContextManager {
             compacted: true,
             masked_observations,
             preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
+            compacted_summary,
+            compacted_tail,
         }
     }
 }

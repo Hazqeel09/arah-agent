@@ -11,22 +11,27 @@ use uuid::Uuid;
 
 use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
-    AbortSignal, AcpSubscriptionProvider, AgentLoop, AutoRefineTriggerState, ByosKind,
-    ClaudeCliProvider, CodexAppServerProvider, ContextManager, ContinualHarness, HashlineEditor,
-    InternalVFS, LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink,
-    SubagentSupervisor, ToolExecutionPipeline, TtsrEngine, build_provider,
-    default_arah_mcp_injection_for, is_byos_provider_name, probe_all_byos_clis, resolve_api_key,
+    AbortSignal, AgentLoop, AutoRefineTriggerState, ByosKind, ContextManager, ContinualHarness,
+    GoalCriterion, GoalRecord, GoalStatus, GoalStore, HashlineEditor, InternalVFS, LlmProvider,
+    LoopTurnOutcome, SessionStore, StreamEvent, StreamSink, SubagentSupervisor, SwarmCoordinator,
+    SwarmEntryKind, SwarmStatusSnapshot, SwarmWorkerRole, ToolExecutionPipeline, TtsrEngine,
+    build_byos_provider, build_provider, default_arah_mcp_injection_for, is_byos_provider_name,
+    lookup_model_pricing, make_swarm_protocol_guard, probe_all_byos_clis, resolve_api_key,
+    status_snapshot_to_json,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
-    ArahPlugin, CoreBuiltinsPlugin, CoreServices, DemoticPlugin, SynergyPlugin,
+    ArahPlugin, CoreBuiltinsPlugin, CoreServices, DemoticPlugin, ProviderFactory, SynergyPlugin,
     discover_external_plugins,
 };
 use arah_remote::{
     DaemonSecurityPolicy, EventStreamRing, RpcHandler, RunningDaemon,
     resolve_default_unix_socket_path, start_daemon_with_options, unix_socket_staging_fits,
 };
-use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
+use arah_runtime::{
+    ComputeWatchdog, FleetRegistry, IsolationMode, MultiVenvKernelPool, OrchestrationDAG,
+    detect_sibling_venv_python,
+};
 use arah_tape::{
     LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
 };
@@ -38,7 +43,7 @@ pub type LiveQueuePair = (Arc<Mutex<VecDeque<String>>>, Arc<Mutex<VecDeque<Strin
 
 pub struct ArahAgentApp {
     pub config: Config,
-    pub active_provider: RwLock<ProviderConfig>,
+    pub active_provider: Arc<RwLock<ProviderConfig>>,
     pub active_tier: RwLock<(String, String)>,
     pub auto_refine_state: Arc<RwLock<AutoRefineTriggerState>>,
     pub auto_refine_runtime: RwLock<(bool, usize, Vec<String>)>,
@@ -47,7 +52,10 @@ pub struct ArahAgentApp {
     pub services: Arc<CoreServices>,
     pub loader: tokio::sync::Mutex<PluginLoader>,
     pub session: Arc<RwLock<SessionStore>>,
+    pub goal_store: Arc<RwLock<GoalStore>>,
+    pub swarm: Arc<SwarmCoordinator>,
     pub fleet: FleetRegistry,
+    active_stream_sink: RwLock<Option<StreamSink>>,
 }
 
 impl ArahAgentApp {
@@ -112,6 +120,34 @@ impl ArahAgentApp {
             .with_workspace(ws.clone()),
         );
 
+        let goal_store = Arc::new(RwLock::new(GoalStore::open(&ws)));
+        let swarm_stream_sink = Arc::new(RwLock::new(None));
+        let swarm = Arc::new(SwarmCoordinator::new(
+            ws.clone(),
+            Arc::clone(&dag),
+            Arc::clone(&subagents),
+            Arc::clone(&tape),
+            swarm_stream_sink,
+        ));
+        let active_provider = Arc::new(RwLock::new(config.provider.clone()));
+        let provider_factory = build_provider_factory(
+            Arc::clone(&active_provider),
+            Arc::clone(&session),
+            ws.clone(),
+            config.profile.name.clone(),
+        );
+        let arah_enabled = config.profile.plugins.iter().any(|id| id == "arah")
+            && !config
+                .profile
+                .disabled_plugins
+                .iter()
+                .any(|id| id == "arah");
+        let default_python_override = if arah_enabled {
+            detect_sibling_venv_python(&ws, &config.arah.python_executable, &["arah"])
+        } else {
+            None
+        };
+
         let services = Arc::new(CoreServices {
             workspace: ws.clone(),
             pipeline,
@@ -123,6 +159,10 @@ impl ArahAgentApp {
             dag,
             continual,
             subagents,
+            goal_store: Arc::clone(&goal_store),
+            provider_factory: Some(provider_factory),
+            default_python_override,
+            swarm: Some(Arc::clone(&swarm)),
         });
         root_ctx.provide("core.services", Arc::clone(&services))?;
 
@@ -155,7 +195,18 @@ impl ArahAgentApp {
 
         loader.load_selected(&selected, &config).await?;
 
-        let active_provider = RwLock::new(config.provider.clone());
+        if !services
+            .pipeline
+            .guard_ids()
+            .iter()
+            .any(|g| g == "swarm.protocol_guard")
+        {
+            services.pipeline.add_monotonic_guard(
+                "swarm.protocol_guard",
+                make_swarm_protocol_guard(Arc::clone(&services.dag)),
+            )?;
+        }
+
         let active_tier = RwLock::new((
             config.loop_cfg.mode.clone(),
             config.loop_cfg.harness_tier.clone(),
@@ -177,7 +228,10 @@ impl ArahAgentApp {
             services,
             loader: tokio::sync::Mutex::new(loader),
             session,
+            goal_store,
+            swarm,
             fleet: FleetRegistry::with_defaults(),
+            active_stream_sink: RwLock::new(None),
         })
     }
 
@@ -223,6 +277,132 @@ impl ArahAgentApp {
         if let Ok(mut g) = self.active_provider.write() {
             *g = cfg;
         }
+    }
+
+    /// Returns the active model's effective context window in tokens (honoring explicit
+    /// non-default `loop.context_token_budget` overrides, otherwise returning the catalog
+    /// `context_window` when > 0, falling back to `loop.context_token_budget`).
+    pub fn active_context_window(&self) -> usize {
+        let cur = self.current_provider();
+        if self.config.loop_cfg.context_token_budget == 128_000
+            && let Some(pricing) = lookup_model_pricing(&cur.name, &cur.model)
+            && pricing.context_window > 0
+        {
+            return pricing.context_window;
+        }
+        self.config.loop_cfg.context_token_budget
+    }
+
+    /// Synchronizes the live stream sink across child subagents and the stigmergic swarm coordinator.
+    pub fn sync_stream_sinks(&self, sink: Option<StreamSink>) {
+        if let Ok(mut g) = self.active_stream_sink.write() {
+            *g = sink.clone();
+        }
+        self.services.subagents.set_parent_stream_sink(sink.clone());
+        self.swarm.set_stream_sink(sink);
+    }
+
+    /// Returns a live provider factory pinned to this app's active provider, session, workspace,
+    /// and profile so subagents and swarm workers inherit live `/login`, `/model`, BYOS, and MCP settings.
+    pub fn make_provider_factory(&self) -> ProviderFactory {
+        build_provider_factory(
+            Arc::clone(&self.active_provider),
+            Arc::clone(&self.session),
+            self.workspace.clone(),
+            self.config.profile.name.clone(),
+        )
+    }
+
+    /// Serializes an optional [`SwarmStatusSnapshot`] into a JSON payload compatible with both
+    /// `status_snapshot_to_json` and the E2EE Web Console swarm inspector.
+    pub fn swarm_status_json(&self, snap: Option<&SwarmStatusSnapshot>) -> Value {
+        match snap {
+            Some(s) => swarm_status_snapshot_json(s),
+            None => json!({ "active": false, "workers": [] }),
+        }
+    }
+
+    /// Builds the KV-cache-stable system prompt prefix for the active harness tier, appending
+    /// the Arah v1.2.0 Scientific Paradigm Playbook ONLY when the `arah` plugin is mounted.
+    pub fn build_system_prefix(
+        &self,
+        loop_cfg: &Config,
+        is_frontier: bool,
+        arah_mounted: bool,
+        arah_python: Option<&Path>,
+    ) -> String {
+        let mut body = if is_frontier {
+            // FreeHand-inspired (~180 words) lean, zero-micromanagement frontier environment prompt:
+            // Freedom for the Author, ironclad cryptographic/sandbox verification outside the prompt!
+            let plugins = self.config.profile.plugins.join(", ");
+            let mut text = format!(
+                "You are arah-agent running profile '{}' (plugins: {plugins}) in workspace '{}'.\n\
+                You run inside a high-efficiency verified loop. How you plan, explore, and solve the task is yours to decide; work directly and efficiently.\n",
+                self.config.profile.name,
+                self.workspace.display()
+            );
+            if loop_cfg.loop_cfg.progressive_tool_disclosure {
+                text.push_str(
+                    "Core tools are attached directly (`shell_run`, `hashline_read`/`edit`, `write_file`, `grep_search`, `glob_find`, `vfs_read`, `python_repl`, `context_manage`). \
+                    Specialized domain tools (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) are loaded on demand via `tool_search` and executed via `tool_invoke` so your prompt cache stays compact.\n",
+                );
+            }
+            if loop_cfg.loop_cfg.enable_self_editable_context {
+                text.push_str(
+                    "Manage context proactively with `context_manage` (or edit your session's `working_context.json`); live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
+                );
+            } else {
+                text.push_str(
+                    "Live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
+                );
+            }
+            if loop_cfg.loop_cfg.emit_resource_meter {
+                text.push_str(
+                    "After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. ",
+                );
+            }
+            text.push_str(
+                "For decomposable parallel tasks, you may use the `swarm` tool (isolated Author/Verifier worktrees + proof-carrying verification before merge); keep sequential work single-agent. Reply without tool calls when finished and cite verified receipts/paths.",
+            );
+            text
+        } else {
+            format!(
+                "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts, stale-anchor Hashline edits, and monotonic guards. Use `tool_search`/`tool_invoke` or registered domain tools for Arah/Demotic verification before reporting claims. For decomposable parallel tasks, you may use the `swarm` tool (isolated Author/Verifier worktrees + proof-carrying verification before merge); keep sequential work single-agent.",
+                self.config.profile.name, self.config.profile.description
+            )
+        };
+
+        if arah_mounted {
+            let venv_note = match arah_python {
+                Some(p) => format!("resolved Arah venv Python: `{}`", p.display()),
+                None => {
+                    "Arah venv auto-detected when sibling `../arah/.venv` is present".to_string()
+                }
+            };
+            body.push_str(&format!(
+                "\n\n[Arah v1.2.0 Scientific Paradigm Playbook]\n\
+                1. Canonical workflow order (follow strictly before selecting donors, architectures, or running compute):\n\
+                   - Inspect donor checkpoints first with `arah_donor_inspect` (accepts local paths or Hugging Face `org/repo` IDs directly and returns exact non-directory `open_target`, `open_hint`, symlink safety, shard layout, and `digest_mode='on_access'` guidance).\n\
+                   - Consult the Director with `arah_director_rank` BEFORE selecting any donor, surgery recipe, or architecture edit (surfaces `ProcedureLibrary` recipes and negative guardrails).\n\
+                   - Plan compute with `arah_plan_experiment` (`PredictionCache` + VoI + sample floors; supports `cold_start=true` before running compute, and unlocks compute guards once a real baseline proves orthogonal gain).\n\
+                   - Audit transfer and surgery with `arah_xfer_and_surgery_audit` (`excise_modality_plan`, `chain_platos_keys`, `unlock_dark_memories`, `platonic_view_search`, `subspace_imprint_interference`, `contrastive_alignment`, `mxfp_dequantize_check`), plus `arah_audit_donor_vendoring`, `arah_kernel_verify`, and `arah_zero_sgd_solve` (prefer closed-form zero-SGD solvers over ad-hoc SGD).\n\
+                   - Certify and seal claims with `arah_protocol_certify`, `arah_verifier_init` + `arah_verifier_render_report` (sealed `ReportGuard` and `ExposureLedger`), and `arah_export_provenance` (`arah-pce-v1` / ML-BOM / DSSE).\n\
+                2. Live `python_repl` & `arah.*` module map ({venv_note}):\n\
+                   - `arah.cap.planner`, `arah.cap.diagnose`, `arah.cap.noise_scaling`: diagnostic planning, capacity diagnosis, Mallows scaling.\n\
+                   - `arah.donor`, `arah.donor.surgery`: `open_donor`, `identify_modality_components`, `excise_modality`, `dequantize_mxfp_block`.\n\
+                   - `arah.xfer.platonic`, `arah.xfer.imprint`, `arah.xfer.procrustes`: Plato's Key transfer, dark-memory unlocking, alignment audits.\n\
+                   - `arah.fb.solvers`, `arah.training_free`: closed-form zero-SGD solvers and correlated portfolio bounds.\n\
+                   - `arah.eval.cache`, `arah.eval.sequential`, `arah.eval.compare`: `PredictionCache`, e-processes, CRN/Nash/sample-floor audits.\n\
+                   - `arah.claim.protocol`, `arah.claim.report`, `arah.claim.interop`, `arah.meter`: `ProtocolSpec`, `ReportGuard`, `LedgerRecord`, `ExposureLedger`.\n\
+                   - `arah.arch.spec`, `arah.arch.taped`, `arah.tgt.kernel_verify`, `arah.src_comp.procedures`: `ArchSpec`, pebbling bounds, kernel verification, `ProcedureLibrary`.\n\
+                3. Tool discovery, guards, and swarm parallelism:\n\
+                   - `tool_search` uses ranked partial matching (query e.g. `surgery`, `donor`, `planner`, `kernel`, `zero_sgd`, `mcp`); call discovered tools via `tool_invoke`, and use `arah_mcp_list` / `arah_mcp_call` for all 36 `ArahMCPServer` procedures.\n\
+                   - Monotonic guards (`arah.require_director`, `arah.ban_donor_vendoring`, `arah.strict_training_free`, `arah.require_experiment_plan_for_compute`, `arah.require_report_guard`) protect scientific validity: never work around a guard; fix the underlying protocol step or ask the operator.\n\
+                   - Use the `swarm` tool for decomposable parallel work (isolated Author/Verifier git worktrees + proof-carrying verification before merge); keep tightly sequential work single-agent."
+            ));
+        }
+
+        body
     }
 
     pub fn auto_refine_enabled(&self) -> bool {
@@ -404,6 +584,14 @@ impl ArahAgentApp {
         let demotic_venv_exists = summary["detected_venvs"]["demotic"]
             .as_str()
             .is_some_and(|p| Path::new(p).exists());
+        let goal_json = self
+            .goal_store
+            .read()
+            .ok()
+            .and_then(|g| g.current().and_then(|rec| goal_record_to_json(rec).ok()))
+            .unwrap_or_else(|| json!({ "active": false }));
+        let swarm_snap = self.swarm.status(None).await.ok().flatten();
+        let swarm_json = self.swarm_status_json(swarm_snap.as_ref());
 
         json!({
             "ok": self.load_result.ok() && dag_tasks.is_ok(),
@@ -419,7 +607,9 @@ impl ArahAgentApp {
                 "reasoning_effort": cur_provider.reasoning_effort,
                 "is_byos_subscription": is_byos_provider_name(&cur_provider.name),
                 "credentials_present": cred_configured,
+                "context_window": self.active_context_window(),
             },
+            "byos": probe_all_byos_clis(),
             "loaded_plugins": summary["loaded_plugins"],
             "tool_count": self.services.pipeline.list_specs().len(),
             "monotonic_guards": summary["monotonic_guards"],
@@ -432,6 +622,11 @@ impl ArahAgentApp {
                     "path": summary["detected_venvs"]["demotic"],
                     "exists": demotic_venv_exists,
                 },
+                "default_python_override": self
+                    .services
+                    .default_python_override
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
             },
             "lean4": lean_info.map(|tc| json!({
                 "available": true,
@@ -450,6 +645,8 @@ impl ArahAgentApp {
             "subagents": {
                 "count": subagents.len(),
             },
+            "goal": goal_json,
+            "swarm": swarm_json,
             "watchdog": {
                 "snapshot": watchdog_snap,
                 "verdict": watchdog_verdict,
@@ -600,64 +797,58 @@ impl ArahAgentApp {
             &loop_cfg.provider.model,
         );
         let is_frontier = effective_tier == "frontier";
-        let prefix = if is_frontier {
-            // FreeHand-inspired (~180 words) lean, zero-micromanagement frontier environment prompt:
-            // Freedom for the Author, ironclad cryptographic/sandbox verification outside the prompt!
-            let plugins = self.config.profile.plugins.join(", ");
-            let mut body = format!(
-                "You are arah-agent running profile '{}' (plugins: {plugins}) in workspace '{}'.\n\
-                You run inside a high-efficiency verified loop. How you plan, explore, and solve the task is yours to decide; work directly and efficiently.\n",
-                self.config.profile.name,
-                self.workspace.display()
-            );
-            if loop_cfg.loop_cfg.progressive_tool_disclosure {
-                body.push_str(
-                    "Core tools are attached directly (`shell_run`, `hashline_read`/`edit`, `write_file`, `grep_search`, `glob_find`, `vfs_read`, `python_repl`, `context_manage`). \
-                    Specialized domain tools (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) are loaded on demand via `tool_search` and executed via `tool_invoke` so your prompt cache stays compact.\n",
-                );
-            }
-            if loop_cfg.loop_cfg.enable_self_editable_context {
-                body.push_str(
-                    "Manage context proactively with `context_manage` (or edit your session's `working_context.json`); live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
-                );
+        let (arah_mounted, arah_python) = {
+            let guard = self.loader.lock().await;
+            let mounted = guard.loaded_plugins().iter().any(|p| p == "arah");
+            let py = if mounted {
+                guard
+                    .root()
+                    .require::<arah_plugins::ArahServiceHandle>("arah.service", false)
+                    .ok()
+                    .map(|h| h.python_executable.clone())
+                    .or_else(|| self.services.default_python_override.clone())
             } else {
-                body.push_str(
-                    "Live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
-                );
-            }
-            if loop_cfg.loop_cfg.emit_resource_meter {
-                body.push_str(
-                    "After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. ",
-                );
-            }
-            body.push_str(
-                "Reply without tool calls when finished and cite verified receipts/paths.",
-            );
-            body
-        } else {
-            format!(
-                "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts, stale-anchor Hashline edits, and monotonic guards. Use `tool_search`/`tool_invoke` or registered domain tools for Arah/Demotic verification before reporting claims.",
-                self.config.profile.name, self.config.profile.description
-            )
+                None
+            };
+            (mounted, py)
         };
-        let effective_budget = if self.config.loop_cfg.context_token_budget == 128_000 {
-            arah_core::lookup_model_pricing(&loop_cfg.provider.name, &loop_cfg.provider.model)
-                .map(|p| p.context_window)
-                .unwrap_or(self.config.loop_cfg.context_token_budget)
-        } else {
-            self.config.loop_cfg.context_token_budget
-        };
+        let prefix =
+            self.build_system_prefix(&loop_cfg, is_frontier, arah_mounted, arah_python.as_deref());
+        let effective_budget = self.active_context_window();
         let mut ctx_mgr = ContextManager::new(
             prefix,
             effective_budget,
             self.config.loop_cfg.compaction_trigger_ratio,
         )
-        .with_auto_compact(!is_frontier || loop_cfg.loop_cfg.auto_compact_in_frontier);
+        .with_auto_compact(!is_frontier || loop_cfg.loop_cfg.auto_compact_in_frontier)
+        .with_auto_compact_cap(loop_cfg.loop_cfg.auto_compact_cap_tokens);
         if loop_cfg.provider.enable_prompt_cache {
             ctx_mgr = ctx_mgr
                 .with_masking_policy(arah_core::MaskingPolicy::CheckpointOnly)
                 .with_cache_stable_tail(true);
         }
+        let prev_sink = self.active_stream_sink.read().ok().and_then(|g| g.clone());
+        let installed_sink = stream_sink.is_some();
+        if let Some(ref sink) = stream_sink {
+            self.sync_stream_sinks(Some(Arc::clone(sink)));
+        }
+        struct StreamSinkRestoreGuard<'a> {
+            app: &'a ArahAgentApp,
+            previous: Option<StreamSink>,
+            active: bool,
+        }
+        impl Drop for StreamSinkRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.app.sync_stream_sinks(self.previous.take());
+                }
+            }
+        }
+        let _sink_guard = StreamSinkRestoreGuard {
+            app: self,
+            previous: prev_sink,
+            active: installed_sink,
+        };
         let mut agent = AgentLoop::new(
             loop_cfg,
             provider,
@@ -668,6 +859,7 @@ impl ArahAgentApp {
             Arc::clone(&self.services.ttsr),
             Some(Arc::clone(&self.services.continual)),
         )
+        .with_goal_store(Arc::clone(&self.goal_store))
         .with_auto_refine_env(
             &self.workspace,
             self.config.security.allow_shell_tool,
@@ -691,45 +883,12 @@ impl ArahAgentApp {
         &self,
         cfg: &ProviderConfig,
     ) -> Result<Arc<dyn LlmProvider>> {
-        if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
-            let mcp_inj = default_arah_mcp_injection_for(
-                Some(&self.config.profile.name),
-                Some(&self.workspace),
-            );
-            return match kind {
-                ByosKind::Antigravity | ByosKind::Kimi | ByosKind::CustomAcp => Ok(Arc::new(
-                    AcpSubscriptionProvider::new(kind, cfg.clone())
-                        .with_workspace(self.workspace.clone())
-                        .with_mcp_injection(mcp_inj),
-                )),
-                ByosKind::Codex => Ok(Arc::new(
-                    CodexAppServerProvider::new(cfg.clone())
-                        .with_workspace(self.workspace.clone())
-                        .with_mcp_injection(mcp_inj),
-                )),
-                ByosKind::Claude => Ok(Arc::new(
-                    ClaudeCliProvider::new(cfg.clone())
-                        .with_workspace(self.workspace.clone())
-                        .with_mcp_injection(mcp_inj),
-                )),
-            };
-        }
-        if matches!(
-            cfg.name.trim().to_ascii_lowercase().as_str(),
-            "openai" | "deepseek" | "openrouter" | "gemini" | "kimi" | "ollama" | "custom"
-        ) {
-            let sid = self
-                .session
-                .read()
-                .ok()
-                .map(|s| s.session_id().to_string())
-                .unwrap_or_else(|| self.config.profile.name.clone());
-            return Ok(Arc::new(
-                arah_core::OpenAICompatibleProvider::new(cfg.clone())?
-                    .with_prompt_cache_key(format!("arah-{sid}")),
-            ));
-        }
-        build_provider(cfg, None)
+        build_provider_with_context(
+            cfg,
+            &self.workspace,
+            &self.config.profile.name,
+            &self.session,
+        )
     }
 
     /// Lists workspace-relative files (excluding VCS / build dirs) for `@file` autocomplete.
@@ -1092,21 +1251,369 @@ impl ArahAgentApp {
             workspace_root: Some(self.workspace.clone()),
             allow_remote_custom_cmd: false,
         };
-        start_daemon_with_options(
+        let daemon = start_daemon_with_options(
             remote_cfg,
             self.config.profile.name.clone(),
             handler,
             security_policy,
             Some(Arc::clone(&self.services.dag)),
         )
-        .await
+        .await?;
+        let has_sink = self
+            .active_stream_sink
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if !has_sink {
+            self.sync_stream_sinks(Some(make_event_ring_stream_sink(Arc::clone(
+                &daemon.state.events,
+            ))));
+        }
+        Ok(daemon)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.sync_stream_sinks(None);
         self.loader.lock().await.shutdown_all().await?;
         self.services.workers.shutdown_all().await?;
         Ok(())
     }
+}
+
+fn build_provider_with_context(
+    cfg: &ProviderConfig,
+    workspace: &Path,
+    profile_name: &str,
+    session: &Arc<RwLock<SessionStore>>,
+) -> Result<Arc<dyn LlmProvider>> {
+    if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
+        let mcp_inj = default_arah_mcp_injection_for(Some(profile_name), Some(workspace));
+        return Ok(build_byos_provider(
+            kind,
+            cfg.clone(),
+            workspace.to_path_buf(),
+            mcp_inj,
+        ));
+    }
+    if matches!(
+        cfg.name.trim().to_ascii_lowercase().as_str(),
+        "openai" | "deepseek" | "openrouter" | "gemini" | "kimi" | "ollama" | "custom"
+    ) {
+        let sid = session
+            .read()
+            .ok()
+            .map(|s| s.session_id().to_string())
+            .unwrap_or_else(|| profile_name.to_string());
+        return Ok(Arc::new(
+            arah_core::OpenAICompatibleProvider::new(cfg.clone())?
+                .with_prompt_cache_key(format!("arah-{sid}")),
+        ));
+    }
+    build_provider(cfg, None)
+}
+
+fn build_provider_factory(
+    active_provider: Arc<RwLock<ProviderConfig>>,
+    session: Arc<RwLock<SessionStore>>,
+    workspace: PathBuf,
+    profile_name: String,
+) -> ProviderFactory {
+    Arc::new(move || {
+        let cfg = active_provider
+            .read()
+            .map_err(|_| ArahError::Runtime("active_provider lock poisoned".into()))?
+            .clone();
+        build_provider_with_context(&cfg, &workspace, &profile_name, &session)
+    })
+}
+
+fn goal_record_to_json(rec: &GoalRecord) -> Result<Value> {
+    let mut val = serde_json::to_value(rec)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("active".into(), json!(rec.status == GoalStatus::Active));
+    }
+    Ok(val)
+}
+
+fn swarm_status_snapshot_json(snap: &SwarmStatusSnapshot) -> Value {
+    let mut val = status_snapshot_to_json(snap);
+    let isolation_str = if snap.manifest.use_worktrees
+        && (snap
+            .manifest
+            .workers
+            .values()
+            .any(|w| w.isolation == IsolationMode::GitWorktree)
+            || snap.manifest.base_snapshot.is_some())
+    {
+        "git_worktree"
+    } else {
+        "shared_workspace_with_leases"
+    };
+    let workers: Vec<Value> = snap
+        .manifest
+        .workers
+        .values()
+        .map(|w| {
+            let files_changed = w
+                .receipt
+                .as_ref()
+                .map(|r| r.files_changed.clone())
+                .unwrap_or_default();
+            let guard_blocks = w.receipt.as_ref().map(|r| r.guard_blocks).unwrap_or(0);
+            let verification_summary = w
+                .receipt
+                .as_ref()
+                .and_then(|r| r.verification_notes.clone())
+                .unwrap_or_default();
+            let merged = snap.recent_board.iter().any(|e| {
+                e.kind == SwarmEntryKind::Decision
+                    && e.mentions.iter().any(|m| m == &w.name)
+                    && e.body.starts_with("Merged verified artifact from ")
+            });
+            json!({
+                "name": &w.name,
+                "role": w.role.as_str(),
+                "task_id": &w.task_id,
+                "subagent_id": &w.subagent_id,
+                "status": w.status.as_str(),
+                "isolation": w.isolation,
+                "worktree_root": w.worktree_root.display().to_string(),
+                "branch_name": &w.branch_name,
+                "base_sha": &w.base_sha,
+                "leased_paths": &w.leased_paths,
+                "files_changed": files_changed,
+                "guard_blocks": guard_blocks,
+                "verified": w.verified,
+                "merged": merged,
+                "verification_summary": verification_summary,
+                "receipt": &w.receipt,
+                "last_activity_ms": w.last_activity_ms,
+                "model_override": &w.model_override,
+            })
+        })
+        .collect();
+    let active = snap.manifest.status == "active";
+    let stopped_by_user = snap.run.as_ref().is_some_and(|r| r.stopped_by_user);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("active".into(), json!(active));
+        obj.insert("swarm_id".into(), json!(&snap.manifest.swarm_id));
+        obj.insert("goal".into(), json!(&snap.manifest.goal));
+        obj.insert("status".into(), json!(&snap.manifest.status));
+        obj.insert("use_worktrees".into(), json!(snap.manifest.use_worktrees));
+        obj.insert("max_workers".into(), json!(snap.manifest.max_workers));
+        obj.insert("isolation".into(), json!(isolation_str));
+        obj.insert("stopped_by_user".into(), json!(stopped_by_user));
+        obj.insert("workers".into(), Value::Array(workers));
+    }
+    val
+}
+
+fn make_event_ring_stream_sink(ev_ring: Arc<EventStreamRing>) -> StreamSink {
+    Arc::new(move |se: StreamEvent| match se {
+        StreamEvent::TextDelta(t) => {
+            ev_ring.publish("turn.delta", json!({"text": t}));
+        }
+        StreamEvent::ThinkingDelta(t) => {
+            ev_ring.publish("turn.thinking", json!({"text": t}));
+        }
+        StreamEvent::ToolStart {
+            call_id,
+            name,
+            args_preview,
+        } => {
+            ev_ring.publish(
+                "tool.start",
+                json!({"call_id": call_id, "name": name, "args_preview": args_preview}),
+            );
+        }
+        StreamEvent::ToolEnd {
+            call_id,
+            name,
+            ok,
+            blocked_by,
+            elapsed_ms,
+            summary,
+            diff,
+            output_preview,
+            output_full,
+            output_lines,
+        } => {
+            let capped_diff = diff
+                .as_deref()
+                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
+            let capped_preview = output_preview
+                .as_deref()
+                .map(|p| cap_event_text(p, MAX_EVENT_TEXT_BYTES));
+            let capped_output_full = output_full
+                .as_deref()
+                .map(|o| cap_event_text(o, MAX_EVENT_TEXT_BYTES));
+            ev_ring.publish(
+                "tool.end",
+                json!({
+                    "call_id": call_id,
+                    "name": name,
+                    "ok": ok,
+                    "blocked_by": blocked_by,
+                    "elapsed_ms": elapsed_ms,
+                    "summary": summary,
+                    "diff": capped_diff,
+                    "output_preview": capped_preview,
+                    "output_full": capped_output_full,
+                    "output_lines": output_lines,
+                }),
+            );
+        }
+        StreamEvent::AutoRefine {
+            phase,
+            pass,
+            max_passes,
+            verifier_passed,
+            summary,
+            revision_id,
+            details,
+        } => {
+            let output_lines = details.as_deref().map_or(0, |d| d.lines().count());
+            let ok_flag = match phase.as_str() {
+                "passed" | "distilled" => Some(true),
+                "stopped" | "failed" => Some(false),
+                _ => None,
+            };
+            let looks_like_diff = details.as_deref().is_some_and(|d| {
+                d.contains("\n+++ ") || d.contains("\n@@ ") || d.starts_with("--- ")
+            });
+            let capped_details = details
+                .as_deref()
+                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
+            let (diff, output_full) = if looks_like_diff {
+                (capped_details, None)
+            } else {
+                (None, capped_details)
+            };
+            let refine_id = revision_id
+                .clone()
+                .unwrap_or_else(|| format!("pass_{pass}"));
+            ev_ring.publish(
+                "turn.auto_refine",
+                json!({
+                    "type": "auto_refine",
+                    "phase": &phase,
+                    "pass": pass,
+                    "max_passes": max_passes,
+                    "verifier_passed": verifier_passed,
+                    "summary": &summary,
+                    "revision_id": &revision_id,
+                    "iteration": pass,
+                    "max_iterations": max_passes,
+                    "refine_id": refine_id,
+                    "ok": ok_flag,
+                    "output_full": output_full,
+                    "diff": diff,
+                    "output_lines": output_lines,
+                }),
+            );
+        }
+        StreamEvent::SubagentProgress {
+            subagent_id,
+            role,
+            state,
+            turn,
+            active_tool,
+            elapsed_ms,
+            guard_blocks,
+        } => {
+            ev_ring.publish(
+                "subagent.progress",
+                json!({
+                    "subagent_id": subagent_id,
+                    "role": role,
+                    "state": state,
+                    "turn": turn,
+                    "active_tool": active_tool,
+                    "elapsed_ms": elapsed_ms,
+                    "guard_blocks": guard_blocks,
+                }),
+            );
+        }
+        StreamEvent::GoalProgress {
+            round,
+            max_rounds,
+            status,
+            summary,
+        } => {
+            ev_ring.publish(
+                "goal.progress",
+                json!({
+                    "round": round,
+                    "max_rounds": max_rounds,
+                    "status": status,
+                    "summary": cap_event_text(&summary, MAX_EVENT_TEXT_BYTES),
+                }),
+            );
+        }
+        StreamEvent::Compaction {
+            before_tokens,
+            after_tokens,
+            summary_preview,
+        } => {
+            ev_ring.publish(
+                "turn.compaction",
+                json!({
+                    "before_tokens": before_tokens,
+                    "after_tokens": after_tokens,
+                    "summary_preview": cap_event_text(&summary_preview, MAX_EVENT_TEXT_BYTES),
+                }),
+            );
+        }
+        StreamEvent::SwarmUpdate {
+            swarm_id,
+            kind,
+            actor,
+            summary,
+        } => {
+            let mut upd = json!({
+                "swarm_id": &swarm_id,
+                "kind": &kind,
+                "actor": &actor,
+                "summary": &summary,
+            });
+            if kind == "stopped" {
+                upd["status"] = json!("stopped");
+                upd["active"] = json!(false);
+            } else if kind == "init" {
+                upd["status"] = json!("active");
+                upd["active"] = json!(true);
+            }
+            ev_ring.publish("swarm.updated", upd);
+            if matches!(
+                kind.as_str(),
+                "goal"
+                    | "assignment"
+                    | "post"
+                    | "status"
+                    | "artifact"
+                    | "verification_receipt"
+                    | "decision"
+                    | "escalation"
+                    | "watchdog_escalation"
+            ) {
+                let board_kind = if kind == "watchdog_escalation" {
+                    "escalation"
+                } else {
+                    kind.as_str()
+                };
+                ev_ring.publish(
+                    "swarm.message",
+                    json!({
+                        "swarm_id": &swarm_id,
+                        "kind": board_kind,
+                        "author": &actor,
+                        "body": cap_event_text(&summary, MAX_EVENT_TEXT_BYTES),
+                    }),
+                );
+            }
+        }
+        _ => {}
+    }) as StreamSink
 }
 
 const MAX_EVENT_TEXT_BYTES: usize = 32 * 1024;
@@ -1790,6 +2297,512 @@ impl AppRpcHandler {
                 let receipt = verify_tape_graph(&ir);
                 Ok(serde_json::to_value(receipt)?)
             }
+            "swarm.status" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let snap = self.app.swarm.status(swarm_id).await?;
+                Ok(self.app.swarm_status_json(snap.as_ref()))
+            }
+            "swarm.board" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let after_seq = params.get("after_seq").and_then(Value::as_u64);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.clamp(1, 500));
+                let resolved_id = match swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(id) => id.to_string(),
+                    None => match self.app.swarm.active_swarm_id() {
+                        Some(id) => id,
+                        None => return Ok(json!({ "swarm_id": Value::Null, "entries": [] })),
+                    },
+                };
+                let entries = self
+                    .app
+                    .swarm
+                    .read_board(Some(&resolved_id), after_seq, limit)
+                    .await?;
+                Ok(json!({
+                    "swarm_id": resolved_id,
+                    "entries": entries,
+                }))
+            }
+            "swarm.diff" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let worker = params
+                    .get("worker")
+                    .or_else(|| params.get("worker_name"))
+                    .or_else(|| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.diff requires non-empty 'worker'".into())
+                    })?;
+                let diff = self.app.swarm.diff_worker(swarm_id, worker).await?;
+                Ok(json!({
+                    "worker": worker,
+                    "base_sha": diff.base_sha,
+                    "worker_sha": diff.worker_sha,
+                    "files_changed": diff.files_changed,
+                    "insertions": diff.insertions,
+                    "deletions": diff.deletions,
+                    "unified_diff": diff.unified_diff,
+                    "diff_sha256": diff.diff_sha256,
+                }))
+            }
+            "swarm.init" => {
+                let goal = params
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.init requires non-empty 'goal'".into())
+                    })?;
+                let use_worktrees = params
+                    .get("use_worktrees")
+                    .or_else(|| params.get("worktrees"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let max_workers = params
+                    .get("max_workers")
+                    .or_else(|| params.get("workers"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok());
+                let max_cost_usd = params
+                    .get("max_cost_usd")
+                    .or_else(|| params.get("budget_usd"))
+                    .and_then(Value::as_f64);
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                let manifest = self
+                    .app
+                    .swarm
+                    .init_swarm(goal, use_worktrees, max_workers, max_cost_usd, request_id)
+                    .await?;
+                let snap = self.app.swarm.status(Some(&manifest.swarm_id)).await?;
+                let payload = match snap.as_ref() {
+                    Some(s) => swarm_status_snapshot_json(s),
+                    None => serde_json::to_value(&manifest)?,
+                };
+                if let Some(ev) = &events {
+                    ev.publish("swarm.updated", payload.clone());
+                }
+                Ok(payload)
+            }
+            "swarm.spawn" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let name = params
+                    .get("name")
+                    .or_else(|| params.get("worker"))
+                    .or_else(|| params.get("worker_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.spawn requires non-empty 'name'".into())
+                    })?;
+                let role_raw = params
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("author");
+                let role = SwarmWorkerRole::parse(role_raw).ok_or_else(|| {
+                    ArahError::Remote(format!(
+                        "invalid swarm worker role '{role_raw}' (expected author|verifier|explorer|reviewer)"
+                    ))
+                })?;
+                let brief = params
+                    .get("brief")
+                    .or_else(|| params.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.spawn requires non-empty 'brief'".into())
+                    })?;
+                let leased_paths: Vec<String> = params
+                    .get("leased_paths")
+                    .or_else(|| params.get("lease_paths"))
+                    .or_else(|| params.get("paths"))
+                    .or_else(|| params.get("files"))
+                    .or_else(|| params.get("file_leases"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let target_worker = params
+                    .get("target_worker")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let model_override = params
+                    .get("model")
+                    .or_else(|| params.get("model_override"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let max_turns = params
+                    .get("max_turns")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok());
+                let timeout_s = params
+                    .get("timeout_s")
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite() && *s > 0.0);
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                let provider = if let Some(ref model) = model_override {
+                    let mut cfg = self.app.current_provider();
+                    cfg.model = model.clone();
+                    self.app.build_provider_for_workspace(&cfg)?
+                } else {
+                    let factory = self.app.make_provider_factory();
+                    factory()?
+                };
+                let record = self
+                    .app
+                    .swarm
+                    .spawn_worker_for_target(
+                        swarm_id,
+                        name,
+                        role,
+                        brief,
+                        leased_paths,
+                        target_worker,
+                        model_override,
+                        provider,
+                        max_turns,
+                        timeout_s,
+                        request_id,
+                    )
+                    .await?;
+                if let Some(ev) = &events {
+                    let snap = self.app.swarm.status(swarm_id).await.ok().flatten();
+                    ev.publish("swarm.updated", self.app.swarm_status_json(snap.as_ref()));
+                }
+                Ok(serde_json::to_value(&record)?)
+            }
+            "swarm.post" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let body = params
+                    .get("body")
+                    .or_else(|| params.get("message"))
+                    .or_else(|| params.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.post requires non-empty 'body'".into())
+                    })?;
+                let kind_raw = params.get("kind").and_then(Value::as_str).unwrap_or("post");
+                let kind = SwarmEntryKind::parse(kind_raw).ok_or_else(|| {
+                    ArahError::Remote(format!("invalid swarm board entry kind '{kind_raw}'"))
+                })?;
+                let mentions: Vec<String> = params
+                    .get("mentions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                let entry = self
+                    .app
+                    .swarm
+                    .post_message(swarm_id, "user", kind, body, mentions, request_id)
+                    .await?;
+                let val = serde_json::to_value(&entry)?;
+                if let Some(ev) = &events {
+                    ev.publish("swarm.message", val.clone());
+                }
+                Ok(val)
+            }
+            "swarm.verify" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let worker = params
+                    .get("worker")
+                    .or_else(|| params.get("worker_name"))
+                    .or_else(|| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.verify requires non-empty 'worker'".into())
+                    })?;
+                let verifier = params
+                    .get("verifier")
+                    .or_else(|| params.get("verifier_actor"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("user");
+                let passed = params
+                    .get("passed")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.verify requires boolean 'passed'".into())
+                    })?;
+                let notes = params
+                    .get("notes")
+                    .or_else(|| params.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let receipt = self
+                    .app
+                    .swarm
+                    .record_verification(swarm_id, worker, verifier, passed, notes)
+                    .await?;
+                if let Some(ev) = &events {
+                    let snap = self.app.swarm.status(swarm_id).await.ok().flatten();
+                    ev.publish("swarm.updated", self.app.swarm_status_json(snap.as_ref()));
+                }
+                Ok(serde_json::to_value(&receipt)?)
+            }
+            "swarm.merge" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let worker = params
+                    .get("worker")
+                    .or_else(|| params.get("worker_name"))
+                    .or_else(|| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("swarm.merge requires non-empty 'worker'".into())
+                    })?;
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                // Proof-carrying merge invariant: NEVER allow unverified override over RPC!
+                let outcome = self
+                    .app
+                    .swarm
+                    .merge_worker(swarm_id, worker, false, request_id)
+                    .await?;
+                if let Some(ev) = &events {
+                    let snap = self.app.swarm.status(swarm_id).await.ok().flatten();
+                    ev.publish("swarm.updated", self.app.swarm_status_json(snap.as_ref()));
+                }
+                Ok(serde_json::to_value(&outcome)?)
+            }
+            "swarm.stop" => {
+                let swarm_id = params.get("swarm_id").and_then(Value::as_str);
+                let cleanup = params
+                    .get("cleanup")
+                    .or_else(|| params.get("cleanup_worktrees"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let snap = self.app.swarm.stop_swarm(swarm_id, true, cleanup).await?;
+                let payload = swarm_status_snapshot_json(&snap);
+                if let Some(ev) = &events {
+                    ev.publish("swarm.updated", payload.clone());
+                }
+                Ok(payload)
+            }
+            "goal.status" => {
+                let store = self
+                    .app
+                    .goal_store
+                    .read()
+                    .map_err(|_| ArahError::Runtime("goal_store lock poisoned".into()))?;
+                match store.current() {
+                    Some(rec) => goal_record_to_json(rec),
+                    None => Ok(json!({ "active": false })),
+                }
+            }
+            "goal.update" => {
+                let action = params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("goal.update requires non-empty 'action'".into())
+                    })?;
+                let (result_json, progress_event): (Value, Option<Value>) = match action.as_str() {
+                    "set" => {
+                        let objective = params
+                            .get("objective")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ArahError::Remote(
+                                    "goal.update action='set' requires non-empty 'objective'"
+                                        .into(),
+                                )
+                            })?;
+                        let max_rounds = params
+                            .get("max_rounds")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(self.app.config.loop_cfg.goal_max_rounds);
+                        let rec = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.set_objective(objective, max_rounds)?
+                        };
+                        let ev = json!({
+                            "round": rec.rounds_used,
+                            "max_rounds": rec.max_rounds,
+                            "status": rec.status.as_str(),
+                            "summary": &rec.objective,
+                        });
+                        (goal_record_to_json(&rec)?, Some(ev))
+                    }
+                    "pause" => {
+                        let maybe = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.pause()?
+                        };
+                        match maybe {
+                            Some(rec) => {
+                                let ev = json!({
+                                    "round": rec.rounds_used,
+                                    "max_rounds": rec.max_rounds,
+                                    "status": rec.status.as_str(),
+                                    "summary": &rec.objective,
+                                });
+                                (goal_record_to_json(&rec)?, Some(ev))
+                            }
+                            None => (json!({ "active": false }), None),
+                        }
+                    }
+                    "resume" => {
+                        let maybe = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.resume()?
+                        };
+                        match maybe {
+                            Some(rec) => {
+                                let ev = json!({
+                                    "round": rec.rounds_used,
+                                    "max_rounds": rec.max_rounds,
+                                    "status": rec.status.as_str(),
+                                    "summary": &rec.objective,
+                                });
+                                (goal_record_to_json(&rec)?, Some(ev))
+                            }
+                            None => {
+                                return Err(ArahError::Remote(
+                                    "no goal set to resume; use action='set' first".into(),
+                                ));
+                            }
+                        }
+                    }
+                    "clear" => {
+                        {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.clear()?;
+                        }
+                        let ev = json!({
+                            "round": Value::Null,
+                            "max_rounds": Value::Null,
+                            "status": "cleared",
+                            "summary": "",
+                        });
+                        (json!({ "active": false, "cleared": true }), Some(ev))
+                    }
+                    "complete" => {
+                        let summary = params
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ArahError::Remote(
+                                    "goal.update action='complete' requires non-empty 'summary'"
+                                        .into(),
+                                )
+                            })?;
+                        let rec = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.mark_completed(summary)?
+                        };
+                        let ev = json!({
+                            "round": rec.rounds_used,
+                            "max_rounds": rec.max_rounds,
+                            "status": rec.status.as_str(),
+                            "summary": summary,
+                        });
+                        (goal_record_to_json(&rec)?, Some(ev))
+                    }
+                    "block" => {
+                        let reason = params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ArahError::Remote(
+                                    "goal.update action='block' requires non-empty 'reason'".into(),
+                                )
+                            })?;
+                        let rec = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.mark_blocked(reason)?
+                        };
+                        let ev = json!({
+                            "round": rec.rounds_used,
+                            "max_rounds": rec.max_rounds,
+                            "status": rec.status.as_str(),
+                            "summary": reason,
+                        });
+                        (goal_record_to_json(&rec)?, Some(ev))
+                    }
+                    "update_checklist" => {
+                        let list_val = params.get("checklist").ok_or_else(|| {
+                            ArahError::Remote(
+                                "goal.update action='update_checklist' requires 'checklist' array"
+                                    .into(),
+                            )
+                        })?;
+                        let items: Vec<GoalCriterion> = serde_json::from_value(list_val.clone())?;
+                        let rec = {
+                            let mut store = self.app.goal_store.write().map_err(|_| {
+                                ArahError::Runtime("goal_store lock poisoned".into())
+                            })?;
+                            store.update_checklist(items)?
+                        };
+                        let ev = json!({
+                            "round": rec.rounds_used,
+                            "max_rounds": rec.max_rounds,
+                            "status": rec.status.as_str(),
+                            "summary": &rec.objective,
+                        });
+                        (goal_record_to_json(&rec)?, Some(ev))
+                    }
+                    other => {
+                        return Err(ArahError::Remote(format!(
+                            "unknown goal.update action '{other}' (expected set|pause|resume|clear|complete|block|update_checklist)"
+                        )));
+                    }
+                };
+                if let (Some(ev_ring), Some(payload)) = (&events, progress_event) {
+                    ev_ring.publish("goal.progress", payload);
+                }
+                Ok(result_json)
+            }
             "run_prompt" => {
                 let prompt = params
                     .get("prompt")
@@ -1816,116 +2829,7 @@ impl AppRpcHandler {
                     abort_slot: Arc::clone(&self.active_turn_abort),
                     queues_slot: Arc::clone(&self.active_turn_queues),
                 };
-                let sink: Option<StreamSink> = events.clone().map(|ev_ring| {
-                    Arc::new(move |se: StreamEvent| match se {
-                        StreamEvent::TextDelta(t) => {
-                            ev_ring.publish("turn.delta", json!({"text": t}));
-                        }
-                        StreamEvent::ThinkingDelta(t) => {
-                            ev_ring.publish("turn.thinking", json!({"text": t}));
-                        }
-                        StreamEvent::ToolStart {
-                            call_id,
-                            name,
-                            args_preview,
-                        } => {
-                            ev_ring.publish(
-                                "tool.start",
-                                json!({"call_id": call_id, "name": name, "args_preview": args_preview}),
-                            );
-                        }
-                        StreamEvent::ToolEnd {
-                            call_id,
-                            name,
-                            ok,
-                            blocked_by,
-                            elapsed_ms,
-                            summary,
-                            diff,
-                            output_preview,
-                            output_full,
-                            output_lines,
-                        } => {
-                            let capped_diff = diff
-                                .as_deref()
-                                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
-                            let capped_preview = output_preview
-                                .as_deref()
-                                .map(|p| cap_event_text(p, MAX_EVENT_TEXT_BYTES));
-                            let capped_output_full = output_full
-                                .as_deref()
-                                .map(|o| cap_event_text(o, MAX_EVENT_TEXT_BYTES));
-                            ev_ring.publish(
-                                "tool.end",
-                                json!({
-                                    "call_id": call_id,
-                                    "name": name,
-                                    "ok": ok,
-                                    "blocked_by": blocked_by,
-                                    "elapsed_ms": elapsed_ms,
-                                    "summary": summary,
-                                    "diff": capped_diff,
-                                    "output_preview": capped_preview,
-                                    "output_full": capped_output_full,
-                                    "output_lines": output_lines,
-                                }),
-                            );
-                        }
-                        StreamEvent::AutoRefine {
-                            phase,
-                            pass,
-                            max_passes,
-                            verifier_passed,
-                            summary,
-                            revision_id,
-                            details,
-                        } => {
-                            let output_lines =
-                                details.as_deref().map_or(0, |d| d.lines().count());
-                            let ok_flag = match phase.as_str() {
-                                "passed" | "distilled" => Some(true),
-                                "stopped" | "failed" => Some(false),
-                                _ => None,
-                            };
-                            let looks_like_diff = details.as_deref().is_some_and(|d| {
-                                d.contains("\n+++ ")
-                                    || d.contains("\n@@ ")
-                                    || d.starts_with("--- ")
-                            });
-                            let capped_details = details
-                                .as_deref()
-                                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
-                            let (diff, output_full) = if looks_like_diff {
-                                (capped_details, None)
-                            } else {
-                                (None, capped_details)
-                            };
-                            let refine_id = revision_id
-                                .clone()
-                                .unwrap_or_else(|| format!("pass_{pass}"));
-                            ev_ring.publish(
-                                "turn.auto_refine",
-                                json!({
-                                    "type": "auto_refine",
-                                    "phase": &phase,
-                                    "pass": pass,
-                                    "max_passes": max_passes,
-                                    "verifier_passed": verifier_passed,
-                                    "summary": &summary,
-                                    "revision_id": &revision_id,
-                                    "iteration": pass,
-                                    "max_iterations": max_passes,
-                                    "refine_id": refine_id,
-                                    "ok": ok_flag,
-                                    "output_full": output_full,
-                                    "diff": diff,
-                                    "output_lines": output_lines,
-                                }),
-                            );
-                        }
-                        _ => {}
-                    }) as StreamSink
-                });
+                let sink: Option<StreamSink> = events.clone().map(make_event_ring_stream_sink);
                 let res = self
                     .app
                     .run_prompt_streaming_full(

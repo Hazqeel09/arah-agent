@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::watch;
 
@@ -25,17 +26,20 @@ use arah_types::{
 };
 
 use crate::calltrace::CallTrace;
-use crate::context_mgr::{ContextEditOutcome, ContextManager, WorkingContextBridge};
+use crate::context_mgr::{
+    AnchoredTokenHint, ContextBuildResult, ContextEditOutcome, ContextManager, WorkingContextBridge,
+};
 use crate::continual::{
     AutoRefineEvent, AutoRefineTriggerState, ContinualHarness, EntryKind, EntryScope,
     capture_workspace_fingerprint,
 };
+use crate::goal::{GoalStatus, GoalStore};
 use crate::pipeline::{ToolExecutionPipeline, ToolStepSnapshot};
 use crate::providers::{
     AbortSignal, LlmProvider, StreamEvent, StreamSink, TokenUsage, is_context_overflow_error,
     lookup_model_pricing,
 };
-use crate::session::SessionStore;
+use crate::session::{ChatMessage, SessionStore};
 use crate::ttsr::{TtsrEngine, TtsrMatch, TtsrSeverity};
 
 const MAX_TOOL_OUTPUT_FULL_BYTES: usize = 128 * 1024;
@@ -45,8 +49,10 @@ const MAX_AUTO_REFINE_PROMPT_CHARS: usize = 4000;
 const AUTO_REFINE_OK_MARKER: &str = "[AUTO_REFINE_OK]";
 
 static DEFEATIST_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(would you like me to|which option would you prefer|please choose how to proceed|option\s*[a1]\s*[:.)-].*option\s*[b2]\s*[:.)-])")
-        .expect("valid regex")
+    Regex::new(
+        r"(?i)(would you like me to|want me to proceed|which option would you prefer|please choose how to proceed|option\s*[a1]\s*[:.)-].*option\s*[b2]\s*[:.)-]|stopping here|context is (at |nearly )?(exhausted|\d+%)|close-out)",
+    )
+    .expect("valid regex")
 });
 
 static LONG_AA_SEQ_RE: LazyLock<Regex> =
@@ -86,6 +92,10 @@ pub struct LoopTurnOutcome {
     pub auto_refine_passes: usize,
     #[serde(default)]
     pub auto_refine_events: Vec<AutoRefineEvent>,
+    #[serde(default)]
+    pub goal_rounds_executed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_status: Option<String>,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -191,6 +201,129 @@ fn auto_refine_internal_meta() -> BTreeMap<String, serde_json::Value> {
     meta.insert("auto_refine".to_string(), serde_json::Value::Bool(true));
     meta.insert("internal".to_string(), serde_json::Value::Bool(true));
     meta
+}
+
+fn goal_round_internal_meta() -> BTreeMap<String, serde_json::Value> {
+    let mut meta = BTreeMap::new();
+    meta.insert("internal".to_string(), serde_json::Value::Bool(true));
+    meta.insert("goal_round".to_string(), serde_json::Value::Bool(true));
+    meta
+}
+
+fn compute_round_activity_digest(results: &[ToolExecutionResult]) -> String {
+    if results.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    for tr in results {
+        hasher.update(tr.name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(if tr.ok { b"1" } else { b"0" });
+        hasher.update(b"\x1f");
+        if let Some(b) = &tr.blocked_by {
+            hasher.update(b.as_bytes());
+        }
+        hasher.update(b"\x1f");
+        if let Some(e) = &tr.error {
+            hasher.update(e.as_bytes());
+        }
+        hasher.update(b"\x1f");
+        hasher.update(tr.to_compact_model_text().as_bytes());
+        hasher.update(b"\x1e");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn truncate_inline_preview(raw: &str, max_chars: usize) -> String {
+    let single = raw.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else if max_chars <= 3 {
+        trimmed.chars().take(max_chars).collect()
+    } else {
+        let head: String = trimmed.chars().take(max_chars - 3).collect();
+        format!("{head}...")
+    }
+}
+
+fn format_tool_args_preview(name: &str, arguments: &serde_json::Value) -> String {
+    let str_field = |k: &str| {
+        arguments
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let extracted: Option<String> = match name {
+        "write_file" => str_field("path").map(ToString::to_string),
+        "hashline_read" => str_field("path").map(|p| {
+            let s = arguments
+                .get("start_line")
+                .and_then(serde_json::Value::as_u64);
+            let e = arguments
+                .get("end_line")
+                .and_then(serde_json::Value::as_u64);
+            match (s, e) {
+                (Some(a), Some(b)) => format!("{p}:{a}-{b}"),
+                (Some(a), None) => format!("{p}:{a}+"),
+                _ => p.to_string(),
+            }
+        }),
+        "hashline_edit" => str_field("path").map(|p| {
+            let n = arguments
+                .get("edits")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if n > 0 {
+                format!("{p} ({n} edit{})", if n == 1 { "" } else { "s" })
+            } else {
+                p.to_string()
+            }
+        }),
+        "vfs_read" => str_field("uri").map(ToString::to_string),
+        "shell_run" => str_field("command").map(ToString::to_string),
+        "grep_search" | "glob_find" => str_field("pattern").map(|pat| {
+            if let Some(p) = str_field("path") {
+                format!("{pat} in {p}")
+            } else {
+                pat.to_string()
+            }
+        }),
+        "tool_search" => str_field("query")
+            .or_else(|| str_field("owner"))
+            .map(ToString::to_string),
+        "goal" | "arah_prediction_cache" | "context_manage" => str_field("action").map(|act| {
+            if let Some(extra) = str_field("objective").or_else(|| str_field("summary")) {
+                format!("{act}: {extra}")
+            } else {
+                act.to_string()
+            }
+        }),
+        "tool_invoke" | "arah_mcp_call" | "demotic_call" => str_field("tool_name")
+            .or_else(|| str_field("name"))
+            .map(ToString::to_string),
+        other if other.starts_with("subagent_") => str_field("role")
+            .or_else(|| str_field("subagent_id"))
+            .map(ToString::to_string)
+            .or_else(|| {
+                arguments
+                    .get("subagent_ids")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| format!("{} subagent(s)", arr.len()))
+            }),
+        _ => None,
+    };
+
+    if let Some(text) = extracted {
+        return truncate_inline_preview(&text, 80);
+    }
+    let raw_args = arguments.to_string();
+    if raw_args == "{}" || raw_args == "null" {
+        String::new()
+    } else {
+        truncate_inline_preview(&raw_args, 80)
+    }
 }
 
 fn scrub_verifier_env(cmd: &mut tokio::process::Command, extra_api_key_env: &str) {
@@ -614,6 +747,7 @@ pub struct AgentLoop {
     auto_refine_allow_shell: bool,
     auto_refine_blocked_patterns: Vec<String>,
     auto_refine_state: Arc<RwLock<AutoRefineTriggerState>>,
+    goal_store: Option<Arc<RwLock<GoalStore>>>,
 }
 
 impl AgentLoop {
@@ -631,6 +765,8 @@ impl AgentLoop {
         let auto_refine_allow_shell = config.security.allow_shell_tool;
         let auto_refine_blocked_patterns = config.security.blocked_shell_patterns.clone();
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let context_mgr =
+            context_mgr.with_default_auto_compact_cap(config.loop_cfg.auto_compact_cap_tokens);
         Self {
             config,
             provider,
@@ -650,7 +786,63 @@ impl AgentLoop {
             auto_refine_allow_shell,
             auto_refine_blocked_patterns,
             auto_refine_state: Arc::new(RwLock::new(AutoRefineTriggerState::default())),
+            goal_store: None,
         }
+    }
+
+    /// Attaches a durable `GoalStore` powering autonomous `/goal` continuation rounds.
+    pub fn with_goal_store(mut self, goal_store: Arc<RwLock<GoalStore>>) -> Self {
+        self.goal_store = Some(goal_store);
+        self
+    }
+
+    fn current_goal_status(&self) -> Option<String> {
+        self.goal_store.as_ref().and_then(|gs| {
+            gs.read()
+                .ok()
+                .and_then(|g| g.current().map(|r| r.status.as_str().to_string()))
+        })
+    }
+
+    fn active_goal_objective(&self) -> Option<String> {
+        self.goal_store.as_ref().and_then(|gs| {
+            gs.read()
+                .ok()
+                .and_then(|g| g.active_objective().map(ToString::to_string))
+        })
+    }
+
+    fn persist_compaction_result(
+        &self,
+        ctx_res: &ContextBuildResult,
+        live_drops: &std::collections::BTreeSet<String>,
+        before_tokens: usize,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        let Some(ref summary) = ctx_res.compacted_summary else {
+            return Ok(None);
+        };
+        let uids: Vec<String> = live_drops.iter().cloned().collect();
+        let new_base = {
+            let mut s = self
+                .session
+                .write()
+                .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+            s.append_compaction_checkpoint_preserving_tail(
+                summary,
+                &uids,
+                &ctx_res.compacted_tail,
+            )?;
+            s.derive_model_messages(None)?
+        };
+        if let Some(ui) = &self.stream_sink {
+            let preview = truncate_inline_preview(summary, 160);
+            ui(StreamEvent::Compaction {
+                before_tokens: before_tokens.max(ctx_res.estimated_tokens),
+                after_tokens: ctx_res.estimated_tokens,
+                summary_preview: preview,
+            });
+        }
+        Ok(Some(new_base))
     }
 
     /// Configures workspace path and shell security guardrails for post-turn verifier auto-refine.
@@ -820,6 +1012,9 @@ impl AgentLoop {
         if let Some(goal) = active_goal {
             self.context_mgr
                 .add_immutable_directive(format!("ACTIVE GOAL: {goal}"));
+        } else if let Some(obj) = self.active_goal_objective() {
+            self.context_mgr
+                .add_immutable_directive(format!("ACTIVE GOAL: {obj}"));
         }
 
         {
@@ -854,7 +1049,8 @@ impl AgentLoop {
         let mut final_response = String::new();
         let mut loop_guard = ToolCallLoopGuard::default();
         let max_turns = self.config.loop_cfg.max_turns.max(1);
-        let run_started = Instant::now();
+        let mut goal_rounds_executed: usize = 0;
+        let mut round_tool_start_idx: usize = 0;
 
         let effective_tier = resolve_harness_tier(
             &self.config.loop_cfg.mode,
@@ -883,9 +1079,10 @@ impl AgentLoop {
         } else {
             None
         };
-        let mut edited_history_override: Option<Vec<crate::session::ChatMessage>> = None;
+        let mut edited_history_override: Option<Vec<ChatMessage>> = None;
         let mut base_cursor: usize = 0;
         let mut last_context_tokens: usize = 0;
+        let mut anchored_prompt_tokens: Option<(usize, usize)> = None;
         let pricing_opt =
             lookup_model_pricing(&self.config.provider.name, &self.config.provider.model);
 
@@ -944,6 +1141,8 @@ impl AgentLoop {
                     final_context_tokens: last_context_tokens,
                     auto_refine_passes,
                     auto_refine_events,
+                    goal_rounds_executed,
+                    goal_status: self.current_goal_status(),
                 });
             }
             if self.is_externally_aborted() {
@@ -1052,6 +1251,7 @@ impl AgentLoop {
                         note.push(')');
                         working_edit_note = Some(note);
                         edited_history_override = Some(next_hist.clone());
+                        anchored_prompt_tokens = None;
                         next_hist
                     }
                     ContextEditOutcome::Malformed(err_msg) => {
@@ -1084,7 +1284,8 @@ impl AgentLoop {
             let specs = snapshot.active_specs(use_progressive_tools);
             let tool_schema_tokens = ToolStepSnapshot::estimate_schema_tokens(&specs);
 
-            // FreeHand per-turn trailing resource/cache/cost/tape meter (emitted from turn 2+ at tail)
+            // Calm operational telemetry meter at tail (NEVER emit % / ctx_win / max_turns
+            // denominators that induce model context anxiety or premature stopping).
             let tail_meter: Option<String> = if self.config.loop_cfg.emit_resource_meter
                 && (turn > 1 || working_edit_note.is_some())
             {
@@ -1093,15 +1294,6 @@ impl AgentLoop {
                     lines.push(n);
                 }
                 if turn > 1 {
-                    let ctx_win = pricing_opt
-                        .map(|p| p.context_window)
-                        .unwrap_or(self.context_mgr.token_budget());
-                    let pct = last_context_tokens
-                        .saturating_mul(100)
-                        .checked_div(ctx_win)
-                        .unwrap_or(0);
-                    let total_in = total_usage.effective_prompt_tokens();
-                    let cache_pct = total_usage.cache_hit_pct();
                     let cost_seg = if pricing_opt.is_some() || total_usage.estimated_cost_usd > 0.0
                     {
                         format!(" | ${:.3}", total_usage.estimated_cost_usd)
@@ -1115,10 +1307,7 @@ impl AgentLoop {
                         String::new()
                     };
                     lines.push(format!(
-                        "[harness] turn {turn}/{max_turns} | ctx ~{last_context_tokens}/{ctx_win} ({pct}%) | in {total_in} (cached {}, {cache_pct}%) out {}{cost_seg} | {:.1}s | tape {} | tier={effective_tier}{disc_seg}",
-                        total_usage.cache_read_tokens,
-                        total_usage.output_tokens,
-                        run_started.elapsed().as_secs_f64(),
+                        "[harness] step {turn} | tape {}{cost_seg} | tier={effective_tier}{disc_seg}",
                         live_drops.len()
                     ));
                 }
@@ -1131,17 +1320,44 @@ impl AgentLoop {
                 None
             };
 
-            let mut ctx_res = self.context_mgr.build_context_full(
+            let tail_notes: Vec<String> = tail_meter.iter().cloned().collect();
+            let anchor =
+                anchored_prompt_tokens.map(|(prompt_tokens, history_len)| AnchoredTokenHint {
+                    prompt_tokens,
+                    history_len,
+                });
+            let est_before = history
+                .iter()
+                .map(ContextManager::estimate_message_tokens)
+                .sum::<usize>()
+                .saturating_add(tool_schema_tokens);
+            let before_tokens = last_context_tokens
+                .max(est_before)
+                .max(anchor.map_or(0, |a| a.prompt_tokens));
+
+            let mut ctx_res = self.context_mgr.build_context_with_anchor(
                 &history,
                 digest.as_deref(),
                 &live_drops,
-                tool_schema_tokens,
-                tail_meter.as_deref(),
                 false,
+                &tail_notes,
+                anchor,
             );
             last_context_tokens = ctx_res.estimated_tokens;
             if ctx_res.compacted {
                 any_compacted = true;
+                if let Some(new_base) =
+                    self.persist_compaction_result(&ctx_res, &live_drops, before_tokens)?
+                {
+                    base_cursor = new_base.len();
+                    history = new_base;
+                    edited_history_override = None;
+                    anchored_prompt_tokens = None;
+                    last_context_tokens = ctx_res.estimated_tokens;
+                    if let Some(ref mut wc) = working_ctx {
+                        let _ = wc.save_snapshot(&history, false);
+                    }
+                }
                 // Mode 2A: Synthesize rich, non-redundant compaction memory via
                 // `ContinualHarness::distill_verified_lesson` + cooldown outside `StablePrefix`.
                 if self.config.loop_cfg.enable_continual_refine
@@ -1257,7 +1473,11 @@ impl AgentLoop {
                             StreamEvent::TurnStart { .. }
                             | StreamEvent::ToolStart { .. }
                             | StreamEvent::ToolEnd { .. }
-                            | StreamEvent::AutoRefine { .. } => "",
+                            | StreamEvent::AutoRefine { .. }
+                            | StreamEvent::SubagentProgress { .. }
+                            | StreamEvent::GoalProgress { .. }
+                            | StreamEvent::Compaction { .. }
+                            | StreamEvent::SwarmUpdate { .. } => "",
                         };
                         if piece.is_empty() {
                             return;
@@ -1332,17 +1552,19 @@ impl AgentLoop {
                                 None
                             };
                             base_cursor = base_history_len;
+                            anchored_prompt_tokens = None;
                             let rb_note = format!(
                                 "[harness] working_context.json edit rejected by provider ({}); rolled back to last good snapshot.",
                                 err_s.chars().take(240).collect::<String>()
                             );
-                            ctx_res = self.context_mgr.build_context_full(
+                            let rb_notes = vec![rb_note];
+                            ctx_res = self.context_mgr.build_context_with_anchor(
                                 &history,
                                 digest.as_deref(),
                                 &live_drops,
-                                tool_schema_tokens,
-                                Some(&rb_note),
                                 false,
+                                &rb_notes,
+                                None,
                             );
                             continue;
                         }
@@ -1350,14 +1572,31 @@ impl AgentLoop {
                             overflow_retried = true;
                             overflow_recoveries += 1;
                             any_compacted = true;
-                            ctx_res = self.context_mgr.build_context_full(
+                            let ov_before = last_context_tokens.max(before_tokens);
+                            ctx_res = self.context_mgr.build_context_with_anchor(
                                 &history,
                                 digest.as_deref(),
                                 &live_drops,
-                                tool_schema_tokens,
-                                tail_meter.as_deref(),
                                 true,
+                                &tail_notes,
+                                anchor,
                             );
+                            if ctx_res.compacted
+                                && let Some(new_base) = self.persist_compaction_result(
+                                    &ctx_res,
+                                    &live_drops,
+                                    ov_before,
+                                )?
+                            {
+                                base_cursor = new_base.len();
+                                history = new_base;
+                                edited_history_override = None;
+                                anchored_prompt_tokens = None;
+                                last_context_tokens = ctx_res.estimated_tokens;
+                                if let Some(ref mut wc) = working_ctx {
+                                    let _ = wc.save_snapshot(&history, false);
+                                }
+                            }
                             continue;
                         }
                         return Err(err);
@@ -1369,6 +1608,7 @@ impl AgentLoop {
             let prompt_toks = resp.usage.effective_prompt_tokens();
             if prompt_toks > 0 {
                 last_context_tokens = prompt_toks as usize;
+                anchored_prompt_tokens = Some((prompt_toks as usize, history.len()));
             }
             if let Some(ref mut ct) = call_trace {
                 let _ = ct.record_request_with_tools(
@@ -1426,8 +1666,16 @@ impl AgentLoop {
                 }
             }
 
-            // Anti-defeatism check when an active goal is present and model stalls with no tool calls
-            if active_goal.is_some()
+            // Legacy anti-defeatism check when only a string `active_goal` (no active durable
+            // `GoalStore`) is present and model stalls with no tool calls.
+            let has_active_goal_store = self.goal_store.as_ref().is_some_and(|gs| {
+                gs.read()
+                    .ok()
+                    .and_then(|g| g.current().map(|r| r.status == GoalStatus::Active))
+                    .unwrap_or(false)
+            });
+            if !has_active_goal_store
+                && active_goal.is_some()
                 && self.config.loop_cfg.anti_defeatism_goal_mode
                 && resp.tool_calls.is_empty()
                 && DEFEATIST_RE.is_match(&resp.content)
@@ -1533,15 +1781,7 @@ impl AgentLoop {
             if !limited_calls.is_empty() {
                 if let Some(ui) = &self.stream_sink {
                     for c in &limited_calls {
-                        let raw_args = c.arguments.to_string();
-                        let args_preview = if raw_args == "{}" || raw_args == "null" {
-                            String::new()
-                        } else if raw_args.chars().count() > 80 {
-                            let trunc: String = raw_args.chars().take(77).collect();
-                            format!("{trunc}...")
-                        } else {
-                            raw_args
-                        };
+                        let args_preview = format_tool_args_preview(&c.name, &c.arguments);
                         ui(StreamEvent::ToolStart {
                             call_id: c.call_id.clone(),
                             name: c.name.clone(),
@@ -1748,6 +1988,7 @@ impl AgentLoop {
                             s.append_compaction_checkpoint(&merged_summary, &uids)?;
                             any_compacted = true;
                             edited_history_override = None;
+                            anchored_prompt_tokens = None;
                             base_cursor = 0;
                         }
                     }
@@ -1767,6 +2008,8 @@ impl AgentLoop {
                         final_context_tokens: last_context_tokens,
                         auto_refine_passes,
                         auto_refine_events,
+                        goal_rounds_executed,
+                        goal_status: self.current_goal_status(),
                     });
                 }
                 continue;
@@ -1789,6 +2032,124 @@ impl AgentLoop {
             let within_cost_budget = !(self.config.loop_cfg.max_cost_usd.is_finite()
                 && self.config.loop_cfg.max_cost_usd > 0.0
                 && total_usage.estimated_cost_usd >= self.config.loop_cfg.max_cost_usd);
+
+            // Durable `/goal` Continuation Driver: keeps autonomous runs driving forward across
+            // premature pauses until `goal(complete)` / `goal(block)` is called, `max_rounds` is
+            // reached, or `goal_stall_limit` consecutive zero-progress rounds occur.
+            if let Some(ref gs) = self.goal_store
+                && !self.is_externally_aborted()
+                && within_cost_budget
+                && turn < max_turns
+            {
+                let active_meta = gs.read().ok().and_then(|g| {
+                    g.current()
+                        .filter(|r| r.status == GoalStatus::Active)
+                        .map(|r| (r.max_rounds, g.render_goal_brief()))
+                });
+                if let Some((goal_max_rounds, goal_brief)) = active_meta {
+                    let activity_digest =
+                        compute_round_activity_digest(&all_tool_results[round_tool_start_idx..]);
+                    round_tool_start_idx = all_tool_results.len();
+                    let (rounds_used, stall_count) = {
+                        let mut g = gs
+                            .write()
+                            .map_err(|_| ArahError::Runtime("goal store lock poisoned".into()))?;
+                        g.record_round_activity(&activity_digest)?
+                    };
+                    goal_rounds_executed += 1;
+                    let stall_limit = self.config.loop_cfg.goal_stall_limit.clamp(1, 10);
+
+                    if rounds_used >= goal_max_rounds {
+                        if let Some(ui) = &self.stream_sink {
+                            ui(StreamEvent::GoalProgress {
+                                round: rounds_used,
+                                max_rounds: goal_max_rounds,
+                                status: "max_rounds".to_string(),
+                                summary: format!(
+                                    "Goal reached max rounds ({rounds_used}/{goal_max_rounds}) without explicit completion."
+                                ),
+                            });
+                        }
+                    } else if stall_count >= stall_limit {
+                        if let Some(ui) = &self.stream_sink {
+                            ui(StreamEvent::GoalProgress {
+                                round: rounds_used,
+                                max_rounds: goal_max_rounds,
+                                status: "stalled".to_string(),
+                                summary: format!(
+                                    "Goal stopped after {stall_count} consecutive zero-progress round(s) (limit {stall_limit})."
+                                ),
+                            });
+                        }
+                    } else {
+                        let eff_cap = self.context_mgr.effective_compact_cap();
+                        let goal_compact_trigger = ((eff_cap as f64) * 0.65) as usize;
+                        if last_context_tokens > goal_compact_trigger {
+                            let cur_base = {
+                                let s = self.session.read().map_err(|_| {
+                                    ArahError::Runtime("session lock poisoned".into())
+                                })?;
+                                s.derive_model_messages(None)?
+                            };
+                            let before_goal_comp = last_context_tokens;
+                            let comp_res = self.context_mgr.build_context_with_anchor(
+                                &cur_base,
+                                None,
+                                &live_drops,
+                                true,
+                                &[],
+                                None,
+                            );
+                            if comp_res.compacted
+                                && let Some(new_base) = self.persist_compaction_result(
+                                    &comp_res,
+                                    &live_drops,
+                                    before_goal_comp,
+                                )?
+                            {
+                                any_compacted = true;
+                                base_cursor = new_base.len();
+                                edited_history_override = None;
+                                anchored_prompt_tokens = None;
+                                last_context_tokens = comp_res.estimated_tokens;
+                                if let Some(ref mut wc) = working_ctx {
+                                    let _ = wc.save_snapshot(&new_base, false);
+                                }
+                            }
+                        }
+
+                        if let Some(ui) = &self.stream_sink {
+                            ui(StreamEvent::GoalProgress {
+                                round: rounds_used,
+                                max_rounds: goal_max_rounds,
+                                status: "continuing".to_string(),
+                                summary: format!(
+                                    "Goal round {rounds_used}/{goal_max_rounds} continuing autonomously."
+                                ),
+                            });
+                        }
+
+                        let brief_section =
+                            goal_brief.map(|b| format!("\n\n{b}")).unwrap_or_default();
+                        let continuation_msg = format!(
+                            "<goal_round round=\"{rounds_used}\" max_rounds=\"{goal_max_rounds}\">\nGoal round {rounds_used}/{goal_max_rounds} is active. Do NOT pause, ask permission, shrink scope, or stop due to context length (compaction is automatic). Verify actual workspace state, execute the next concrete step toward the full objective, and call `goal(action=\"complete\", summary=...)` ONLY after direct evidence confirms every requirement is satisfied (or `goal(action=\"block\", reason=...)` if genuinely blocked).{brief_section}\n</goal_round>"
+                        );
+                        let mut s = self
+                            .session
+                            .write()
+                            .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                        s.append(
+                            "message",
+                            "user",
+                            continuation_msg,
+                            None,
+                            goal_round_internal_meta(),
+                        )?;
+                        continue;
+                    }
+                }
+            }
+
             if self.config.loop_cfg.auto_refine_turn_verification && !self.is_externally_aborted() {
                 let max_passes = self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6);
                 if !within_cost_budget {
@@ -2260,6 +2621,31 @@ impl AgentLoop {
                 continue;
             }
 
+            if let Some(ref gs) = self.goal_store
+                && let Some(ui) = &self.stream_sink
+                && let Ok(g) = gs.read()
+                && let Some(rec) = g.current()
+                && matches!(rec.status, GoalStatus::Completed | GoalStatus::Blocked)
+            {
+                let summary = match rec.status {
+                    GoalStatus::Completed => rec
+                        .completion_summary
+                        .clone()
+                        .unwrap_or_else(|| "Goal completed.".to_string()),
+                    GoalStatus::Blocked => rec
+                        .blocker_reason
+                        .clone()
+                        .unwrap_or_else(|| "Goal blocked.".to_string()),
+                    _ => String::new(),
+                };
+                ui(StreamEvent::GoalProgress {
+                    round: rec.rounds_used,
+                    max_rounds: rec.max_rounds,
+                    status: rec.status.as_str().to_string(),
+                    summary,
+                });
+            }
+
             return Ok(LoopTurnOutcome {
                 final_response: strip_auto_refine_ok_marker(&final_response),
                 turns_executed: turn,
@@ -2273,6 +2659,8 @@ impl AgentLoop {
                 final_context_tokens: last_context_tokens,
                 auto_refine_passes,
                 auto_refine_events,
+                goal_rounds_executed,
+                goal_status: self.current_goal_status(),
             });
         }
 
@@ -2322,6 +2710,8 @@ impl AgentLoop {
             final_context_tokens: last_context_tokens,
             auto_refine_passes,
             auto_refine_events,
+            goal_rounds_executed,
+            goal_status: self.current_goal_status(),
         })
     }
 }

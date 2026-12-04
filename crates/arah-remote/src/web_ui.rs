@@ -70,6 +70,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
           <span class="thread-sub mono" id="active-thread-id"></span>
         </div>
         <div class="canvas-controls">
+          <span class="pill mono goal-pill" id="goal-progress-pill" hidden></span>
           <button id="toggle-outputs-btn" class="btn sm" type="button" aria-pressed="false" title="Toggle all tool and verifier outputs (Ctrl+O)">Expand outputs (Ctrl+O)</button>
           <button id="refresh-all-btn" class="btn sm" type="button">Sync</button>
         </div>
@@ -289,6 +290,18 @@ body {
 .pill.ok { color: var(--ok); border-color: var(--border-strong); }
 .pill.warn { color: var(--warn); }
 .pill.err { color: var(--err); }
+.pill.accent { color: var(--accent); border-color: var(--user-border); }
+.pill.goal-pill {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill.goal-pill[hidden] { display: none; }
+.pill.goal-pill.accent {
+  color: var(--accent);
+  border-color: var(--user-border);
+}
 
 .meta-text { font-size: var(--text-sm); color: var(--muted); }
 
@@ -732,7 +745,121 @@ kbd {
 .tool-details .t-ok { color: var(--ok); }
 .tool-details .t-err { color: var(--err); }
 .tool-details .t-run { color: var(--accent); }
+.tool-details .t-warn { color: var(--warn); }
 .tool-details .t-refine { color: var(--accent); font-weight: 600; }
+
+.subagent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 6px 0;
+}
+.subagent-list[hidden] { display: none; }
+.subagent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  font-size: var(--text-xs);
+}
+.subagent-main, .subagent-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.subagent-role {
+  font-weight: 600;
+  color: var(--fg);
+}
+.subagent-meta {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 36ch;
+}
+.subagent-state { color: var(--dim); }
+.subagent-dur { color: var(--muted); }
+.subagent-row .t-ok { color: var(--ok); }
+.subagent-row .t-err { color: var(--err); }
+.subagent-row .t-run { color: var(--accent); }
+.subagent-row .t-warn { color: var(--warn); }
+.subagent-guard-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.subagent-guard-badge[hidden] { display: none; }
+
+.stream-divider {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+  padding: 5px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.stream-divider.in-timeline {
+  max-width: 74ch;
+  margin: 0 auto 12px;
+  padding: 6px 11px;
+  border-radius: var(--radius);
+}
+.stream-divider-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.stream-divider-sub {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  color: var(--dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.stream-divider details { margin: 0; }
+.stream-divider summary {
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.stream-divider.goal {
+  border-style: solid;
+  border-color: var(--border);
+  background: var(--rail-bg);
+}
+.stream-divider.goal.ok { border-color: var(--ok); }
+.stream-divider.goal.warn { border-color: var(--warn); }
+.stream-divider.goal.err { border-color: var(--err); }
+.stream-divider .d-ok { color: var(--ok); }
+.stream-divider .d-warn { color: var(--warn); }
+.stream-divider .d-err { color: var(--err); }
+.stream-divider .d-accent { color: var(--accent); }
 
 .msg.streaming .stream-body::after {
   content: "▍";
@@ -910,6 +1037,131 @@ kbd {
   border-top: 1px solid var(--border);
 }
 .insp-row:first-of-type { border-top: none; }
+
+.swarm-goal {
+  font-size: var(--text-sm);
+  color: var(--fg);
+  margin: 4px 0 6px;
+  word-break: break-word;
+}
+.swarm-header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+.swarm-workers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.swarm-worker-card {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swarm-worker-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.swarm-worker-name {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--fg);
+  word-break: break-word;
+}
+.swarm-worker-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.swarm-worker-stats {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.swarm-diff-box {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--code-bg);
+  padding: 8px 10px;
+}
+.swarm-board-wrap {
+  margin-top: 10px;
+}
+.swarm-board-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.swarm-board-entry {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.swarm-board-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+}
+.swarm-board-author {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--fg);
+}
+.swarm-board-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.swarm-mention {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--accent);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+.swarm-board-body {
+  font-size: var(--text-sm);
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.swarm-post-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+}
+.swarm-post-form .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 .code-pre {
   margin: 6px 0 0;
@@ -1377,11 +1629,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['/verify', 'Inspect proofs, guards, and Lean 4 status'],
     ['/diff', 'Refresh workspace git diff in right inspector'],
     ['/gates', 'Focus pending SQLite WAL Decision Gates'],
-    ['/agents', 'Inspect live managed multi-harness agents'],
+    ['/agents', 'Inspect live managed multi-harness agents and swarm'],
+    ['/swarm', 'Inspect live swarm board, workers, diffs & merges'],
     ['/expand', 'Toggle all tool and verifier outputs (Ctrl+O)'],
     ['/auto-refine', 'Configure or check auto-refine [on|off|status]'],
     ['/doctor', 'Run full environment health check'],
-    ['/byos', 'Inspect Antigravity, Codex, Kimi, Claude CLIs'],
+    ['/byos', 'Inspect Antigravity, Codex, Kimi, Claude, OpenCode CLIs'],
     ['/help', 'Show available slash commands and shortcuts'],
     ['/clear', 'Clear timeline viewport (idle only)'],
     ['/new', 'Create and switch to a fresh JSONL session (idle only)'],
@@ -1391,6 +1644,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['doctor', '{}', 'Full environment, Lean 4 & venv health check'],
     ['status', '{}', 'Daemon status, profile & pending gates'],
     ['agent.list', '{}', 'List managed multi-harness agent sessions'],
+    ['swarm.status', '{}', 'Inspect active swarm goal, budget & workers'],
+    ['swarm.board', '{"limit":100}', 'Read typed stigmergic swarm board entries'],
+    ['swarm.diff', '{"worker":""}', 'Inspect worker worktree unified diff'],
+    ['swarm.post', '{"body":"","mentions":[],"kind":"post"}', 'Post note or @mention to swarm board'],
+    ['swarm.merge', '{"worker":""}', 'Merge verified worker worktree into workspace'],
+    ['swarm.stop', '{}', 'Stop active swarm run'],
+    ['goal.status', '{}', 'Inspect durable workspace goal state'],
     ['refine.status', '{}', 'Inspect auto-refine config, passes & verifiers'],
     ['refine.list', '{"limit":20}', 'List continual auto-refine revisions and diffs'],
     ['refine.rollback', '{"revision_id":""}', 'Roll back an auto-refine revision by ID'],
@@ -1399,7 +1659,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['list_guards', '{}', 'Locked monotonic security & scientific guards'],
     ['workspace_diff', '{}', 'Unified workspace git diff'],
     ['list_proof_bundles', '{}', 'List sealed arah-pce-v1 proof bundles'],
-    ['byos_status', '{}', 'Passive probe of Antigravity/Codex/Kimi/Claude CLIs'],
+    ['byos_status', '{}', 'Passive probe of Antigravity/Codex/Kimi/Claude/OpenCode CLIs'],
     ['list_models', '{}', 'List available models for current provider'],
     ['list_files', '{"limit":40}', 'List workspace files for @file mentions'],
     ['list_tools', '{}', 'List all registered tools'],
@@ -1422,10 +1682,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     optimisticUserMsg: null,
     optimisticSteers: [],
     autoRefineCards: [],
+    streamNotices: [],
+    goalProgress: null,
     outputsExpanded: false,
     gates: [],
     agents: [],
     agentInspect: null,
+    swarmStatus: null,
+    swarmBoard: [],
+    swarmDiff: null,
+    swarmStopConfirm: false,
+    swarmBusy: false,
+    swarmPostDraft: '',
     guards: [],
     diffText: '',
     proofBundles: [],
@@ -1454,19 +1722,27 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   let activeStreamText = '';
   let activeThinkingText = '';
   let activeTools = []; // { call_id, name, args_preview, ok, elapsed_ms, summary, diff, output_preview, output_full, output_lines, done }
+  let activeSubagents = []; // { subagent_id, role, state, turn, active_tool, elapsed_ms, guard_blocks, ts }
   let activeRefines = []; // normalized auto_refine items emitted during active stream
+  let activeStreamNotices = []; // normalized goal / compaction divider notices emitted during active stream
+  let streamNoticeSeq = 0;
   let activeClient = null;
   let connectingClient = null;
   let lastFocusedBeforePalette = null;
   let streamLeafNodes = null;
   let rpcTabNodes = null;
+  let agentsTabNodes = null;
   let userScrolledAway = false;
   let lastServerEntryId = '';
   let syncInFlight = null;
   let syncInFlightTurnFinished = false;
   let syncPendingOpts = null;
   let lastTurnFinishedSyncAt = 0;
+  let swarmMsgSeq = 0;
   const MAX_AUTO_REFINE_CARDS = 50;
+  const MAX_STREAM_NOTICES = 50;
+  const MAX_SWARM_BOARD_ENTRIES = 200;
+  const MAX_SWARM_WORKERS = 64;
 
   const el = (id) => document.getElementById(id);
   const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
@@ -1494,10 +1770,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       { id: 'act:new', name: 'New Session', desc: 'Create fresh JSONL thread', run: () => createNewSession() },
       { id: 'act:sync', name: 'Sync Workspace', desc: 'Refresh sessions, gates, agents, diffs & proofs', run: () => syncAllData() },
       { id: 'act:gates', name: 'Open Gates Tab', desc: 'Approve or reject pending Decision Gates', run: () => selectTab('gates') },
-      { id: 'act:agents', name: 'Open Agents Tab', desc: 'Inspect live multi-harness agent sessions', run: () => selectTab('agents') },
+      { id: 'act:agents', name: 'Open Agents & Swarm Tab', desc: 'Inspect live swarm board, workers & managed agents', run: () => selectTab('agents') },
+      { id: 'act:swarm', name: 'Refresh Swarm Board', desc: 'Sync swarm status, worker cards & typed board feed', run: () => { selectTab('agents'); syncSwarm(); } },
       { id: 'act:diffs', name: 'Open Diffs Tab', desc: 'Inspect live workspace unified diff', run: () => selectTab('diffs') },
       { id: 'act:proofs', name: 'Open Proofs Tab', desc: 'Audit arah-pce-v1 bundles & monotonic guards', run: () => selectTab('proofs') },
-      { id: 'act:byos', name: 'Open BYOS Subscriptions', desc: 'Antigravity, Codex, Kimi, Claude CLI status', run: () => selectTab('byos') },
+      { id: 'act:byos', name: 'Open BYOS Subscriptions', desc: 'Antigravity, Codex, Kimi, Claude, OpenCode CLI status', run: () => selectTab('byos') },
       { id: 'act:expand', name: s.outputsExpanded ? 'Collapse Tool Outputs' : 'Expand Tool Outputs', desc: 'Toggle all tool and verifier outputs (Ctrl+O)', run: () => toggleOutputsExpanded() },
       { id: 'act:theme', name: 'Toggle Theme', desc: 'Switch between OKLCH Dark and Light', run: () => toggleTheme() },
       ...(s.sessions || []).map((sess) => ({
@@ -1540,6 +1817,108 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function formatLineCount(n) {
     return n === 1 ? '1 line' : `${n} lines`;
+  }
+
+  function formatElapsedMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '0ms';
+    if (n >= 60000) {
+      const totalSecs = Math.floor(n / 1000);
+      const mins = Math.floor(totalSecs / 60);
+      const secs = totalSecs % 60;
+      return `${mins}m ${secs}s`;
+    }
+    if (n >= 1000) {
+      const secs = Math.min(59.9, n / 1000);
+      return `${secs.toFixed(1)}s`;
+    }
+    return `${Math.round(n)}ms`;
+  }
+
+  function formatTokenCount(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '';
+    if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+    return String(Math.round(v));
+  }
+
+  function extractWriteFilePath(diffText, argsPreview) {
+    const diffStr = String(diffText || '');
+    for (const line of diffStr.split('\n')) {
+      if (line.startsWith('+++ ')) {
+        const raw = line.slice(4).trim();
+        if (raw && raw !== '/dev/null') {
+          return raw.startsWith('b/') ? raw.slice(2) : raw;
+        }
+      }
+    }
+    const argsStr = String(argsPreview || '').trim();
+    if (!argsStr) return '';
+    if (argsStr.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(argsStr);
+        if (parsed && typeof parsed.path === 'string' && parsed.path.trim()) {
+          return parsed.path.trim();
+        }
+      } catch (_) {}
+    }
+    const pm = argsStr.match(/(?:^|[\s,{])"?path"?\s*[:=]\s*"?([^",\s}]+)"?/);
+    if (pm && pm[1]) return pm[1];
+    if (!/\s/.test(argsStr) && !argsStr.startsWith('{')) return argsStr;
+    return '';
+  }
+
+  function summarizeWriteFileTool(toolName, opts) {
+    if (String(toolName || '').trim().toLowerCase() !== 'write_file') return '';
+    const src = (opts && typeof opts === 'object') ? opts : {};
+    const candidates = [src.rawContent, src.outputFull, src.outputPreview];
+    for (const raw of candidates) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const p = (typeof obj.path === 'string' && obj.path.trim())
+            ? obj.path.trim()
+            : extractWriteFilePath(obj.diff || src.diff, src.argsPreview);
+          if (typeof obj.lines_before === 'number' && typeof obj.lines_after === 'number') {
+            if (obj.lines_before === 0) {
+              const countTag = obj.lines_after > 0 ? `+${formatLineCount(obj.lines_after)}` : '0 lines';
+              return `created ${p || 'file'} (${countTag})`;
+            }
+            if (typeof obj.diff === 'string' && obj.diff.trim()) {
+              let adds = 0, dels = 0;
+              for (const l of obj.diff.split('\n')) {
+                if (l.startsWith('+') && !l.startsWith('+++')) adds++;
+                else if (l.startsWith('-') && !l.startsWith('---')) dels++;
+              }
+              return `updated ${p || 'file'} (+${adds} -${dels})`;
+            }
+            return `updated ${p || 'file'} (${formatLineCount(obj.lines_after)})`;
+          }
+        }
+      } catch (_) {}
+    }
+    const diffSrc = String(src.diff || src.outputFull || src.outputPreview || '');
+    if (diffSrc.trim()) {
+      let adds = 0, dels = 0, hasDevNull = false, hasZeroOldHunk = false;
+      for (const l of diffSrc.split('\n')) {
+        if (l.startsWith('--- /dev/null')) hasDevNull = true;
+        else if (/^@@ -0,0 \+/.test(l)) hasZeroOldHunk = true;
+        else if (l.startsWith('+') && !l.startsWith('+++')) adds++;
+        else if (l.startsWith('-') && !l.startsWith('---')) dels++;
+      }
+      const p = extractWriteFilePath(diffSrc, src.argsPreview);
+      if ((hasDevNull || hasZeroOldHunk) && dels === 0) {
+        const countTag = adds > 0 ? `+${formatLineCount(adds)}` : '0 lines';
+        return `created ${p || 'file'} (${countTag})`;
+      }
+      if (adds > 0 || dels > 0) {
+        return `updated ${p || 'file'} (+${adds} -${dels})`;
+      }
+    }
+    return '';
   }
 
   function formatMsgTime(tsMs) {
@@ -1735,6 +2114,21 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       return { text: [hdrParts.join(' · '), ...mLines].join('\n'), ok: parsedOk };
     }
 
+    if (
+      String(toolName || '').trim().toLowerCase() === 'write_file' &&
+      typeof obj.path === 'string' &&
+      obj.path.trim() &&
+      typeof obj.lines_before === 'number' &&
+      typeof obj.lines_after === 'number' &&
+      obj.lines_before === 0
+    ) {
+      if (typeof obj.diff === 'string' && obj.diff.trim()) {
+        const hdr = `# ${obj.path.trim()} (new file, ${formatLineCount(obj.lines_after)})\n`;
+        return { text: hdr + obj.diff.replace(/\n$/, ''), ok: parsedOk };
+      }
+      return { text: `Created ${obj.path.trim()} (${formatLineCount(obj.lines_after)})`, ok: parsedOk };
+    }
+
     if (typeof obj.diff === 'string' && obj.diff.trim()) {
       const hdr = (typeof obj.path === 'string' && obj.path) ? `# ${obj.path}\n` : '';
       return { text: hdr + obj.diff.replace(/\n$/, ''), ok: parsedOk };
@@ -1815,7 +2209,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const isOk = !isActive && !isErr && (r.ok === true || stLower === 'passed' || stLower === 'fixed' || stLower === 'converged' || stLower === 'distilled' || stLower === 'ok');
     const cls = 't-label ' + (isErr ? 't-err' : (isOk ? 't-ok' : 't-refine'));
     const rightText = r.elapsed_ms !== null
-      ? `${r.elapsed_ms}ms`
+      ? formatElapsedMs(r.elapsed_ms)
       : (isActive ? stLower : formatMsgTime(r.ts));
     return { leftText: parts.join(' · '), cls, rightText };
   }
@@ -1878,24 +2272,502 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     return wrap;
   }
 
+  function normalizeSubagentProgress(p, fallbackId) {
+    const src = (p && typeof p === 'object') ? p : {};
+    const subagentId = String(src.subagent_id || src.id || src.role || fallbackId || 'subagent').trim();
+    const role = String(src.role || src.name || 'subagent').trim() || 'subagent';
+    const state = String(src.state || src.status || 'running').trim() || 'running';
+    const turn = (typeof src.turn === 'number' && Number.isFinite(src.turn)) ? src.turn : null;
+    const activeTool = typeof src.active_tool === 'string' ? src.active_tool.trim() : '';
+    const elapsedMs = (typeof src.elapsed_ms === 'number' && Number.isFinite(src.elapsed_ms)) ? src.elapsed_ms : 0;
+    const guardBlocks = (typeof src.guard_blocks === 'number' && Number.isFinite(src.guard_blocks) && src.guard_blocks > 0)
+      ? Math.floor(src.guard_blocks)
+      : 0;
+    const ts = typeof src.timestamp_ms === 'number' ? src.timestamp_ms : Date.now();
+    return {
+      subagent_id: subagentId,
+      role,
+      state,
+      turn,
+      active_tool: activeTool,
+      elapsed_ms: elapsedMs,
+      guard_blocks: guardBlocks,
+      ts,
+    };
+  }
+
+  function classifySubagentState(state) {
+    const st = String(state || '').trim().toLowerCase();
+    if (st === 'completed' || st === 'done' || st === 'succeeded' || st === 'finished' || st === 'ok') {
+      return { glyph: '✓', cls: 't-ok' };
+    }
+    if (st === 'failed' || st === 'error' || st === 'cancelled' || st === 'canceled' || st === 'aborted' || st === 'timed_out' || st === 'timeout') {
+      return { glyph: '✗', cls: 't-err' };
+    }
+    if (st === 'blocked' || st === 'waiting' || st === 'paused') {
+      return { glyph: '⊘', cls: 't-warn' };
+    }
+    return { glyph: '⋯', cls: 't-run' };
+  }
+
+  function normalizeGoalProgress(p, tsMs) {
+    const src = (p && typeof p === 'object') ? p : {};
+    const round = (typeof src.round === 'number' && Number.isFinite(src.round)) ? src.round : null;
+    const maxRounds = (typeof src.max_rounds === 'number' && Number.isFinite(src.max_rounds)) ? src.max_rounds : null;
+    const status = String(src.status || '').trim();
+    const summary = String(src.summary || '').trim();
+    const ts = typeof tsMs === 'number' ? tsMs : Date.now();
+    return { round, max_rounds: maxRounds, status, summary, ts };
+  }
+
+  function classifyGoalTone(status) {
+    const st = String(status || '').trim().toLowerCase();
+    if (st === 'achieved' || st === 'completed' || st === 'converged' || st === 'passed' || st === 'done' || st === 'ok' || st === 'succeeded') {
+      return 'ok';
+    }
+    if (st === 'failed' || st === 'error' || st === 'aborted' || st === 'cancelled' || st === 'canceled' || st === 'rejected') {
+      return 'err';
+    }
+    if (st === 'blocked' || st === 'stalled' || st === 'paused' || st === 'retrying' || st === 'max_rounds' || st === 'budget_exceeded' || st === 'stopped') {
+      return 'warn';
+    }
+    return 'accent';
+  }
+
+  function formatGoalLabel(gp) {
+    const roundStr = gp.round !== null
+      ? (gp.max_rounds !== null && gp.max_rounds > 0
+        ? `Goal round ${gp.round}/${gp.max_rounds}`
+        : `Goal round ${gp.round}`)
+      : 'Goal';
+    return gp.status ? `${roundStr} · ${gp.status}` : roundStr;
+  }
+
+  function buildGoalNoticeItem(gp) {
+    streamNoticeSeq += 1;
+    return {
+      key: `goal_${gp.round ?? 'x'}_${gp.status || 'update'}_${streamNoticeSeq}`,
+      kind: 'goal',
+      label: `◆ ${formatGoalLabel(gp)}`,
+      summary: gp.summary || '',
+      preview: '',
+      tone: classifyGoalTone(gp.status),
+      ts: gp.ts || Date.now(),
+    };
+  }
+
+  function buildCompactionNoticeItem(p, tsMs) {
+    const src = (p && typeof p === 'object') ? p : {};
+    const beforeStr = typeof src.before_tokens === 'number' ? formatTokenCount(src.before_tokens) : '';
+    const afterStr = typeof src.after_tokens === 'number' ? formatTokenCount(src.after_tokens) : '';
+    const tokenPart = (beforeStr && afterStr)
+      ? `${beforeStr} → ${afterStr} tokens`
+      : (afterStr ? `${afterStr} tokens` : '');
+    const label = tokenPart ? `◆ Context compacted · ${tokenPart}` : '◆ Context compacted';
+    const preview = typeof src.summary_preview === 'string' ? src.summary_preview.trim() : '';
+    streamNoticeSeq += 1;
+    return {
+      key: `compaction_${streamNoticeSeq}_${tsMs || Date.now()}`,
+      kind: 'compaction',
+      label,
+      summary: '',
+      preview,
+      tone: '',
+      ts: typeof tsMs === 'number' ? tsMs : Date.now(),
+    };
+  }
+
+  function buildStreamDividerEl(item, inTimeline) {
+    const cls = [
+      'stream-divider',
+      item.kind === 'goal' ? 'goal' : 'compaction',
+      item.kind === 'goal' && item.tone && item.tone !== 'accent' ? item.tone : '',
+      inTimeline ? 'in-timeline' : '',
+    ].filter(Boolean).join(' ');
+    const wrap = mk('div', cls);
+    const tsLabel = formatMsgTime(item.ts);
+    const toneCls = item.tone ? 'd-' + item.tone : '';
+    if (item.preview) {
+      const det = document.createElement('details');
+      const sum = document.createElement('summary');
+      sum.appendChild(mk('span', toneCls, item.label));
+      if (tsLabel) sum.appendChild(mk('span', 'mono', tsLabel));
+      det.appendChild(sum);
+      det.appendChild(mk('pre', 'code-pre', item.preview));
+      wrap.appendChild(det);
+    } else {
+      const row = mk('div', 'stream-divider-row');
+      row.appendChild(mk('span', toneCls, item.label));
+      if (tsLabel) row.appendChild(mk('span', 'mono', tsLabel));
+      wrap.appendChild(row);
+      if (item.summary) {
+        wrap.appendChild(mk('div', 'stream-divider-sub', item.summary));
+      }
+    }
+    return wrap;
+  }
+
   // =========================================================================
-  // 2b. Zero-innerHTML Safe Markdown & Per-File Diff Renderers
+  // 2a-swarm. Stigmergic Swarm Normalization & Bounded Ring Buffer Helpers
   // =========================================================================
-  function appendInlineMarkdown(parent, text) {
-    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  const SWARM_BOARD_KINDS = new Set([
+    'goal',
+    'assignment',
+    'post',
+    'status',
+    'artifact',
+    'verification_receipt',
+    'decision',
+    'escalation',
+  ]);
+
+  function normalizeSwarmIsolation(raw) {
+    const val = String(raw || '').trim().toLowerCase();
+    if (!val) return '';
+    if (val === 'git_worktree' || val === 'worktree' || val === 'worktrees') return 'worktrees';
+    if (
+      val === 'shared_workspace_with_leases' ||
+      val === 'leases' ||
+      val === 'shared_leases' ||
+      val === 'shared'
+    ) {
+      return 'leases';
+    }
+    return val;
+  }
+
+  function normalizeSwarmWorker(raw, fallbackIdx) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const name = String(
+      src.name || src.worker || src.worker_name || src.id || ('worker-' + (fallbackIdx + 1))
+    ).trim();
+    const role = String(src.role || 'author').trim().toLowerCase() || 'author';
+    const status = String(src.status || src.dag_status || src.state || 'running').trim().toLowerCase() || 'running';
+    const isolation = normalizeSwarmIsolation(src.isolation || src.isolation_mode || '');
+    let filesChanged = 0;
+    if (typeof src.files_changed === 'number' && Number.isFinite(src.files_changed) && src.files_changed >= 0) {
+      filesChanged = Math.floor(src.files_changed);
+    } else if (Array.isArray(src.files_changed)) {
+      filesChanged = src.files_changed.length;
+    } else if (Array.isArray(src.changed_files)) {
+      filesChanged = src.changed_files.length;
+    } else if (typeof src.changed_files_count === 'number' && Number.isFinite(src.changed_files_count) && src.changed_files_count >= 0) {
+      filesChanged = Math.floor(src.changed_files_count);
+    }
+    const rawGuards = src.guard_blocks ?? src.guard_block_count ?? 0;
+    const guardBlocks = (typeof rawGuards === 'number' && Number.isFinite(rawGuards) && rawGuards > 0)
+      ? Math.floor(rawGuards)
+      : 0;
+    const verified = src.verified === true;
+    const merged = src.merged === true;
+    return {
+      name,
+      role,
+      status,
+      isolation,
+      files_changed: filesChanged,
+      guard_blocks: guardBlocks,
+      verified,
+      merged,
+      branch_name: String(src.branch_name || '').trim(),
+      task_id: String(src.task_id || '').trim(),
+      verification_summary: String(src.verification_summary || '').trim(),
+    };
+  }
+
+  function normalizeSwarmStatus(raw, prevStatus) {
+    if (!raw || typeof raw !== 'object') return prevStatus || null;
+    const src = (raw.swarm && typeof raw.swarm === 'object') ? raw.swarm : raw;
+    const prev = (prevStatus && typeof prevStatus === 'object') ? prevStatus : null;
+    const hasIdentity = Boolean(
+      src.swarm_id ||
+      src.goal ||
+      src.status ||
+      Array.isArray(src.workers) ||
+      (src.worker && typeof src.worker === 'object')
+    );
+    if (!hasIdentity && src.active === false) {
+      return null;
+    }
+    if (!hasIdentity && !prev) {
+      return null;
+    }
+    const swarmId = String(src.swarm_id ?? (prev ? prev.swarm_id : '')).trim();
+    const goal = String(src.goal ?? (prev ? prev.goal : '')).trim();
+    const rawStatus = String(src.status ?? (prev ? prev.status : '')).trim().toLowerCase();
+    const status = rawStatus || (src.active === false ? 'stopped' : 'active');
+    const active = typeof src.active === 'boolean'
+      ? src.active
+      : (status === 'active' || status === 'running');
+    const iso = normalizeSwarmIsolation(src.isolation ?? src.isolation_mode ?? (prev ? prev.isolation : '')) || 'leases';
+    const rawSpent = src.spent_cost_usd ?? src.budget_spent_usd ?? src.cost_spent_usd ?? (prev ? prev.spent_cost_usd : 0);
+    const rawCap = src.max_cost_usd ?? src.budget_cap_usd ?? src.cost_cap_usd ?? (prev ? prev.max_cost_usd : 0);
+    const spentCost = (typeof rawSpent === 'number' && Number.isFinite(rawSpent) && rawSpent >= 0) ? rawSpent : 0;
+    const maxCost = (typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap >= 0) ? rawCap : 0;
+
+    let workers = Array.isArray(prev && prev.workers) ? prev.workers.slice() : [];
+    if (Array.isArray(src.workers)) {
+      workers = src.workers
+        .slice(0, MAX_SWARM_WORKERS)
+        .map((w, idx) => normalizeSwarmWorker(w, idx));
+    } else if (src.worker && typeof src.worker === 'object') {
+      const nextW = normalizeSwarmWorker(src.worker, workers.length);
+      const idx = workers.findIndex((w) => w.name === nextW.name);
+      if (idx >= 0) {
+        workers[idx] = { ...workers[idx], ...nextW };
+      } else {
+        workers.push(nextW);
+        if (workers.length > MAX_SWARM_WORKERS) {
+          workers = workers.slice(-MAX_SWARM_WORKERS);
+        }
+      }
+    }
+    return {
+      active,
+      swarm_id: swarmId,
+      goal,
+      status,
+      isolation: iso,
+      spent_cost_usd: spentCost,
+      max_cost_usd: maxCost,
+      stopped_by_user: Boolean(src.stopped_by_user ?? (prev ? prev.stopped_by_user : false)),
+      workers,
+    };
+  }
+
+  function extractSwarmMentions(text) {
+    const out = [];
+    const seen = new Set();
+    const re = /(?:^|[\s,(])@([a-zA-Z0-9._-]+)/g;
+    const src = String(text || '');
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const name = m[1].trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
+  function normalizeSwarmBoardEntry(raw, fallbackSeq) {
+    const wrapped = (raw && typeof raw === 'object') ? raw : {};
+    const src = (wrapped.entry && typeof wrapped.entry === 'object')
+      ? wrapped.entry
+      : ((wrapped.message && typeof wrapped.message === 'object') ? wrapped.message : wrapped);
+    const rawKind = String(src.kind || src.entry_kind || src.type || 'post').trim().toLowerCase();
+    const kind = SWARM_BOARD_KINDS.has(rawKind) ? rawKind : (rawKind || 'post');
+    const author = String(src.author || src.sender || src.from || 'swarm').trim() || 'swarm';
+    const body = String(src.body ?? src.text ?? src.content ?? src.message ?? '');
+    const rawMentions = Array.isArray(src.mentions) ? src.mentions : null;
+    const mentions = rawMentions
+      ? rawMentions
+          .map((m) => String(m || '').trim().replace(/^@+/, ''))
+          .filter(Boolean)
+      : extractSwarmMentions(body);
+    const seq = (typeof src.seq === 'number' && Number.isFinite(src.seq)) ? src.seq : null;
+    const rawTs = src.timestamp_ms ?? src.created_at_ms ?? src.ts ?? wrapped.timestamp_ms;
+    const ts = (typeof rawTs === 'number' && Number.isFinite(rawTs)) ? rawTs : Date.now();
+    const id = String(
+      src.id ||
+      (seq !== null ? ('seq_' + seq) : ('msg_' + fallbackSeq + '_' + ts))
+    );
+    return {
+      id,
+      seq,
+      kind,
+      author,
+      mentions,
+      body,
+      timestamp_ms: ts,
+    };
+  }
+
+  function appendSwarmBoardEntries(existing, incoming) {
+    const base = Array.isArray(existing) ? existing.slice() : [];
+    const byId = new Map();
+    for (let i = 0; i < base.length; i++) {
+      byId.set(base[i].id, i);
+    }
+    for (const entry of (Array.isArray(incoming) ? incoming : [])) {
+      if (!entry || !entry.id) continue;
+      if (byId.has(entry.id)) {
+        base[byId.get(entry.id)] = entry;
+      } else {
+        byId.set(entry.id, base.length);
+        base.push(entry);
+      }
+    }
+    return base.length > MAX_SWARM_BOARD_ENTRIES
+      ? base.slice(-MAX_SWARM_BOARD_ENTRIES)
+      : base;
+  }
+
+  function formatSwarmBudget(spent, cap) {
+    const sNum = (typeof spent === 'number' && Number.isFinite(spent) && spent >= 0) ? spent : 0;
+    const cNum = (typeof cap === 'number' && Number.isFinite(cap) && cap >= 0) ? cap : 0;
+    const sStr = '$' + sNum.toFixed(2);
+    if (cNum > 0) {
+      return `${sStr} / $${cNum.toFixed(2)} USD`;
+    }
+    return `${sStr} / unlimited USD`;
+  }
+
+  function classifySwarmStatusPill(status) {
+    const st = String(status || '').trim().toLowerCase();
+    if (st === 'active' || st === 'running' || st === 'done' || st === 'completed') return 'ok';
+    if (st === 'finished_unverified' || st === 'pending' || st === 'ready' || st === 'paused') return 'warn';
+    if (st === 'stopped' || st === 'failed' || st === 'circuit_broken' || st === 'error') return 'err';
+    return '';
+  }
+
+  function classifySwarmBoardKindPill(kind) {
+    const k = String(kind || '').trim().toLowerCase();
+    if (k === 'verification_receipt' || k === 'decision') return 'ok';
+    if (k === 'escalation') return 'err';
+    if (k === 'goal' || k === 'assignment') return 'accent';
+    if (k === 'artifact' || k === 'status') return 'warn';
+    return '';
+  }
+
+  // =========================================================================
+  // 2b. Safe DOM Markdown & Per-File Diff Renderers
+  // =========================================================================
+  function parseTableCells(row) {
+    const s = String(row || '').trim();
+    if (!s) return [];
+    const cells = [];
+    let i = s.startsWith('|') ? 1 : 0;
+    let cur = '';
+    let codeTicks = 0;
+    let endedWithPipe = false;
+
+    while (i < s.length) {
+      const ch = s[i];
+      if (codeTicks > 0) {
+        if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+          cur += '|';
+          i += 2;
+          endedWithPipe = false;
+          continue;
+        }
+        if (ch === '`') {
+          let ticks = 0;
+          while (i + ticks < s.length && s[i + ticks] === '`') ticks++;
+          cur += s.slice(i, i + ticks);
+          i += ticks;
+          if (ticks === codeTicks) codeTicks = 0;
+          endedWithPipe = false;
+          continue;
+        }
+        cur += ch;
+        i++;
+        endedWithPipe = false;
+        continue;
+      }
+
+      if (ch === '\\' && i + 1 < s.length) {
+        const next = s[i + 1];
+        cur += next === '|' ? '|' : (ch + next);
+        i += 2;
+        endedWithPipe = false;
+        continue;
+      }
+
+      if (ch === '`') {
+        let ticks = 0;
+        while (i + ticks < s.length && s[i + ticks] === '`') ticks++;
+        let j = i + ticks;
+        let hasClose = false;
+        while (j < s.length) {
+          if (s[j] === '`') {
+            let ct = 0;
+            while (j + ct < s.length && s[j + ct] === '`') ct++;
+            if (ct === ticks) {
+              hasClose = true;
+              break;
+            }
+            j += ct;
+            continue;
+          }
+          j++;
+        }
+        cur += s.slice(i, i + ticks);
+        i += ticks;
+        if (hasClose) codeTicks = ticks;
+        endedWithPipe = false;
+        continue;
+      }
+
+      if (ch === '|') {
+        cells.push(cur.trim());
+        cur = '';
+        endedWithPipe = true;
+        i++;
+        continue;
+      }
+
+      cur += ch;
+      endedWithPipe = false;
+      i++;
+    }
+
+    if (!endedWithPipe || cur.trim().length > 0) {
+      cells.push(cur.trim());
+    }
+    return cells;
+  }
+
+  function isTableSeparatorRow(line) {
+    const t = String(line || '').trim();
+    if (!t || !t.includes('|')) return false;
+    const cells = parseTableCells(t);
+    return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+  }
+
+  function parseTableAlignments(sepLine) {
+    return parseTableCells(sepLine).map((c) => {
+      const left = c.startsWith(':');
+      const right = c.endsWith(':');
+      if (left && right) return 'center';
+      if (right) return 'right';
+      return 'left';
+    });
+  }
+
+  function appendInlineMarkdown(parent, text, depth = 0) {
+    const src = String(text || '');
+    if (!src) return;
+    if (depth >= 4) {
+      parent.appendChild(document.createTextNode(src));
+      return;
+    }
+    const re = /(``(?:[^`]|`(?!`))+``|`[^`]+`|\*\*(?:[^*]|\*(?!\*))+\*\*|~~(?:[^~]|~(?!~))+~~|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
     let last = 0;
     let m;
-    while ((m = re.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(src.slice(last, m.index)));
       const tok = m[0];
-      if (tok.startsWith('`')) {
+      if (tok.startsWith('``') && tok.endsWith('``') && tok.length > 4) {
+        parent.appendChild(mk('code', '', tok.slice(2, -2).trim()));
+      } else if (tok.startsWith('`')) {
         parent.appendChild(mk('code', '', tok.slice(1, -1)));
       } else if (tok.startsWith('**')) {
-        parent.appendChild(mk('strong', '', tok.slice(2, -2)));
+        const strong = document.createElement('strong');
+        appendInlineMarkdown(strong, tok.slice(2, -2), depth + 1);
+        parent.appendChild(strong);
+      } else if (tok.startsWith('~~')) {
+        const del = document.createElement('del');
+        appendInlineMarkdown(del, tok.slice(2, -2), depth + 1);
+        parent.appendChild(del);
       } else if (tok.startsWith('*')) {
-        parent.appendChild(mk('em', '', tok.slice(1, -1)));
+        const em = document.createElement('em');
+        appendInlineMarkdown(em, tok.slice(1, -1), depth + 1);
+        parent.appendChild(em);
       } else if (tok.startsWith('[')) {
-        const a = mk('a', '', m[2]);
+        const a = mk('a', '');
+        appendInlineMarkdown(a, m[2], depth + 1);
         a.href = m[3];
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
@@ -1903,7 +2775,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       }
       last = re.lastIndex;
     }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+    if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
   }
 
   function renderMarkdownDom(raw) {
@@ -1969,26 +2841,36 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         continue;
       }
 
-      // GFM Pipe table
-      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-        const parseCells = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      // GFM Pipe table (escape & backtick-aware pipe splitting + inline markdown in every cell)
+      if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorRow(lines[i + 1])) {
+        const headerCells = parseTableCells(lines[i]);
+        const aligns = parseTableAlignments(lines[i + 1]);
         const tbl = mk('table', 'md-table');
         const thead = document.createElement('thead');
         const htr = document.createElement('tr');
-        for (const c of parseCells(lines[i])) {
+        for (let ci = 0; ci < headerCells.length; ci++) {
           const th = document.createElement('th');
-          appendInlineMarkdown(th, c);
+          if (aligns[ci] && aligns[ci] !== 'left') th.style.textAlign = aligns[ci];
+          appendInlineMarkdown(th, headerCells[ci]);
           htr.appendChild(th);
         }
         thead.appendChild(htr);
         tbl.appendChild(thead);
         i += 2;
         const tbody = document.createElement('tbody');
-        while (i < lines.length && lines[i].trim().includes('|')) {
+        while (
+          i < lines.length &&
+          lines[i].trim() &&
+          lines[i].trim().includes('|') &&
+          !lines[i].trim().startsWith('```')
+        ) {
+          const rowCells = parseTableCells(lines[i]);
+          const colCount = Math.max(headerCells.length, rowCells.length);
           const tr = document.createElement('tr');
-          for (const c of parseCells(lines[i])) {
+          for (let ci = 0; ci < colCount; ci++) {
             const td = document.createElement('td');
-            appendInlineMarkdown(td, c);
+            if (aligns[ci] && aligns[ci] !== 'left') td.style.textAlign = aligns[ci];
+            appendInlineMarkdown(td, rowCells[ci] || '');
             tr.appendChild(td);
           }
           tbody.appendChild(tr);
@@ -2033,7 +2915,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         !/^[-*+]\s+/.test(lines[i].trim()) &&
         !/^\d+\.\s+/.test(lines[i].trim()) &&
         !lines[i].trim().startsWith('> ') &&
-        !(lines[i].trim().includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
+        !(lines[i].trim().includes('|') && i + 1 < lines.length && isTableSeparatorRow(lines[i + 1]))
       ) {
         pLines.push(lines[i]);
         i++;
@@ -2155,8 +3037,28 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       }
     }
 
+    // 3d-goal. Subtle goal progress pill in session header
+    if (changed(s, prev, ['goalProgress', 'transport'])) {
+      const gPill = el('goal-progress-pill');
+      if (gPill) {
+        const gp = s.goalProgress;
+        if (gp && (gp.round !== null || gp.status)) {
+          const label = formatGoalLabel(gp);
+          const tone = classifyGoalTone(gp.status);
+          gPill.textContent = label;
+          gPill.className = 'pill mono goal-pill' + (tone ? ' ' + tone : '');
+          gPill.title = gp.summary || label;
+          gPill.hidden = false;
+        } else {
+          gPill.textContent = '';
+          gPill.title = '';
+          gPill.hidden = true;
+        }
+      }
+    }
+
     // 3d. Center timeline entries (only rebuilt when entries or active session actually changes!)
-    if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'optimisticUserMsg', 'optimisticSteers', 'autoRefineCards', 'transport'])) {
+    if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'optimisticUserMsg', 'optimisticSteers', 'autoRefineCards', 'streamNotices', 'transport'])) {
       el('refresh-all-btn').disabled = s.transport !== 'connected';
       const activeSess = s.sessions.find((x) => x.session_id === s.activeSessionId);
       el('active-thread-title').textContent = activeSess
@@ -2178,6 +3080,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           unanchoredRefines.push(rc);
         }
       }
+      const noticesByAnchor = new Map();
+      const unanchoredNotices = [];
+      for (const nt of (s.streamNotices || [])) {
+        const aid = nt && nt._afterEntryId ? String(nt._afterEntryId) : '';
+        if (aid && committed.some((e) => String(e.id || '') === aid)) {
+          if (!noticesByAnchor.has(aid)) noticesByAnchor.set(aid, []);
+          noticesByAnchor.get(aid).push(nt);
+        } else {
+          unanchoredNotices.push(nt);
+        }
+      }
       const displayEntries = committed.slice();
       const matchedEntryIds = new Set();
       if (s.optimisticUserMsg && !isOptimisticMatched(committed, s.optimisticUserMsg, matchedEntryIds)) {
@@ -2192,10 +3105,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       el('empty-state').hidden =
         displayEntries.length > 0 ||
         unanchoredRefines.length > 0 ||
+        unanchoredNotices.length > 0 ||
         Boolean(activeStreamText) ||
         Boolean(activeThinkingText) ||
         activeTools.length > 0 ||
-        activeRefines.length > 0;
+        activeSubagents.length > 0 ||
+        activeRefines.length > 0 ||
+        activeStreamNotices.length > 0;
 
       const expanded = Boolean(s.outputsExpanded);
       let userMsgNum = 0;
@@ -2246,11 +3162,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           const displayOut = formatted.text;
           const ok = meta.ok !== false && formatted.ok !== false;
           const lineCount = countLines(displayOut);
+          const wfSummary = ok
+            ? summarizeWriteFileTool(tname, {
+                rawContent: entry.content,
+                outputFull: meta.output_full,
+                diff: meta.diff,
+              })
+            : '';
           const icon = ok ? '✓ ' : '✗ ';
-          const summaryLabel = `${icon}${tname} · ${formatLineCount(lineCount)} · Ctrl+O`;
+          const summaryLabel = `${icon}${tname} · ${wfSummary || formatLineCount(lineCount)} · Ctrl+O`;
           sum.appendChild(mk('span', 't-label ' + (ok ? 't-ok' : 't-err'), summaryLabel));
           const rightLabel = typeof meta.elapsed_ms === 'number'
-            ? `${meta.elapsed_ms}ms`
+            ? formatElapsedMs(meta.elapsed_ms)
             : (entry.id ? String(entry.id).slice(0, 10) : '');
           if (rightLabel) sum.appendChild(mk('span', 'mono t-meta', rightLabel));
           det.appendChild(sum);
@@ -2318,10 +3241,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
             entriesEl.appendChild(buildAutoRefineCardEl(rc, expanded));
           }
         }
+        if (entry.id && !entry._optimistic && noticesByAnchor.has(String(entry.id))) {
+          for (const nt of noticesByAnchor.get(String(entry.id))) {
+            entriesEl.appendChild(buildStreamDividerEl(nt, true));
+          }
+        }
       }
 
       for (const rc of unanchoredRefines) {
         entriesEl.appendChild(buildAutoRefineCardEl(rc, expanded));
+      }
+      for (const nt of unanchoredNotices) {
+        entriesEl.appendChild(buildStreamDividerEl(nt, true));
       }
 
       scrollTimelineIfPinned();
@@ -2471,7 +3402,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
     const inspectorSliceKeys = {
       gates: ['activeTab', 'transport', 'gates'],
-      agents: ['activeTab', 'transport', 'agents', 'agentInspect'],
+      agents: [
+        'activeTab',
+        'transport',
+        'agents',
+        'agentInspect',
+        'swarmStatus',
+        'swarmBoard',
+        'swarmDiff',
+        'swarmStopConfirm',
+        'swarmBusy',
+      ],
       diffs: ['activeTab', 'transport', 'diffText'],
       proofs: ['activeTab', 'transport', 'guards', 'proofBundles', 'proofVerifyResult'],
       byos: ['activeTab', 'transport', 'byosClis'],
@@ -2522,6 +3463,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
     // RPC tab uses persistent DOM inputs so typing NEVER loses focus!
     if (s.activeTab === 'rpc') {
+      agentsTabNodes = null;
       if (!prev || prev.activeTab !== 'rpc' || !rpcTabNodes) {
         clearNode(body);
         const sec = mk('section', 'insp-section');
@@ -2570,7 +3512,15 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       return;
     }
 
+    // Agents tab uses persistent DOM containers so live swarm events NEVER clobber Post to Board focus!
+    if (s.activeTab === 'agents') {
+      rpcTabNodes = null;
+      renderAgentsAndSwarmTab(body, s, prev, connected);
+      return;
+    }
+
     rpcTabNodes = null;
+    agentsTabNodes = null;
     clearNode(body);
 
     if (s.activeTab === 'gates') {
@@ -2616,96 +3566,6 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         listSec.appendChild(row);
       }
       body.appendChild(listSec);
-      return;
-    }
-
-    if (s.activeTab === 'agents') {
-      const sec = mk('section', 'insp-section');
-      const head = mk('div', 'section-head');
-      head.appendChild(mk('span', '', 'Managed Multi-Harness Agents'));
-      const headActs = mk('div', 'banner-actions');
-      const reloadBtn = mk('button', 'btn sm', 'Reload');
-      reloadBtn.type = 'button';
-      reloadBtn.disabled = !connected;
-      reloadBtn.title = 'Reload harness detection manifests';
-      reloadBtn.addEventListener('click', () => reloadAgentManifests());
-      const refBtn = mk('button', 'btn sm', 'Refresh');
-      refBtn.type = 'button';
-      refBtn.disabled = !connected;
-      refBtn.addEventListener('click', () => syncAgents());
-      headActs.appendChild(reloadBtn);
-      headActs.appendChild(refBtn);
-      head.appendChild(headActs);
-      sec.appendChild(head);
-      sec.appendChild(mk('div', 'meta-text', 'Live lifecycle tracking across arah-agent, Claude, Codex, Antigravity, Kimi, Pi, OpenCode, Gemini, and Cursor.'));
-      body.appendChild(sec);
-
-      const listSec = mk('section', 'insp-section');
-      if (!s.agents.length) {
-        listSec.appendChild(mk('div', 'meta-text', connected ? 'No managed agents running.' : 'Connect E2EE to inspect managed agents.'));
-      }
-      for (const ag of s.agents) {
-        const row = mk('div', 'insp-row');
-        const top = mk('div', 'section-head');
-        top.appendChild(mk('span', 'mono', `${ag.name} (${ag.id})`));
-        const badges = mk('div', 'banner-actions');
-        const stateText = ag.stopped ? 'stopped' : (ag.state || 'unknown');
-        const pillCls = ag.stopped ? 'pill err'
-          : ag.state === 'blocked' ? 'pill warn'
-          : (ag.state === 'working' || ag.state === 'done') ? 'pill ok'
-          : 'pill';
-        badges.appendChild(mk('span', pillCls, stateText));
-        if (ag.unseen_done) {
-          badges.appendChild(mk('span', 'pill warn', 'unseen done'));
-        }
-        top.appendChild(badges);
-        row.appendChild(top);
-
-        const metaParts = [ag.kind || 'unknown'];
-        if (ag.dag_node_id) metaParts.push('dag:' + ag.dag_node_id);
-        if (ag.source) metaParts.push(ag.source);
-        if (ag.pid) metaParts.push('pid:' + ag.pid);
-        row.appendChild(mk('div', 'mono meta-text', metaParts.join(' · ')));
-
-        const acts = mk('div', 'banner-actions');
-        acts.style.marginTop = '8px';
-        const readBtn = mk('button', 'btn sm', 'Read');
-        readBtn.type = 'button';
-        readBtn.disabled = !connected;
-        readBtn.addEventListener('click', () => inspectAgentOutput(ag.id));
-        const explainBtn = mk('button', 'btn sm', 'Explain');
-        explainBtn.type = 'button';
-        explainBtn.disabled = !connected;
-        explainBtn.addEventListener('click', () => explainManagedAgent(ag.id));
-        const seenBtn = mk('button', 'btn ok sm', 'Mark Seen');
-        seenBtn.type = 'button';
-        seenBtn.disabled = !connected || !ag.unseen_done;
-        seenBtn.addEventListener('click', () => markAgentSeen(ag.id));
-        const stopBtn = mk('button', 'btn danger sm', 'Stop');
-        stopBtn.type = 'button';
-        stopBtn.disabled = !connected || Boolean(ag.stopped);
-        stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
-        acts.appendChild(readBtn);
-        acts.appendChild(explainBtn);
-        acts.appendChild(seenBtn);
-        acts.appendChild(stopBtn);
-        row.appendChild(acts);
-        listSec.appendChild(row);
-      }
-      body.appendChild(listSec);
-
-      if (s.agentInspect) {
-        const detSec = mk('section', 'insp-section');
-        const detHead = mk('div', 'section-head');
-        detHead.appendChild(mk('span', 'mono', `${s.agentInspect.mode}: ${s.agentInspect.target}`));
-        const clrBtn = mk('button', 'btn sm', 'Clear');
-        clrBtn.type = 'button';
-        clrBtn.addEventListener('click', () => store.update({ agentInspect: null }));
-        detHead.appendChild(clrBtn);
-        detSec.appendChild(detHead);
-        detSec.appendChild(mk('pre', 'code-pre', s.agentInspect.text || ''));
-        body.appendChild(detSec);
-      }
       return;
     }
 
@@ -2838,7 +3698,374 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
-  // Persistent streaming leaf (updates text/thinking/tool/auto-refine cards in-place without collapsing <details>!)
+  function renderAgentsAndSwarmTab(body, s, prev, connected) {
+    const freshMount = !prev || prev.activeTab !== 'agents' || !agentsTabNodes;
+    if (freshMount) {
+      clearNode(body);
+
+      const swarmSec = mk('section', 'insp-section');
+      swarmSec.id = 'swarm-panel';
+      const swarmHeaderWrap = mk('div', 'swarm-header');
+      const swarmWorkersWrap = mk('div', 'swarm-workers-wrap');
+      const swarmDiffWrap = mk('div', 'swarm-diff-box');
+      swarmDiffWrap.hidden = true;
+      const swarmBoardWrap = mk('div', 'swarm-board-wrap');
+
+      const postForm = mk('form', 'swarm-post-form');
+      const postInput = mk('input', 'input sm');
+      postInput.type = 'text';
+      postInput.id = 'swarm-post-input';
+      postInput.placeholder = '@worker note or directive...';
+      postInput.setAttribute('aria-label', 'Post note or @mention to swarm board');
+      postInput.autocomplete = 'off';
+      postInput.value = s.swarmPostDraft || '';
+      postInput.addEventListener('input', () => {
+        store.update({ swarmPostDraft: postInput.value });
+      });
+      const postBtn = mk('button', 'btn primary sm', 'Send');
+      postBtn.type = 'submit';
+      postBtn.id = 'swarm-post-btn';
+      postForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        postSwarmMessage(postInput.value);
+      });
+      postForm.appendChild(postInput);
+      postForm.appendChild(postBtn);
+
+      swarmSec.appendChild(swarmHeaderWrap);
+      swarmSec.appendChild(swarmWorkersWrap);
+      swarmSec.appendChild(swarmDiffWrap);
+      swarmSec.appendChild(swarmBoardWrap);
+      swarmSec.appendChild(postForm);
+      body.appendChild(swarmSec);
+
+      const managedSec = mk('section', 'insp-section');
+      const managedHead = mk('div', 'section-head');
+      managedHead.appendChild(mk('span', '', 'Managed Multi-Harness Agents'));
+      const managedHeadActs = mk('div', 'banner-actions');
+      const reloadBtn = mk('button', 'btn sm', 'Reload');
+      reloadBtn.type = 'button';
+      reloadBtn.title = 'Reload harness detection manifests';
+      reloadBtn.addEventListener('click', () => reloadAgentManifests());
+      const refBtn = mk('button', 'btn sm', 'Refresh');
+      refBtn.type = 'button';
+      refBtn.addEventListener('click', () => syncAgents());
+      managedHeadActs.appendChild(reloadBtn);
+      managedHeadActs.appendChild(refBtn);
+      managedHead.appendChild(managedHeadActs);
+      managedSec.appendChild(managedHead);
+      managedSec.appendChild(mk('div', 'meta-text', 'Live lifecycle tracking across arah-agent, Claude, Codex, Antigravity, Kimi, Pi, OpenCode, Gemini, and Cursor.'));
+      const managedListWrap = mk('div', '');
+      managedSec.appendChild(managedListWrap);
+      body.appendChild(managedSec);
+
+      const agentInspectWrap = mk('section', 'insp-section');
+      agentInspectWrap.hidden = true;
+      body.appendChild(agentInspectWrap);
+
+      agentsTabNodes = {
+        swarmHeaderWrap,
+        swarmWorkersWrap,
+        swarmDiffWrap,
+        swarmBoardWrap,
+        postInput,
+        postBtn,
+        reloadBtn,
+        refBtn,
+        managedListWrap,
+        agentInspectWrap,
+      };
+    }
+
+    const nodes = agentsTabNodes;
+    if (document.activeElement !== nodes.postInput && nodes.postInput.value !== (s.swarmPostDraft || '')) {
+      nodes.postInput.value = s.swarmPostDraft || '';
+    }
+    nodes.postInput.disabled = !connected || s.swarmBusy;
+    nodes.postBtn.disabled = !connected || s.swarmBusy;
+    nodes.reloadBtn.disabled = !connected;
+    nodes.refBtn.disabled = !connected;
+
+    // 1. Swarm header + worker cards
+    if (freshMount || changed(s, prev, ['transport', 'swarmStatus', 'swarmStopConfirm', 'swarmBusy'])) {
+      const sw = s.swarmStatus;
+      clearNode(nodes.swarmHeaderWrap);
+      const top = mk('div', 'section-head');
+      top.appendChild(mk('span', '', 'Swarm Board & Workers'));
+      const acts = mk('div', 'banner-actions');
+
+      const refreshBtn = mk('button', 'btn sm', 'Refresh');
+      refreshBtn.type = 'button';
+      refreshBtn.disabled = !connected || s.swarmBusy;
+      refreshBtn.addEventListener('click', () => syncSwarm());
+      acts.appendChild(refreshBtn);
+
+      const canStop = Boolean(sw && sw.active && sw.status !== 'stopped' && sw.status !== 'completed');
+      if (s.swarmStopConfirm && canStop) {
+        const confirmBtn = mk('button', 'btn danger sm', 'Confirm Stop');
+        confirmBtn.type = 'button';
+        confirmBtn.disabled = !connected || s.swarmBusy;
+        confirmBtn.addEventListener('click', () => stopSwarmRun());
+        const cancelBtn = mk('button', 'btn sm', 'Cancel');
+        cancelBtn.type = 'button';
+        cancelBtn.disabled = s.swarmBusy;
+        cancelBtn.addEventListener('click', () => store.update({ swarmStopConfirm: false }));
+        acts.appendChild(confirmBtn);
+        acts.appendChild(cancelBtn);
+      } else {
+        const stopBtn = mk('button', 'btn danger sm', 'Stop Swarm');
+        stopBtn.type = 'button';
+        stopBtn.disabled = !connected || !canStop || s.swarmBusy;
+        stopBtn.addEventListener('click', () => store.update({ swarmStopConfirm: true }));
+        acts.appendChild(stopBtn);
+      }
+      top.appendChild(acts);
+      nodes.swarmHeaderWrap.appendChild(top);
+
+      if (!sw) {
+        nodes.swarmHeaderWrap.appendChild(mk(
+          'div',
+          'meta-text',
+          connected ? 'No active swarm run in this workspace.' : 'Connect E2EE to inspect live swarm workers and board.',
+        ));
+      } else {
+        if (sw.goal) {
+          nodes.swarmHeaderWrap.appendChild(mk('div', 'swarm-goal', sw.goal));
+        }
+        const metaRow = mk('div', 'swarm-header-meta');
+        const stTone = classifySwarmStatusPill(sw.status);
+        metaRow.appendChild(mk('span', 'pill mono' + (stTone ? ' ' + stTone : ''), sw.status || 'active'));
+        metaRow.appendChild(mk('span', 'pill mono', sw.isolation || 'leases'));
+        metaRow.appendChild(mk('span', 'pill mono', formatSwarmBudget(sw.spent_cost_usd, sw.max_cost_usd)));
+        if (sw.swarm_id) {
+          metaRow.appendChild(mk('span', 'meta-text mono', sw.swarm_id));
+        }
+        nodes.swarmHeaderWrap.appendChild(metaRow);
+      }
+
+      clearNode(nodes.swarmWorkersWrap);
+      const workers = (sw && Array.isArray(sw.workers)) ? sw.workers : [];
+      if (workers.length) {
+        const grid = mk('div', 'swarm-workers-grid');
+        for (const w of workers) {
+          const card = mk('div', 'swarm-worker-card');
+          card.dataset.worker = w.name;
+
+          const wTop = mk('div', 'swarm-worker-top');
+          wTop.appendChild(mk('span', 'swarm-worker-name', w.name));
+          const pills = mk('div', 'swarm-worker-pills');
+          pills.appendChild(mk('span', 'pill mono accent', w.role || 'author'));
+          const wTone = classifySwarmStatusPill(w.status);
+          pills.appendChild(mk('span', 'pill mono' + (wTone ? ' ' + wTone : ''), w.status || 'running'));
+          wTop.appendChild(pills);
+          card.appendChild(wTop);
+
+          const badgesRow = mk('div', 'swarm-worker-pills');
+          const verLabel = w.merged ? 'merged' : (w.verified ? 'verified' : 'awaiting verification');
+          const verCls = (w.merged || w.verified) ? 'pill ok' : 'pill warn';
+          badgesRow.appendChild(mk('span', verCls, verLabel));
+          if (w.guard_blocks > 0) {
+            badgesRow.appendChild(mk(
+              'span',
+              'pill warn mono',
+              `${w.guard_blocks} guard block${w.guard_blocks === 1 ? '' : 's'}`,
+            ));
+          }
+          card.appendChild(badgesRow);
+
+          const isoText = w.isolation || (sw && sw.isolation) || 'leases';
+          const filesLabel = `${w.files_changed} file${w.files_changed === 1 ? '' : 's'}`;
+          const guardsLabel = `${w.guard_blocks} guard block${w.guard_blocks === 1 ? '' : 's'}`;
+          card.appendChild(mk('div', 'swarm-worker-stats', `${isoText} · ${filesLabel} · ${guardsLabel}`));
+
+          const wActs = mk('div', 'banner-actions');
+          const diffBtn = mk('button', 'btn sm', 'Diff');
+          diffBtn.type = 'button';
+          diffBtn.disabled = !connected || s.swarmBusy;
+          diffBtn.addEventListener('click', () => fetchWorkerDiff(w.name));
+
+          const mergeBtn = mk('button', 'btn ok sm', w.merged ? 'Merged' : 'Merge');
+          mergeBtn.type = 'button';
+          mergeBtn.disabled = !connected || w.verified !== true || w.merged === true || s.swarmBusy;
+          mergeBtn.title = w.merged
+            ? 'Worker changes already merged'
+            : (w.verified === true ? 'Merge verified worker patch into workspace' : 'Merge requires verified status');
+          mergeBtn.addEventListener('click', () => mergeSwarmWorker(w.name));
+
+          wActs.appendChild(diffBtn);
+          wActs.appendChild(mergeBtn);
+          card.appendChild(wActs);
+          grid.appendChild(card);
+        }
+        nodes.swarmWorkersWrap.appendChild(grid);
+      } else if (sw) {
+        nodes.swarmWorkersWrap.appendChild(mk('div', 'meta-text', 'No workers spawned in this swarm yet.'));
+      }
+    }
+
+    // 2. Worker diff preview pane
+    if (freshMount || changed(s, prev, ['swarmDiff'])) {
+      clearNode(nodes.swarmDiffWrap);
+      if (!s.swarmDiff) {
+        nodes.swarmDiffWrap.hidden = true;
+      } else {
+        nodes.swarmDiffWrap.hidden = false;
+        const dHead = mk('div', 'section-head');
+        const labelParts = [`Diff: ${s.swarmDiff.worker}`];
+        if (typeof s.swarmDiff.insertions === 'number' || typeof s.swarmDiff.deletions === 'number') {
+          labelParts.push(`+${s.swarmDiff.insertions || 0} -${s.swarmDiff.deletions || 0}`);
+        }
+        dHead.appendChild(mk('span', 'mono', labelParts.join(' · ')));
+        const closeBtn = mk('button', 'btn sm', 'Clear');
+        closeBtn.type = 'button';
+        closeBtn.addEventListener('click', () => store.update({ swarmDiff: null }));
+        dHead.appendChild(closeBtn);
+        nodes.swarmDiffWrap.appendChild(dHead);
+        if (s.swarmDiff.error) {
+          nodes.swarmDiffWrap.appendChild(mk('div', 'meta-text', s.swarmDiff.error));
+        } else {
+          const pre = mk('pre', 'code-pre');
+          const diffBody = String(s.swarmDiff.text || '');
+          if (diffBody.trim()) {
+            renderDiffLinesIntoPre(pre, diffBody);
+          } else {
+            pre.textContent = '(no changes in worker worktree)';
+          }
+          nodes.swarmDiffWrap.appendChild(pre);
+        }
+      }
+    }
+
+    // 3. Live typed Swarm Board feed (bounded ring buffer, strictly textContent)
+    if (freshMount || changed(s, prev, ['swarmBoard', 'transport'])) {
+      clearNode(nodes.swarmBoardWrap);
+      const entries = Array.isArray(s.swarmBoard) ? s.swarmBoard : [];
+      const bHead = mk('div', 'section-head');
+      bHead.appendChild(mk('span', '', `Swarm Board (${entries.length})`));
+      nodes.swarmBoardWrap.appendChild(bHead);
+
+      const feed = mk('div', 'swarm-board-feed');
+      feed.id = 'swarm-board-feed';
+      if (!entries.length) {
+        feed.appendChild(mk(
+          'div',
+          'meta-text',
+          connected ? 'No swarm board entries yet.' : 'Connect E2EE to view swarm board activity.',
+        ));
+      } else {
+        for (const entry of entries) {
+          const row = mk('article', 'swarm-board-entry');
+          row.dataset.kind = entry.kind || 'post';
+
+          const head = mk('div', 'swarm-board-head');
+          const left = mk('div', 'swarm-worker-pills');
+          const kindTone = classifySwarmBoardKindPill(entry.kind);
+          left.appendChild(mk('span', 'pill mono' + (kindTone ? ' ' + kindTone : ''), entry.kind || 'post'));
+          left.appendChild(mk('span', 'swarm-board-author', entry.author || 'swarm'));
+          head.appendChild(left);
+
+          const tsText = formatMsgTime(entry.timestamp_ms);
+          if (tsText) {
+            head.appendChild(mk('span', 'msg-ts', tsText));
+          }
+          row.appendChild(head);
+
+          if (Array.isArray(entry.mentions) && entry.mentions.length) {
+            const mRow = mk('div', 'swarm-board-mentions');
+            for (const mName of entry.mentions) {
+              mRow.appendChild(mk('span', 'swarm-mention', '@' + mName));
+            }
+            row.appendChild(mRow);
+          }
+
+          row.appendChild(mk('div', 'swarm-board-body', String(entry.body || '')));
+          feed.appendChild(row);
+        }
+      }
+      nodes.swarmBoardWrap.appendChild(feed);
+    }
+
+    // 4. Managed Multi-Harness Agents list
+    if (freshMount || changed(s, prev, ['transport', 'agents'])) {
+      clearNode(nodes.managedListWrap);
+      if (!s.agents.length) {
+        nodes.managedListWrap.appendChild(mk(
+          'div',
+          'meta-text',
+          connected ? 'No managed agents running.' : 'Connect E2EE to inspect managed agents.',
+        ));
+      } else {
+        for (const ag of s.agents) {
+          const row = mk('div', 'insp-row');
+          const top = mk('div', 'section-head');
+          top.appendChild(mk('span', 'mono', `${ag.name} (${ag.id})`));
+          const badges = mk('div', 'banner-actions');
+          const stateText = ag.stopped ? 'stopped' : (ag.state || 'unknown');
+          const pillCls = ag.stopped ? 'pill err'
+            : ag.state === 'blocked' ? 'pill warn'
+            : (ag.state === 'working' || ag.state === 'done') ? 'pill ok'
+            : 'pill';
+          badges.appendChild(mk('span', pillCls, stateText));
+          if (ag.unseen_done) {
+            badges.appendChild(mk('span', 'pill warn', 'unseen done'));
+          }
+          top.appendChild(badges);
+          row.appendChild(top);
+
+          const metaParts = [ag.kind || 'unknown'];
+          if (ag.dag_node_id) metaParts.push('dag:' + ag.dag_node_id);
+          if (ag.source) metaParts.push(ag.source);
+          if (ag.pid) metaParts.push('pid:' + ag.pid);
+          row.appendChild(mk('div', 'mono meta-text', metaParts.join(' · ')));
+
+          const acts = mk('div', 'banner-actions');
+          acts.style.marginTop = '8px';
+          const readBtn = mk('button', 'btn sm', 'Read');
+          readBtn.type = 'button';
+          readBtn.disabled = !connected;
+          readBtn.addEventListener('click', () => inspectAgentOutput(ag.id));
+          const explainBtn = mk('button', 'btn sm', 'Explain');
+          explainBtn.type = 'button';
+          explainBtn.disabled = !connected;
+          explainBtn.addEventListener('click', () => explainManagedAgent(ag.id));
+          const seenBtn = mk('button', 'btn ok sm', 'Mark Seen');
+          seenBtn.type = 'button';
+          seenBtn.disabled = !connected || !ag.unseen_done;
+          seenBtn.addEventListener('click', () => markAgentSeen(ag.id));
+          const stopBtn = mk('button', 'btn danger sm', 'Stop');
+          stopBtn.type = 'button';
+          stopBtn.disabled = !connected || Boolean(ag.stopped);
+          stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
+          acts.appendChild(readBtn);
+          acts.appendChild(explainBtn);
+          acts.appendChild(seenBtn);
+          acts.appendChild(stopBtn);
+          row.appendChild(acts);
+          nodes.managedListWrap.appendChild(row);
+        }
+      }
+    }
+
+    // 5. Managed agent output/explain inspector
+    if (freshMount || changed(s, prev, ['agentInspect'])) {
+      clearNode(nodes.agentInspectWrap);
+      if (!s.agentInspect) {
+        nodes.agentInspectWrap.hidden = true;
+      } else {
+        nodes.agentInspectWrap.hidden = false;
+        const detHead = mk('div', 'section-head');
+        detHead.appendChild(mk('span', 'mono', `${s.agentInspect.mode}: ${s.agentInspect.target}`));
+        const clrBtn = mk('button', 'btn sm', 'Clear');
+        clrBtn.type = 'button';
+        clrBtn.addEventListener('click', () => store.update({ agentInspect: null }));
+        detHead.appendChild(clrBtn);
+        nodes.agentInspectWrap.appendChild(detHead);
+        nodes.agentInspectWrap.appendChild(mk('pre', 'code-pre', s.agentInspect.text || ''));
+      }
+    }
+  }
+
+  // Persistent streaming leaf (updates text/thinking/subagents/tool/auto-refine cards in-place without collapsing <details>!)
   function ensureStreamLeaf() {
     if (streamLeafNodes) return streamLeafNodes;
     const leaf = el('stream-leaf');
@@ -2851,10 +4078,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const thinkPre = mk('pre', 'code-pre', '');
     thinkDet.appendChild(thinkSum);
     thinkDet.appendChild(thinkPre);
+    const subagentsWrap = mk('div', 'subagent-list');
+    subagentsWrap.hidden = true;
     const toolsWrap = mk('div', '');
     const body = mk('div', 'msg-body stream-body', '');
     leaf.appendChild(head);
     leaf.appendChild(thinkDet);
+    leaf.appendChild(subagentsWrap);
     leaf.appendChild(toolsWrap);
     leaf.appendChild(body);
     streamLeafNodes = {
@@ -2862,9 +4092,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       thinkDet,
       thinkSum,
       thinkPre,
+      subagentsWrap,
       toolsWrap,
       body,
       toolNodes: new Map(),
+      subagentNodes: new Map(),
       refineNodes: new Map(),
     };
     return streamLeafNodes;
@@ -2935,15 +4167,114 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const includeDiff = t.diff && (!formattedOut || !formattedOut.includes(t.diff));
     const detailText = [t.args_preview, t.summary, includeDiff ? t.diff : '', formattedOut].filter(Boolean).join('\n');
     const lineCount = countLines(formattedOut || detailText);
+    const wfSummary = (t.done && t.ok)
+      ? summarizeWriteFileTool(t.name, {
+          outputFull: t.output_full,
+          outputPreview: t.output_preview,
+          diff: t.diff,
+          argsPreview: t.args_preview,
+        })
+      : '';
+    const runningPath = (!t.done && String(t.name || '').trim().toLowerCase() === 'write_file')
+      ? extractWriteFilePath('', t.args_preview)
+      : '';
     const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
     entry.left.className = 't-label ' + (!t.done ? 't-run' : (t.ok ? 't-ok' : 't-err'));
     entry.left.textContent = t.done
-      ? `${icon}${t.name} · ${formatLineCount(lineCount)} · Ctrl+O`
-      : `${icon}${t.name}`;
-    entry.right.textContent = t.done ? `${t.elapsed_ms || 0}ms` : 'running';
+      ? `${icon}${t.name} · ${wfSummary || formatLineCount(lineCount)} · Ctrl+O`
+      : (runningPath ? `${icon}${t.name} · ${runningPath}` : `${icon}${t.name}`);
+    entry.right.textContent = t.done ? formatElapsedMs(t.elapsed_ms || 0) : 'running';
     entry.pre.hidden = !detailText;
     entry.pre.textContent = detailText;
     scrollTimelineIfPinned();
+  }
+
+  function upsertStreamSubagentRow(sa) {
+    const nodes = ensureStreamLeaf();
+    nodes.leaf.hidden = false;
+    nodes.subagentsWrap.hidden = false;
+    el('empty-state').hidden = true;
+    let entry = nodes.subagentNodes.get(sa.subagent_id);
+    if (!entry) {
+      const row = mk('div', 'subagent-row');
+      row.dataset.subagentId = sa.subagent_id;
+      const main = mk('div', 'subagent-main');
+      const glyph = mk('span', 'subagent-glyph t-run', '⋯');
+      const roleEl = mk('span', 'subagent-role', '');
+      const metaEl = mk('span', 'subagent-meta mono', '');
+      const guardBadge = mk('span', 'subagent-guard-badge', '');
+      guardBadge.hidden = true;
+      main.appendChild(glyph);
+      main.appendChild(roleEl);
+      main.appendChild(metaEl);
+      main.appendChild(guardBadge);
+
+      const right = mk('div', 'subagent-right mono');
+      const stateEl = mk('span', 'subagent-state', '');
+      const durEl = mk('span', 'subagent-dur', '');
+      right.appendChild(stateEl);
+      right.appendChild(durEl);
+
+      row.appendChild(main);
+      row.appendChild(right);
+      nodes.subagentsWrap.appendChild(row);
+      entry = { row, glyph, roleEl, metaEl, guardBadge, stateEl, durEl };
+      nodes.subagentNodes.set(sa.subagent_id, entry);
+    }
+    const stInfo = classifySubagentState(sa.state);
+    entry.glyph.className = 'subagent-glyph ' + stInfo.cls;
+    entry.glyph.textContent = stInfo.glyph;
+    entry.roleEl.textContent = sa.role;
+    const metaParts = [];
+    if (sa.turn !== null) metaParts.push(`turn ${sa.turn}`);
+    if (sa.active_tool) metaParts.push(sa.active_tool);
+    entry.metaEl.textContent = metaParts.join(' · ');
+    entry.metaEl.hidden = metaParts.length === 0;
+    if (sa.guard_blocks > 0) {
+      entry.guardBadge.hidden = false;
+      entry.guardBadge.textContent = `⊘ ${sa.guard_blocks} guard block${sa.guard_blocks === 1 ? '' : 's'}`;
+    } else {
+      entry.guardBadge.hidden = true;
+      entry.guardBadge.textContent = '';
+    }
+    entry.stateEl.textContent = sa.state;
+    entry.durEl.textContent = formatElapsedMs(sa.elapsed_ms);
+    scrollTimelineIfPinned();
+  }
+
+  function appendStreamNotice(item) {
+    const s = store.getSnapshot();
+    const streamActive = Boolean(
+      s.turnRunning ||
+      activeStreamText ||
+      activeThinkingText ||
+      activeTools.length ||
+      activeSubagents.length ||
+      activeRefines.length ||
+      activeStreamNotices.length
+    );
+    if (streamActive) {
+      const nodes = ensureStreamLeaf();
+      nodes.leaf.hidden = false;
+      el('empty-state').hidden = true;
+      activeStreamNotices.push(item);
+      nodes.toolsWrap.appendChild(buildStreamDividerEl(item, false));
+      scrollTimelineIfPinned();
+      return;
+    }
+    const anchorId = s.entries.length
+      ? String(s.entries[s.entries.length - 1].id || '')
+      : lastServerEntryId;
+    const dk = `${anchorId}::${item.key}`;
+    store.update((cur) => {
+      const existing = Array.isArray(cur.streamNotices) ? cur.streamNotices : [];
+      if (existing.some((n) => n._dedupKey === dk)) return cur;
+      const next = [...existing, { ...item, _afterEntryId: anchorId, _dedupKey: dk }];
+      return {
+        ...cur,
+        streamNotices: next.length > MAX_STREAM_NOTICES ? next.slice(-MAX_STREAM_NOTICES) : next,
+      };
+    });
   }
 
   function upsertStreamAutoRefineCard(r) {
@@ -2962,7 +4293,14 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function renderStreamTextLeaf() {
     const nodes = ensureStreamLeaf();
-    const hasContent = Boolean(activeStreamText || activeThinkingText || activeTools.length || activeRefines.length);
+    const hasContent = Boolean(
+      activeStreamText ||
+      activeThinkingText ||
+      activeTools.length ||
+      activeSubagents.length ||
+      activeRefines.length ||
+      activeStreamNotices.length
+    );
     nodes.leaf.hidden = !hasContent;
     if (!hasContent) return;
     el('empty-state').hidden = true;
@@ -2979,10 +4317,15 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     activeStreamText = '';
     activeThinkingText = '';
     activeTools = [];
+    activeSubagents = [];
     activeRefines = [];
+    activeStreamNotices = [];
     if (streamLeafNodes) {
       streamLeafNodes.toolNodes.clear();
+      streamLeafNodes.subagentNodes.clear();
       streamLeafNodes.refineNodes.clear();
+      clearNode(streamLeafNodes.subagentsWrap);
+      streamLeafNodes.subagentsWrap.hidden = true;
       clearNode(streamLeafNodes.toolsWrap);
     }
     renderStreamTextLeaf();
@@ -3017,6 +4360,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           transport: intentional ? 'disconnected' : 'error',
           transportError: intentional ? '' : 'E2EE connection closed. Re-enter token to reconnect.',
           turnRunning: false,
+          goalProgress: null,
+          swarmStopConfirm: false,
+          swarmBusy: false,
           optimisticUserMsg: null,
           optimisticSteers: [],
         });
@@ -3043,12 +4389,44 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function handleLiveEvent(ev) {
     const topic = ev.event || ev.type || '';
     const p = ev.payload || ev || {};
+    const evTs = typeof ev.timestamp_ms === 'number'
+      ? ev.timestamp_ms
+      : (typeof p.timestamp_ms === 'number' ? p.timestamp_ms : Date.now());
     if (topic === 'turn.delta' && p.text) {
       activeStreamText += String(p.text);
       renderStreamTextLeaf();
     } else if (topic === 'turn.thinking' && p.text) {
       activeThinkingText += String(p.text);
       renderStreamTextLeaf();
+    } else if (topic === 'subagent.progress') {
+      const item = normalizeSubagentProgress(
+        { ...p, timestamp_ms: evTs },
+        'subagent_' + activeSubagents.length,
+      );
+      const idx = activeSubagents.findIndex((sa) => sa.subagent_id === item.subagent_id);
+      if (idx >= 0) {
+        activeSubagents[idx] = { ...activeSubagents[idx], ...item };
+      } else {
+        activeSubagents.push(item);
+      }
+      upsertStreamSubagentRow(idx >= 0 ? activeSubagents[idx] : item);
+    } else if (topic === 'goal.progress') {
+      const nextGoal = normalizeGoalProgress(p, evTs);
+      const stLower = nextGoal.status.toLowerCase();
+      if (stLower === 'cleared' || stLower === 'none' || (nextGoal.round === null && !nextGoal.status)) {
+        store.update({ goalProgress: null });
+      } else {
+        const prevGoal = store.getSnapshot().goalProgress;
+        const statusChanged = !prevGoal ||
+          prevGoal.status !== nextGoal.status ||
+          prevGoal.round !== nextGoal.round;
+        store.update({ goalProgress: nextGoal });
+        if (statusChanged) {
+          appendStreamNotice(buildGoalNoticeItem(nextGoal));
+        }
+      }
+    } else if (topic === 'turn.compaction') {
+      appendStreamNotice(buildCompactionNoticeItem(p, evTs));
     } else if (topic === 'tool.start') {
       const item = {
         call_id: p.call_id || String(activeTools.length),
@@ -3125,6 +4503,30 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         activeRefines.push(item);
       }
       upsertStreamAutoRefineCard(idx >= 0 ? activeRefines[idx] : item);
+    } else if (topic === 'swarm.updated') {
+      store.update((cur) => {
+        const nextSwarm = normalizeSwarmStatus(p, cur.swarmStatus);
+        const stoppedOrDone = Boolean(
+          nextSwarm && (nextSwarm.status === 'stopped' || nextSwarm.status === 'completed')
+        );
+        return {
+          ...cur,
+          swarmStatus: nextSwarm,
+          swarmStopConfirm: stoppedOrDone ? false : cur.swarmStopConfirm,
+        };
+      });
+    } else if (topic === 'swarm.message') {
+      swarmMsgSeq += 1;
+      const entry = normalizeSwarmBoardEntry({ ...p, timestamp_ms: evTs }, swarmMsgSeq);
+      store.update((cur) => {
+        const nextBoard = appendSwarmBoardEntries(cur.swarmBoard, [entry]);
+        const nextPatch = { ...cur, swarmBoard: nextBoard };
+        if (entry.kind === 'escalation') {
+          nextPatch.noticeBanner = `Swarm escalation from ${entry.author}: ${String(entry.body || '').slice(0, 120)}`;
+          nextPatch.noticeTone = 'warn';
+        }
+        return nextPatch;
+      });
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
     } else if (topic === 'agent.status_changed' || topic === 'agent.attention' || topic === 'agent.completed') {
@@ -3163,15 +4565,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       });
     } else if (topic === 'turn.completed') {
       const completedRefines = activeRefines.slice();
+      const completedNotices = activeStreamNotices.slice();
       resetStreamLeaf();
-      syncAllData({ turnFinished: true, completedRefines });
+      syncAllData({ turnFinished: true, completedRefines, completedNotices });
     } else if (topic === 'session.updated') {
       if (store.getSnapshot().turnRunning) {
         syncAllData({ turnFinished: false });
       } else {
         const completedRefines = activeRefines.slice();
+        const completedNotices = activeStreamNotices.slice();
         resetStreamLeaf();
-        syncAllData({ turnFinished: false, completedRefines });
+        syncAllData({ turnFinished: false, completedRefines, completedNotices });
       }
     }
   }
@@ -3179,9 +4583,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function mergeSyncOpts(a, b) {
     const refA = Array.isArray(a && a.completedRefines) ? a.completedRefines : [];
     const refB = Array.isArray(b && b.completedRefines) ? b.completedRefines : [];
+    const notA = Array.isArray(a && a.completedNotices) ? a.completedNotices : [];
+    const notB = Array.isArray(b && b.completedNotices) ? b.completedNotices : [];
     return {
       turnFinished: Boolean((a && a.turnFinished) || (b && b.turnFinished)),
       completedRefines: (refA.length || refB.length) ? [...refA, ...refB] : [],
+      completedNotices: (notA.length || notB.length) ? [...notA, ...notB] : [],
     };
   }
 
@@ -3191,14 +4598,15 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       ? opts
       : {};
     const hasRefines = Array.isArray(safeOpts.completedRefines) && safeOpts.completedRefines.length > 0;
+    const hasNotices = Array.isArray(safeOpts.completedNotices) && safeOpts.completedNotices.length > 0;
     if (syncInFlight) {
-      if (safeOpts.turnFinished && syncInFlightTurnFinished && !hasRefines) {
+      if (safeOpts.turnFinished && syncInFlightTurnFinished && !hasRefines && !hasNotices) {
         return syncInFlight;
       }
       syncPendingOpts = syncPendingOpts ? mergeSyncOpts(syncPendingOpts, safeOpts) : safeOpts;
       return syncInFlight;
     }
-    if (safeOpts.turnFinished && !hasRefines && (Date.now() - lastTurnFinishedSyncAt) < 250) {
+    if (safeOpts.turnFinished && !hasRefines && !hasNotices && (Date.now() - lastTurnFinishedSyncAt) < 250) {
       return;
     }
     syncInFlightTurnFinished = Boolean(safeOpts.turnFinished);
@@ -3235,6 +4643,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       client.call('list_models', {}),
       client.call('list_files', { limit: 120 }),
       client.call('agent.list', {}),
+      client.call('swarm.status', {}),
+      client.call('swarm.board', { limit: MAX_SWARM_BOARD_ENTRIES }),
     ]);
     if (client !== activeClient) return;
     const val = (i) => (results[i] && results[i].status === 'fulfilled' ? results[i].value : null);
@@ -3248,6 +4658,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const modelsRes = val(7);
     const filesRes = val(8);
     const agentsRes = val(9);
+    const swarmStatusRes = val(10);
+    const swarmBoardRes = val(11);
 
     const cur = store.getSnapshot();
     const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || cur.activeSessionId;
@@ -3276,6 +4688,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       patch.optimisticUserMsg = null;
       patch.optimisticSteers = [];
       patch.autoRefineCards = [];
+      patch.streamNotices = [];
+      patch.goalProgress = null;
     } else if (opts.turnFinished || !latest.turnRunning) {
       patch.optimisticUserMsg = null;
       patch.optimisticSteers = [];
@@ -3311,6 +4725,27 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           : merged;
       }
     }
+    if (Array.isArray(opts.completedNotices) && opts.completedNotices.length && !sessionChanged) {
+      const recentTail = entries.slice(-8);
+      const hasServerCompaction = recentTail.some((e) => isCompactionEntry(e));
+      const anchorId = entries.length ? String(entries[entries.length - 1].id || '') : '';
+      const existing = Array.isArray(latest.streamNotices) ? latest.streamNotices : [];
+      const seenKeys = new Set(existing.map((n) => n._dedupKey));
+      const merged = existing.slice();
+      for (const n of opts.completedNotices) {
+        if (n.kind === 'compaction' && hasServerCompaction) continue;
+        const dk = `${anchorId}::${n.key}`;
+        if (!seenKeys.has(dk)) {
+          seenKeys.add(dk);
+          merged.push({ ...n, _afterEntryId: anchorId, _dedupKey: dk });
+        }
+      }
+      if (merged.length !== existing.length) {
+        patch.streamNotices = merged.length > MAX_STREAM_NOTICES
+          ? merged.slice(-MAX_STREAM_NOTICES)
+          : merged;
+      }
+    }
     if (doc && doc.provider) {
       patch.provider = doc.provider;
       patch.effort = doc.provider.reasoning_effort || 'off';
@@ -3324,7 +4759,185 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (modelsRes && Array.isArray(modelsRes.models)) patch.models = modelsRes.models;
     if (filesRes && Array.isArray(filesRes.files)) patch.workspaceFiles = filesRes.files;
     if (agentsRes && Array.isArray(agentsRes.agents)) patch.agents = agentsRes.agents;
+    if (swarmStatusRes && typeof swarmStatusRes === 'object') {
+      patch.swarmStatus = normalizeSwarmStatus(swarmStatusRes, null);
+    }
+    if (swarmBoardRes) {
+      const rawEntries = Array.isArray(swarmBoardRes)
+        ? swarmBoardRes
+        : (Array.isArray(swarmBoardRes.entries)
+          ? swarmBoardRes.entries
+          : (Array.isArray(swarmBoardRes.messages) ? swarmBoardRes.messages : null));
+      if (rawEntries) {
+        patch.swarmBoard = rawEntries
+          .slice(-MAX_SWARM_BOARD_ENTRIES)
+          .map((item, idx) => normalizeSwarmBoardEntry(item, idx + 1));
+      }
+    }
     store.update(patch);
+  }
+
+  async function syncSwarm() {
+    if (!activeClient) return;
+    const client = activeClient;
+    const results = await Promise.allSettled([
+      client.call('swarm.status', {}),
+      client.call('swarm.board', { limit: MAX_SWARM_BOARD_ENTRIES }),
+    ]);
+    if (client !== activeClient) return;
+    const stRes = results[0].status === 'fulfilled' ? results[0].value : null;
+    const bdRes = results[1].status === 'fulfilled' ? results[1].value : null;
+    const patch = {};
+    if (stRes && typeof stRes === 'object') {
+      patch.swarmStatus = normalizeSwarmStatus(stRes, null);
+    }
+    if (bdRes) {
+      const rawEntries = Array.isArray(bdRes)
+        ? bdRes
+        : (Array.isArray(bdRes.entries)
+          ? bdRes.entries
+          : (Array.isArray(bdRes.messages) ? bdRes.messages : null));
+      if (rawEntries) {
+        patch.swarmBoard = rawEntries
+          .slice(-MAX_SWARM_BOARD_ENTRIES)
+          .map((item, idx) => normalizeSwarmBoardEntry(item, idx + 1));
+      }
+    }
+    if (Object.keys(patch).length) {
+      store.update(patch);
+    }
+  }
+
+  async function fetchWorkerDiff(workerName) {
+    if (!activeClient || !workerName) return;
+    try {
+      const res = await activeClient.call('swarm.diff', { worker: workerName });
+      const text = (res && typeof res.unified_diff === 'string')
+        ? res.unified_diff
+        : ((res && typeof res.diff === 'string') ? res.diff : '');
+      store.update({
+        swarmDiff: {
+          worker: workerName,
+          text,
+          insertions: res && typeof res.insertions === 'number' ? res.insertions : null,
+          deletions: res && typeof res.deletions === 'number' ? res.deletions : null,
+          error: '',
+        },
+      });
+    } catch (err) {
+      store.update({
+        swarmDiff: {
+          worker: workerName,
+          text: '',
+          insertions: null,
+          deletions: null,
+          error: 'Failed to load worker diff: ' + String((err && err.message) || err),
+        },
+      });
+    }
+  }
+
+  async function mergeSwarmWorker(workerName) {
+    if (!activeClient || !workerName) return;
+    const snap = store.getSnapshot();
+    const workers = (snap.swarmStatus && Array.isArray(snap.swarmStatus.workers))
+      ? snap.swarmStatus.workers
+      : [];
+    const target = workers.find((w) => w.name === workerName);
+    if (!target || target.verified !== true) {
+      store.update({
+        noticeBanner: `Cannot merge ${workerName}: worker is awaiting verification.`,
+        noticeTone: 'warn',
+      });
+      return;
+    }
+    store.update({ swarmBusy: true });
+    try {
+      const res = await activeClient.call('swarm.merge', { worker: workerName });
+      const outcome = String((res && res.outcome) || 'merged').toLowerCase();
+      if (outcome === 'conflict') {
+        const rescue = res && res.rescue_branch ? ` (rescue branch: ${res.rescue_branch})` : '';
+        store.update({
+          noticeBanner: `Merge conflict for ${workerName}${rescue}. ${String((res && res.message) || '')}`.trim(),
+          noticeTone: 'warn',
+        });
+      } else if (outcome === 'no_changes') {
+        store.update({
+          noticeBanner: `Worker ${workerName} has no changes to merge.`,
+          noticeTone: '',
+        });
+      } else {
+        const sha = res && res.merged_sha ? ` (${String(res.merged_sha).slice(0, 8)})` : '';
+        store.update({
+          noticeBanner: `Merged verified worker ${workerName}${sha}.`,
+          noticeTone: 'ok',
+        });
+      }
+      await Promise.all([syncSwarm(), syncDiff()]);
+    } catch (err) {
+      store.update({
+        noticeBanner: `Failed to merge ${workerName}: ` + String((err && err.message) || err),
+        noticeTone: 'err',
+      });
+    } finally {
+      store.update({ swarmBusy: false });
+    }
+  }
+
+  async function postSwarmMessage(rawBody) {
+    if (!activeClient) return;
+    const body = String(rawBody || '').trim();
+    if (!body) return;
+    const mentions = extractSwarmMentions(body);
+    store.update({ swarmBusy: true });
+    try {
+      const res = await activeClient.call('swarm.post', {
+        body,
+        mentions,
+        kind: 'post',
+        author: 'user',
+      });
+      store.update((cur) => {
+        const next = { ...cur, swarmPostDraft: '' };
+        if (res && typeof res === 'object' && (res.id || res.entry || res.body || res.seq !== undefined)) {
+          swarmMsgSeq += 1;
+          const entry = normalizeSwarmBoardEntry(res, swarmMsgSeq);
+          next.swarmBoard = appendSwarmBoardEntries(cur.swarmBoard, [entry]);
+        }
+        return next;
+      });
+      if (agentsTabNodes && agentsTabNodes.postInput) {
+        agentsTabNodes.postInput.value = '';
+      }
+      await syncSwarm();
+    } catch (err) {
+      store.update({
+        noticeBanner: 'Failed to post to swarm board: ' + String((err && err.message) || err),
+        noticeTone: 'err',
+      });
+    } finally {
+      store.update({ swarmBusy: false });
+    }
+  }
+
+  async function stopSwarmRun() {
+    if (!activeClient) return;
+    store.update({ swarmBusy: true, swarmStopConfirm: false });
+    try {
+      await activeClient.call('swarm.stop', {});
+      store.update({
+        noticeBanner: 'Swarm stop requested.',
+        noticeTone: 'warn',
+      });
+      await syncSwarm();
+    } catch (err) {
+      store.update({
+        noticeBanner: 'Failed to stop swarm: ' + String((err && err.message) || err),
+        noticeTone: 'err',
+      });
+    } finally {
+      store.update({ swarmBusy: false });
+    }
   }
 
   async function syncAgents() {
@@ -3456,6 +5069,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         optimisticUserMsg: null,
         optimisticSteers: [],
         autoRefineCards: [],
+        streamNotices: [],
+        goalProgress: null,
         mobileView: 'canvas',
       });
     } catch (_) {}
@@ -3476,6 +5091,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         optimisticUserMsg: null,
         optimisticSteers: [],
         autoRefineCards: [],
+        streamNotices: [],
+        goalProgress: null,
         mobileView: 'canvas',
       });
       await syncAllData();
@@ -3558,7 +5175,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     // Immediate non-aborting commands: work identically both idle AND while streaming!
     if (cmd === '/diff') { clearDraft(); selectTab('diffs'); await syncDiff(); return true; }
     if (cmd === '/gates') { clearDraft(); selectTab('gates'); await syncGates(); return true; }
-    if (cmd === '/agents') { clearDraft(); selectTab('agents'); await syncAgents(); return true; }
+    if (cmd === '/agents') { clearDraft(); selectTab('agents'); await Promise.all([syncAgents(), syncSwarm()]); return true; }
+    if (cmd === '/swarm') { clearDraft(); selectTab('agents'); await Promise.all([syncSwarm(), syncAgents()]); return true; }
     if (cmd === '/verify') { clearDraft(); selectTab('proofs'); await syncProofs(); return true; }
     if (cmd === '/byos') { clearDraft(); selectTab('byos'); await syncByos(); return true; }
     if (cmd === '/doctor') {
@@ -3601,7 +5219,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (cmd === '/help') {
       clearDraft();
       store.update({
-        noticeBanner: 'Commands: /diff, /gates, /agents, /verify, /byos, /doctor, /expand (Ctrl+O), /auto-refine [on|off|status], /help. Idle only: /clear, /new. Palette: Ctrl+K.',
+        noticeBanner: 'Commands: /diff, /gates, /agents, /swarm, /verify, /byos, /doctor, /expand (Ctrl+O), /auto-refine [on|off|status], /help. Idle only: /clear, /new. Palette: Ctrl+K.',
         noticeTone: '',
       });
       return true;
@@ -3640,6 +5258,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         optimisticUserMsg: null,
         optimisticSteers: [],
         autoRefineCards: [],
+        streamNotices: [],
+        goalProgress: null,
         noticeBanner: 'Cleared viewport · session context retained (Sync to reload, /new for fresh session).',
         noticeTone: '',
       });
@@ -3759,9 +5379,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       });
     } finally {
       const completedRefines = activeRefines.slice();
+      const completedNotices = activeStreamNotices.slice();
       resetStreamLeaf();
       store.update({ turnRunning: false });
-      await syncAllData({ turnFinished: true, completedRefines });
+      await syncAllData({ turnFinished: true, completedRefines, completedNotices });
     }
   }
 
@@ -4011,6 +5632,26 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   });
 
+  // Optional test-only hook (100% inert in browsers) for Node DOM verification
+  if (typeof globalThis !== 'undefined' && globalThis.__ARAH_EXPORT_TEST_API__) {
+    globalThis.__ARAH_TEST_API__ = {
+      store,
+      handleLiveEvent,
+      setClient: (c) => { activeClient = c; },
+      syncSwarm,
+      postSwarmMessage,
+      fetchWorkerDiff,
+      mergeSwarmWorker,
+      stopSwarmRun,
+      selectTab,
+      renderMarkdownDom,
+      formatElapsedMs,
+      summarizeWriteFileTool,
+      MAX_SWARM_BOARD_ENTRIES,
+      MAX_SWARM_WORKERS,
+    };
+  }
+
   // Initial synchronous render + one-shot health check + auto-connect if #pair= was supplied
   render(store.getSnapshot(), null);
   pollHealthOnce();
@@ -4137,7 +5778,7 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         }
       });
       postRpc('ui/initialize', {
-        appInfo: { name: 'arah-agent-console', version: '0.5.1' },
+        appInfo: { name: 'arah-agent-console', version: '0.5.2' },
         appCapabilities: {},
         protocolVersion: '2026-01-26'
       }).then((res) => {

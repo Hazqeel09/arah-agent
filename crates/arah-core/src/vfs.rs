@@ -125,18 +125,21 @@ impl InternalVFS {
     }
 
     fn read_file_rel(&self, raw: &str) -> Result<String> {
+        let root_raw = crate::swarm::current_workspace_override()
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let root = fs::canonicalize(&root_raw).unwrap_or(root_raw);
         let p = Path::new(raw);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.workspace_root.join(p)
+            root.join(p)
         };
         let canon = fs::canonicalize(&candidate)
             .map_err(|e| ArahError::Runtime(format!("VFS file:// cannot resolve '{raw}': {e}")))?;
-        if !canon.starts_with(&self.workspace_root) {
+        if !canon.starts_with(&root) {
             return Err(ArahError::Security(format!(
                 "VFS file:// escape denied: '{raw}' resolves outside '{}'",
-                self.workspace_root.display()
+                root.display()
             )));
         }
         reject_special_file(&canon)?;

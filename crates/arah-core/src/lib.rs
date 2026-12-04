@@ -5,36 +5,40 @@ pub mod calltrace;
 pub mod context_mgr;
 pub mod continual;
 pub mod edit;
+pub mod goal;
 pub mod loop_engine;
 pub mod pipeline;
 pub mod providers;
 pub mod session;
 pub mod subagent;
+pub mod swarm;
 pub mod ttsr;
 pub mod vfs;
 
 pub use byos::{
     AcpSubscriptionProvider, ByosKind, ByosProbeReport, ClaudeCliProvider, CodexAppServerProvider,
-    default_arah_mcp_injection, default_arah_mcp_injection_for, find_executable_in_path,
-    format_messages_for_cli_turn, is_byos_provider_name, probe_all_byos_clis, probe_byos_cli,
-    split_cli_command,
+    build_byos_provider, default_arah_mcp_injection, default_arah_mcp_injection_for,
+    find_executable_in_path, format_messages_for_cli_turn, is_byos_provider_name,
+    probe_all_byos_clis, probe_byos_cli, split_cli_command,
 };
 pub use calltrace::{CallTrace, CallTraceBlob, CallTraceRecord, CallTraceVerifyReport};
 pub use context_mgr::{
-    ContextBuildResult, ContextEditOutcome, ContextManager, MaskingPolicy, WorkingContextBridge,
+    AnchoredTokenHint, ContextBuildResult, ContextEditOutcome, ContextManager, MaskingPolicy,
+    WorkingContextBridge,
 };
 pub use continual::{
     AutoRefineEvent, AutoRefineTriggerState, ContinualHarness, EntryKind, EntryScope,
     HarnessRevision, capture_workspace_fingerprint, capture_worktree_fingerprint,
 };
 pub use edit::{
-    HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
-    normalize_copied_prefixes,
+    HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_file_tag, compute_line_tag,
+    format_tagged_lines, normalize_copied_prefixes,
 };
+pub use goal::{GoalCriterion, GoalRecord, GoalStatus, GoalStore};
 pub use loop_engine::{AgentLoop, LoopTurnOutcome, redact_operations_only};
 pub use pipeline::{
-    FRONTIER_CORE_TOOLS, GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler,
-    ToolSpec, ToolStepSnapshot,
+    FRONTIER_ARAH_CORE_TOOLS, FRONTIER_CORE_TOOLS, FRONTIER_DEMOTIC_CORE_TOOLS, GuardVerdict,
+    MonotonicGuard, ToolExecutionPipeline, ToolHandler, ToolSpec, ToolStepSnapshot,
 };
 pub use providers::{
     AbortSignal, AnthropicProvider, LlmProvider, MockProvider, ModelPricing, ModelResponse,
@@ -43,7 +47,19 @@ pub use providers::{
     parse_tool_arguments_recoverably, resolve_api_key,
 };
 pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};
-pub use subagent::{SubagentState, SubagentSummary, SubagentSupervisor, current_subagent_depth};
+pub use subagent::{
+    SubagentGuardBlock, SubagentSpawnOptions, SubagentState, SubagentSummary, SubagentSupervisor,
+    current_subagent_depth,
+};
+pub use swarm::{
+    DEFAULT_LEASE_TTL_MS, DEFAULT_SWARM_MAX_WORKERS, MAX_CONSECUTIVE_AUTO_WAKES, MAX_MESSAGE_BYTES,
+    MAX_SWARM_WORKERS, RATE_LIMIT_MAX_POSTS, RATE_LIMIT_WINDOW_MS, SwarmActorContext,
+    SwarmArtifactReceipt, SwarmBoardEntry, SwarmCoordinator, SwarmEntryKind, SwarmManifest,
+    SwarmStatusSnapshot, SwarmWaitResult, SwarmWorkerRecord, SwarmWorkerRole, current_swarm_actor,
+    current_workspace_override, extract_mentions, is_mutating_shell_command,
+    make_swarm_protocol_guard, scope_swarm_execution, status_snapshot_to_json,
+    validate_swarm_worker_name,
+};
 pub use ttsr::{TtsrEngine, TtsrMatch, TtsrRuleSpec, TtsrSeverity};
 pub use vfs::{InternalVFS, SchemeHandler};
 
@@ -1709,5 +1725,956 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn iter1_deepseek_flash_context_window_frontier_tier_and_reasoning_strip() {
+        let p_flash = lookup_model_pricing("deepseek", "deepseek-flash").unwrap();
+        assert_eq!(p_flash.context_window, 1_048_576);
+        let p_v4 = lookup_model_pricing("deepseek", "deepseek-v4").unwrap();
+        assert_eq!(p_v4.context_window, 1_048_576);
+        let p_chat = lookup_model_pricing("deepseek", "deepseek-chat").unwrap();
+        assert_eq!(p_chat.context_window, 128_000);
+        let p_reasoner = lookup_model_pricing("deepseek", "deepseek-reasoner").unwrap();
+        assert_eq!(p_reasoner.context_window, 128_000);
+
+        assert_eq!(
+            arah_config::resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-flash"),
+            "frontier"
+        );
+        assert_eq!(
+            arah_config::resolve_harness_tier("hybrid", "auto", "deepseek", "deepseek-v4"),
+            "frontier"
+        );
+        assert_eq!(
+            arah_config::resolve_harness_tier("hybrid", "auto", "gemini", "gemini-flash-lite"),
+            "guided"
+        );
+        assert_eq!(
+            arah_config::resolve_harness_tier("hybrid", "auto", "openai", "gpt-5-mini"),
+            "guided"
+        );
+
+        let prov = OpenAICompatibleProvider::new(arah_config::ProviderConfig {
+            name: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            api_base: "https://api.deepseek.com/v1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut old_assistant = ChatMessage::simple("assistant", "old answer");
+        old_assistant.reasoning_content = Some("stale historical reasoning".into());
+        let mut active_assistant = ChatMessage::simple("assistant", "");
+        active_assistant.reasoning_content = Some("active turn reasoning".into());
+        active_assistant.tool_calls = vec![ToolCallRequest {
+            call_id: "c1".into(),
+            name: "probe".into(),
+            arguments: serde_json::json!({}),
+        }];
+        let tool_reply = ChatMessage {
+            role: "tool".into(),
+            content: "{\"ok\":true}".into(),
+            entry_id: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".into()),
+            tool_name: Some("probe".into()),
+            reasoning_content: None,
+            thinking_signature: None,
+            ephemeral: false,
+        };
+        let msgs = vec![
+            ChatMessage::simple("system", "sys"),
+            ChatMessage::simple("user", "first question"),
+            old_assistant,
+            ChatMessage::simple("user", "second question"),
+            active_assistant,
+            tool_reply,
+            ChatMessage::ephemeral_user("[harness] step 2 | tape 0 | tier=frontier"),
+        ];
+        let body = prov.build_request_body(&msgs, &[], false);
+        let wire_msgs = body["messages"].as_array().unwrap();
+        let old_wire = wire_msgs
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["content"] == "old answer")
+            .unwrap();
+        assert!(old_wire.get("reasoning_content").is_none());
+        let active_wire = wire_msgs
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+            .unwrap();
+        assert_eq!(
+            active_wire["reasoning_content"],
+            serde_json::json!("active turn reasoning")
+        );
+    }
+
+    #[tokio::test]
+    async fn iter1_usage_anchored_persistent_compaction_and_zero_context_anxiety() {
+        struct AnchoredCompactionProvider {
+            step: Mutex<usize>,
+            captured: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for AnchoredCompactionProvider {
+            async fn complete(
+                &self,
+                messages: &[ChatMessage],
+                _tools: &[ToolSpec],
+            ) -> arah_types::Result<ModelResponse> {
+                self.captured.lock().unwrap().push(messages.to_vec());
+                let mut s = self.step.lock().unwrap();
+                let cur = *s;
+                *s += 1;
+
+                let has_summary = messages
+                    .iter()
+                    .any(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"));
+                // Report a high real provider prompt_tokens count BEFORE compaction so the
+                // usage anchor triggers proactive compaction even on concise messages, then
+                // a low count once history is permanently compacted!
+                let prompt_tokens = if has_summary {
+                    180
+                } else if cur >= 4 {
+                    950
+                } else {
+                    400
+                };
+                let usage = TokenUsage {
+                    input_tokens: prompt_tokens,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    input_includes_cached: true,
+                };
+                if cur < 10 {
+                    Ok(ModelResponse {
+                        content: format!("step {cur} notes {}", "x".repeat(80)),
+                        tool_calls: vec![ToolCallRequest {
+                            call_id: format!("c_{cur}"),
+                            name: "probe_step".into(),
+                            arguments: serde_json::json!({"step": cur}),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        reasoning_content: None,
+                        thinking_signature: None,
+                        usage,
+                    })
+                } else {
+                    Ok(ModelResponse {
+                        content: "Completed all 10 steps cleanly.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        reasoning_content: None,
+                        thinking_signature: None,
+                        usage,
+                    })
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Vec<ChatMessage>>::new()));
+        let provider = Arc::new(AnchoredCompactionProvider {
+            step: Mutex::new(0),
+            captured: Arc::clone(&captured),
+        });
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.register_tool(
+            ToolSpec {
+                name: "probe_step".into(),
+                description: "returns step payload".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(|args| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({"step": args["step"], "pad": "v".repeat(60)}))
+                })
+            }),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.loop_cfg.max_turns = 16;
+        cfg.loop_cfg.context_token_budget = 1000;
+        cfg.loop_cfg.compaction_trigger_ratio = 0.80;
+        cfg.loop_cfg.auto_compact_in_frontier = true;
+        cfg.loop_cfg.emit_resource_meter = true;
+
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess"), Some("s_comp"), "comp").unwrap(),
+        ));
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 1024)));
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        let ctx_mgr = ContextManager::new("Stable prefix.", 1000, 0.80);
+
+        let compaction_events = Arc::new(Mutex::new(Vec::<(usize, usize, String)>::new()));
+        let ce_c = Arc::clone(&compaction_events);
+        let mut agent = AgentLoop::new(
+            cfg,
+            provider,
+            pipe,
+            Arc::clone(&session),
+            tape,
+            ctx_mgr,
+            ttsr,
+            None,
+        )
+        .with_stream_sink(Arc::new(move |ev| {
+            if let StreamEvent::Compaction {
+                before_tokens,
+                after_tokens,
+                summary_preview,
+            } = ev
+            {
+                ce_c.lock()
+                    .unwrap()
+                    .push((before_tokens, after_tokens, summary_preview));
+            }
+        }));
+
+        let out = agent.run_turn("Run 10 probes", None).await.unwrap();
+        assert!(out.compacted);
+        assert!(!compaction_events.lock().unwrap().is_empty());
+
+        // Inspect all captured LLM requests:
+        // 1) After compaction fires on turn 6, the recent tail ("step 4 notes") is preserved
+        //    verbatim AND across the next 5 turns the persisted checkpoint stays active so
+        //    pre-compaction messages ("step 0 notes") NEVER resurrect!
+        let reqs = captured.lock().unwrap();
+        let first_comp_idx = reqs
+            .iter()
+            .position(|msgs| {
+                msgs.iter()
+                    .any(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"))
+            })
+            .expect("expected compaction summary in wire messages");
+        assert!(
+            reqs[first_comp_idx]
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.contains("step 4 notes")),
+            "expected recent tail message 'step 4 notes' preserved across compaction"
+        );
+        assert!(reqs.len() > first_comp_idx + 4);
+        for later in &reqs[first_comp_idx + 1..] {
+            assert!(
+                later
+                    .iter()
+                    .any(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY")),
+                "persisted compaction checkpoint disappeared on subsequent turn!"
+            );
+            assert!(
+                !later
+                    .iter()
+                    .any(|m| m.role == "assistant" && m.content.contains("step 0 notes")),
+                "old pre-compaction assistant message resurrected after compaction!"
+            );
+        }
+
+        // 2) Verify ZERO context anxiety tokens (`%`, `/max_turns`, `ctx `) in `[harness]` meter!
+        let mut saw_harness_meter = false;
+        for msgs in reqs.iter() {
+            for m in msgs {
+                if m.content.contains("[harness]") {
+                    saw_harness_meter = true;
+                    assert!(
+                        !m.content.contains('%'),
+                        "harness meter leaked percentage anxiety trigger: {}",
+                        m.content
+                    );
+                    assert!(
+                        !m.content.contains("/16") && !m.content.contains("/1000"),
+                        "harness meter leaked denominator anxiety trigger: {}",
+                        m.content
+                    );
+                    assert!(
+                        !m.content.contains("ctx "),
+                        "harness meter leaked ctx meter trigger: {}",
+                        m.content
+                    );
+                }
+            }
+        }
+        assert!(saw_harness_meter);
+    }
+
+    #[tokio::test]
+    async fn iter1_durable_goal_store_and_continuation_driver_with_stall_limit() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_goal");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. GoalStore persistence, checklist, pause/resume, corrupt recovery, clear
+        let mut gs = GoalStore::open(&ws);
+        assert!(gs.current().is_none());
+        let rec = gs.set_objective("Deliver verified pipeline", 10).unwrap();
+        assert_eq!(rec.status, GoalStatus::Active);
+        assert_eq!(gs.active_objective(), Some("Deliver verified pipeline"));
+        gs.update_checklist(vec![GoalCriterion {
+            id: "c1".into(),
+            description: "All tests pass".into(),
+            done: true,
+            evidence: Some("cargo test ok".into()),
+        }])
+        .unwrap();
+        let brief = gs.render_goal_brief().unwrap();
+        assert!(brief.contains("Deliver verified pipeline"));
+        assert!(brief.contains("[x] c1"));
+
+        let reloaded = GoalStore::open(&ws);
+        assert_eq!(reloaded.current().unwrap().id, rec.id);
+        assert_eq!(reloaded.current().unwrap().checklist.len(), 1);
+
+        gs.pause().unwrap();
+        assert!(gs.active_objective().is_none());
+        gs.resume().unwrap();
+        assert_eq!(gs.active_objective(), Some("Deliver verified pipeline"));
+
+        fs::write(gs.path(), "{corrupt json").unwrap();
+        assert!(GoalStore::open(&ws).current().is_none());
+        gs.clear().unwrap();
+
+        // 2. Continuation driver loops across premature stop until goal(complete) is called!
+        let shared_goal = Arc::new(RwLock::new(GoalStore::open(&ws)));
+        shared_goal
+            .write()
+            .unwrap()
+            .set_objective("Finish full benchmark suite", 10)
+            .unwrap();
+
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.register_tool(
+            ToolSpec {
+                name: "run_step".into(),
+                description: "execute work step".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": true, "step": 1})) })),
+        )
+        .unwrap();
+        let goal_ref = Arc::clone(&shared_goal);
+        pipe.register_tool(
+            ToolSpec {
+                name: "goal".into(),
+                description: "manage durable goal".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(move |args| {
+                let goal_ref = Arc::clone(&goal_ref);
+                Box::pin(async move {
+                    let action = args["action"].as_str().unwrap_or("");
+                    if action == "complete" {
+                        let summary = args["summary"].as_str().unwrap_or("done");
+                        let r = goal_ref.write().unwrap().mark_completed(summary)?;
+                        return Ok(serde_json::json!({"status": r.status.as_str()}));
+                    }
+                    Ok(serde_json::json!({"status": "ok"}))
+                })
+            }),
+        )
+        .unwrap();
+
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse::text_only("Stopping here - context is 85%."),
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_work".into(),
+                    name: "run_step".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("Partial progress made; want me to proceed?"),
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_done".into(),
+                    name: "goal".into(),
+                    arguments: serde_json::json!({"action": "complete", "summary": "All benchmarks verified."}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("All benchmarks verified and goal completed."),
+        ]));
+
+        let goal_statuses = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gs_c = Arc::clone(&goal_statuses);
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess_g1"), Some("sg1"), "g1").unwrap(),
+        ));
+        let mut agent = AgentLoop::new(
+            Config::default(),
+            provider,
+            pipe,
+            Arc::clone(&session),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("bg1"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_goal_store(Arc::clone(&shared_goal))
+        .with_stream_sink(Arc::new(move |ev| {
+            if let StreamEvent::GoalProgress { status, .. } = ev {
+                gs_c.lock().unwrap().push(status);
+            }
+        }));
+
+        let out = agent
+            .run_turn("Execute benchmark goal", None)
+            .await
+            .unwrap();
+        assert_eq!(out.goal_status.as_deref(), Some("completed"));
+        assert_eq!(out.goal_rounds_executed, 2);
+        assert_eq!(
+            *goal_statuses.lock().unwrap(),
+            vec![
+                "continuing".to_string(),
+                "continuing".to_string(),
+                "completed".to_string()
+            ]
+        );
+        assert!(
+            session
+                .read()
+                .unwrap()
+                .entries()
+                .iter()
+                .any(|e| e.content.contains("<goal_round")
+                    && e.metadata.get("goal_round") == Some(&serde_json::Value::Bool(true)))
+        );
+
+        // 3. Zero-progress stall limit stops cleanly after `goal_stall_limit` rounds
+        let ws_stall = tmp.path().join("ws_stall");
+        fs::create_dir_all(&ws_stall).unwrap();
+        let stall_goal = Arc::new(RwLock::new(GoalStore::open(&ws_stall)));
+        stall_goal
+            .write()
+            .unwrap()
+            .set_objective("Never finishes", 10)
+            .unwrap();
+        let mut stall_cfg = Config::default();
+        stall_cfg.loop_cfg.goal_stall_limit = 2;
+
+        let stall_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let se_c = Arc::clone(&stall_events);
+        let mut stall_agent = AgentLoop::new(
+            stall_cfg,
+            Arc::new(MockProvider::new(vec![
+                ModelResponse::text_only("Still thinking without tools 1."),
+                ModelResponse::text_only("Still thinking without tools 2."),
+                ModelResponse::text_only("Should never run."),
+            ])),
+            Arc::new(ToolExecutionPipeline::new(None)),
+            Arc::new(RwLock::new(
+                SessionStore::open_or_create(tmp.path().join("sess_st"), Some("sst"), "st")
+                    .unwrap(),
+            )),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("bst"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_goal_store(stall_goal)
+        .with_stream_sink(Arc::new(move |ev| {
+            if let StreamEvent::GoalProgress { status, .. } = ev {
+                se_c.lock().unwrap().push(status);
+            }
+        }));
+
+        let stall_out = stall_agent.run_turn("Do work", None).await.unwrap();
+        assert_eq!(stall_out.turns_executed, 2);
+        assert_eq!(stall_out.goal_rounds_executed, 2);
+        assert_eq!(
+            *stall_events.lock().unwrap(),
+            vec!["continuing".to_string(), "stalled".to_string()]
+        );
+    }
+
+    #[test]
+    fn iter1_ranked_tool_search_partial_match_and_plugin_aware_frontier_tools() {
+        let pipe = ToolExecutionPipeline::new(None);
+        let noop: ToolHandler = Arc::new(|_| Box::pin(async { Ok(serde_json::json!({})) }));
+        for name in FRONTIER_CORE_TOOLS {
+            pipe.register_tool(
+                ToolSpec {
+                    name: (*name).into(),
+                    description: format!("core tool {name}"),
+                    parameters: serde_json::json!({"type": "object"}),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::clone(&noop),
+            )
+            .unwrap();
+        }
+        for i in 0..5 {
+            pipe.register_tool(
+                ToolSpec {
+                    name: format!("extra_core_{i}"),
+                    description: "extra core utility".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::clone(&noop),
+            )
+            .unwrap();
+        }
+
+        // Pure core profile stays <= 13 tools (13-tool progressive disclosure budget including `swarm`)
+        let core_active = pipe.snapshot().active_specs(true);
+        assert_eq!(core_active.len(), FRONTIER_CORE_TOOLS.len());
+        assert!(core_active.len() <= 13);
+
+        // Register Arah plugin tools -> FRONTIER_ARAH_CORE_TOOLS promoted deterministically
+        for name in FRONTIER_ARAH_CORE_TOOLS {
+            let (desc, params) = match *name {
+                "arah_donor_inspect" => (
+                    "Inspect donor checkpoint tensors, encoder hidden shapes, and architecture.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "donor_path": {"type": "string"},
+                            "digest_mode": {"type": "string", "enum": ["eager", "parallel", "on_access"]}
+                        }
+                    }),
+                ),
+                "arah_xfer_and_surgery_audit" => (
+                    "Audit cross-architecture layer transfer, surgery mapping, and donor layer selection.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "transfer_strategy": {"type": "string", "enum": ["cka_layer_selection", "linear_align"]}
+                        }
+                    }),
+                ),
+                _ => (
+                    "Arah scientific workflow tool.",
+                    serde_json::json!({"type": "object"}),
+                ),
+            };
+            pipe.register_tool(
+                ToolSpec {
+                    name: (*name).into(),
+                    description: desc.into(),
+                    parameters: params,
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::clone(&noop),
+            )
+            .unwrap();
+        }
+        pipe.register_tool(
+            ToolSpec {
+                name: "arah_extra_hidden".into(),
+                description: "Hidden non-core arah tool.".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            Arc::clone(&noop),
+        )
+        .unwrap();
+
+        let arah_active = pipe.snapshot().active_specs(true);
+        let arah_names: Vec<&str> = arah_active.iter().map(|s| s.name.as_str()).collect();
+        for req in FRONTIER_ARAH_CORE_TOOLS {
+            assert!(
+                arah_names.contains(req),
+                "missing promoted arah tool {req}: {arah_names:?}"
+            );
+        }
+        assert!(!arah_names.contains(&"arah_extra_hidden"));
+
+        // Ranked partial-match query MUST return > 0 tools even when no single tool contains all 6 words
+        let found = pipe.search_specs(
+            "distillation encoder donor transfer layer selection",
+            None,
+            10,
+        );
+        assert!(!found.is_empty());
+        assert!(
+            found
+                .iter()
+                .take(2)
+                .any(|s| s.name == "arah_xfer_and_surgery_audit" || s.name == "arah_donor_inspect"),
+            "expected arah donor/transfer tools at top, got: {:?}",
+            found.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+
+        // Matches parameter property enum values too
+        let enum_found = pipe.search_specs("on_access", None, 5);
+        assert!(enum_found.iter().any(|s| s.name == "arah_donor_inspect"));
+
+        // Demotic-only profile (without arah) promotes demotic core tools
+        let dem_pipe = ToolExecutionPipeline::new(None);
+        for name in ["tool_search", "tool_invoke", "shell_run"] {
+            dem_pipe
+                .register_tool(
+                    ToolSpec {
+                        name: name.into(),
+                        description: "core".into(),
+                        parameters: serde_json::json!({"type": "object"}),
+                        concurrency_safe: true,
+                        owner_plugin: "core".into(),
+                    },
+                    Arc::clone(&noop),
+                )
+                .unwrap();
+        }
+        for name in ["demotic_openbox_brief", "demotic_call", "demotic_other"] {
+            dem_pipe
+                .register_tool(
+                    ToolSpec {
+                        name: name.into(),
+                        description: "demotic".into(),
+                        parameters: serde_json::json!({"type": "object"}),
+                        concurrency_safe: true,
+                        owner_plugin: "demotic".into(),
+                    },
+                    Arc::clone(&noop),
+                )
+                .unwrap();
+        }
+        let dem_names: Vec<String> = dem_pipe
+            .snapshot()
+            .active_specs(true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(dem_names.contains(&"demotic_openbox_brief".to_string()));
+        assert!(dem_names.contains(&"demotic_call".to_string()));
+        assert!(!dem_names.contains(&"demotic_other".to_string()));
+    }
+
+    #[test]
+    fn iter1_hashline_file_tag_normalized_tags_batch_mismatch_and_dev_null_diff() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_edit");
+        fs::create_dir_all(&ws).unwrap();
+        let mut ed = HashlineEditor::new(&ws).unwrap();
+
+        // 1. New file write emits `--- /dev/null`, `is_new_file = true`, and records `file_tag`
+        let written = ed
+            .write_file_atomic("src/demo.py", "x = 1\ny = 2\nz = 3\n", true)
+            .unwrap();
+        assert!(written.is_new_file);
+        assert!(written.diff.contains("--- /dev/null"));
+        assert_eq!(written.file_tag, compute_file_tag("x = 1\ny = 2\nz = 3\n"));
+
+        // 2. Immediate follow-up edit using ONLY normalized uppercase `#FILE_TAG` and empty `start_tag`!
+        let upper_ft = format!("#{}", written.file_tag.to_ascii_uppercase());
+        let edited1 = ed
+            .apply_edits_with_file_tag(
+                "src/demo.py",
+                &[HashlineEditOp {
+                    start_line: 2,
+                    start_tag: String::new(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["y = 20".into()],
+                }],
+                Some(&upper_ft),
+                true,
+            )
+            .unwrap();
+        assert!(!edited1.is_new_file);
+        assert!(
+            edited1
+                .updated_anchors
+                .as_deref()
+                .is_some_and(|a| a.contains("y = 20"))
+        );
+
+        // 3. Normalized line tags: `[1#UPPER]`, `3#UPPER`
+        let t1 = compute_line_tag("x = 1").to_ascii_uppercase();
+        let t3 = compute_line_tag("z = 3").to_ascii_uppercase();
+        let edited2 = ed
+            .apply_edits_with_file_tag(
+                "src/demo.py",
+                &[
+                    HashlineEditOp {
+                        start_line: 1,
+                        start_tag: format!("[1#{t1}]"),
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec!["x = 10".into()],
+                    },
+                    HashlineEditOp {
+                        start_line: 3,
+                        start_tag: format!("3#{t3}"),
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec!["z = 30".into()],
+                    },
+                ],
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.join("src/demo.py")).unwrap(),
+            "x = 10\ny = 20\nz = 30\n"
+        );
+
+        // 4. Batch mismatch distinguishes missing start_tag vs stale anchor and shows current file_tag
+        let batch_err = ed
+            .apply_edits_with_file_tag(
+                "src/demo.py",
+                &[
+                    HashlineEditOp {
+                        start_line: 1,
+                        start_tag: String::new(),
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec!["a".into()],
+                    },
+                    HashlineEditOp {
+                        start_line: 3,
+                        start_tag: "dead".into(),
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec!["b".into()],
+                    },
+                ],
+                None,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(batch_err.contains("missing start_tag"));
+        assert!(batch_err.contains("stale anchor"));
+        assert!(batch_err.contains(&format!("current file_tag=#{}", edited2.file_tag)));
+        assert!(batch_err.contains("Current context:"));
+
+        // 5. External modification invalidates old `file_tag` (zero-intervening-edit proof)
+        fs::write(ws.join("src/demo.py"), "x = 999\ny = 20\nz = 30\n").unwrap();
+        let stale_ft_err = ed
+            .apply_edits_with_file_tag(
+                "src/demo.py",
+                &[HashlineEditOp {
+                    start_line: 2,
+                    start_tag: String::new(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["y = 200".into()],
+                }],
+                Some(&edited2.file_tag),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(stale_ft_err.contains("stale file_tag"));
+    }
+
+    #[tokio::test]
+    async fn iter1_subagent_cancel_safe_timeout_panic_recovery_live_progress_and_guard_blocks() {
+        struct SlowProvider {
+            delay_ms: u64,
+            reply: String,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for SlowProvider {
+            async fn complete(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolSpec],
+            ) -> arah_types::Result<ModelResponse> {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                Ok(ModelResponse::text_only(self.reply.clone()))
+            }
+        }
+
+        struct PanicProvider;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for PanicProvider {
+            async fn complete(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolSpec],
+            ) -> arah_types::Result<ModelResponse> {
+                panic!("simulated worker crash");
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.register_tool(
+            ToolSpec {
+                name: "secret_tool".into(),
+                description: "restricted tool".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": true})) })),
+        )
+        .unwrap();
+        pipe.add_monotonic_guard(
+            "deny_secret",
+            Arc::new(|req| {
+                let block = req.name == "secret_tool";
+                Box::pin(async move {
+                    if block {
+                        Ok(GuardVerdict::Block(
+                            "secret_tool forbidden by policy".into(),
+                        ))
+                    } else {
+                        Ok(GuardVerdict::Allow)
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+        let sup = SubagentSupervisor::new(
+            Config::default(),
+            tmp.path().join("sessions"),
+            pipe,
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 4096))),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        );
+
+        let progress_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let pe_c = Arc::clone(&progress_events);
+        sup.set_parent_stream_sink(Some(Arc::new(move |ev| {
+            if let StreamEvent::SubagentProgress {
+                subagent_id, state, ..
+            } = ev
+            {
+                pe_c.lock().unwrap().push((subagent_id, state));
+            }
+        })));
+
+        // 1. Cancel-safe `collect_with_timeout`: short timeout returns Running + timed_out=true
+        //    WITHOUT killing/detaching child, and subsequent `collect` receives Completed!
+        let slow = sup
+            .spawn_with_options(
+                "slow_worker",
+                "work",
+                None,
+                0,
+                Arc::new(SlowProvider {
+                    delay_ms: 180,
+                    reply: "slow result ok".into(),
+                }),
+                Some(4),
+                None,
+            )
+            .await
+            .unwrap();
+        let peek = sup
+            .collect_with_timeout(&slow.subagent_id, Some(0.03))
+            .await
+            .unwrap();
+        assert_eq!(peek.state, SubagentState::Running);
+        assert!(peek.timed_out);
+        let done = sup.collect(&slow.subagent_id).await.unwrap();
+        assert_eq!(done.state, SubagentState::Completed);
+        assert_eq!(done.final_response.as_deref(), Some("slow result ok"));
+        assert!(!done.timed_out);
+
+        // 2. Panic recovery: worker panic ALWAYS transitions state to Failed (never stuck Running)
+        let panicked = sup
+            .spawn("crasher", "boom", None, 0, Arc::new(PanicProvider))
+            .await
+            .unwrap();
+        let crashed = sup.collect(&panicked.subagent_id).await.unwrap();
+        assert_eq!(crashed.state, SubagentState::Failed);
+        assert!(
+            crashed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated worker crash"))
+        );
+
+        // 3. Guard transparency: blocked child tool call captured in `guard_blocks` + inbox!
+        let guarded_provider = Arc::new(MockProvider::new(vec![
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_sec".into(),
+                    name: "secret_tool".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("Blocked by deny_secret; reporting transparently."),
+        ]));
+        let guarded = sup
+            .spawn("auditor", "check", None, 0, guarded_provider)
+            .await
+            .unwrap();
+        let guarded_done = sup.collect(&guarded.subagent_id).await.unwrap();
+        assert_eq!(guarded_done.state, SubagentState::Completed);
+        assert_eq!(guarded_done.guard_blocks.len(), 1);
+        assert_eq!(guarded_done.guard_blocks[0].guard_id, "deny_secret");
+
+        let inbox = sup.drain_coalesced_inbox().await.unwrap();
+        assert!(inbox.contains("[GUARD BLOCKED: secret_tool by deny_secret:"));
+        assert!(inbox.contains("simulated worker crash"));
+        assert!(!progress_events.lock().unwrap().is_empty());
+
+        // 4. `collect_many(wait_any=true)` + cooperative `cancel` on a slow worker
+        let fast = sup
+            .spawn(
+                "fast",
+                "go",
+                None,
+                0,
+                Arc::new(SlowProvider {
+                    delay_ms: 20,
+                    reply: "fast done".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let very_slow = sup
+            .spawn(
+                "very_slow",
+                "wait",
+                None,
+                0,
+                Arc::new(SlowProvider {
+                    delay_ms: 5000,
+                    reply: "never".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let many = sup
+            .collect_many(
+                &[fast.subagent_id.clone(), very_slow.subagent_id.clone()],
+                Some(2.0),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(many.len(), 2);
+        assert_eq!(many[0].state, SubagentState::Completed);
+        let cancelled = sup.cancel(&very_slow.subagent_id).await.unwrap();
+        assert_eq!(cancelled.state, SubagentState::Cancelled);
     }
 }
