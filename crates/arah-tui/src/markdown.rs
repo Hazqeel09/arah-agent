@@ -50,6 +50,121 @@ pub fn render_context_bar(used_tokens: usize, budget_tokens: usize, slots: usize
     format!("{}{} {pct}%", "█".repeat(filled), "░".repeat(w - filled))
 }
 
+/// 3-state live detail disclosure tier (`Ctrl+O` cycle, modeled on `prime-agent/chrome.rs`):
+/// - `Compact`: quiet tool cards + final answers only
+/// - `Details`: adds thinking excerpts + inline file diffs
+/// - `Expanded`: shows full reasoning traces + raw tool output previews
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailLevel {
+    Compact,
+    Details,
+    Expanded,
+}
+
+impl DetailLevel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Details,
+            Self::Details => Self::Expanded,
+            Self::Expanded => Self::Compact,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Details => "details",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
+/// Renders a crisp, 2-line borderless startup header (product register: zero boxy card clutter).
+#[allow(clippy::too_many_arguments)]
+pub fn render_compact_header(
+    theme: &ResolvedTheme,
+    version: &str,
+    profile: &str,
+    workspace: &str,
+    tool_count: usize,
+    guard_count: usize,
+    provider_label: &str,
+    provider_ready: bool,
+    width: usize,
+) -> String {
+    let w = width.clamp(24, 100);
+    let line1 = truncate_to_width(
+        &format!("arah-agent v{version} · {profile} · {workspace}"),
+        w.saturating_sub(2),
+    );
+    let prov_dot = if provider_ready { "●" } else { "○" };
+    let prov_sgr = if provider_ready {
+        &theme.ok_sgr
+    } else {
+        &theme.warn_sgr
+    };
+    let meta =
+        format!(" · {tool_count} tools · {guard_count} guards · / commands · @ files · /login");
+    let max_meta = w.saturating_sub(display_width(provider_label) + 4);
+    let meta_trim = truncate_to_width(&meta, max_meta);
+    format!(
+        " {}\n {} {}{}\n",
+        theme.paint(&format!("{}{}", theme.accent_sgr, theme.bold_sgr), &line1),
+        theme.paint(prov_sgr, prov_dot),
+        theme.paint(
+            prov_sgr,
+            &truncate_to_width(provider_label, w.saturating_sub(6))
+        ),
+        theme.paint(&theme.dim_sgr, &meta_trim),
+    )
+}
+
+/// Renders a quiet, collapsible-style thinking / reasoning excerpt block (`Ctrl+O`).
+pub fn render_thinking_block(
+    theme: &ResolvedTheme,
+    thinking: &str,
+    max_lines: usize,
+    width: usize,
+) -> String {
+    let clean_lines: Vec<&str> = thinking.lines().filter(|l| !l.trim().is_empty()).collect();
+    if clean_lines.is_empty() {
+        return String::new();
+    }
+    let w = width.clamp(24, 76);
+    let mut out = format!(
+        "  {} {}\n",
+        theme.paint(&theme.dim_sgr, "╭─"),
+        theme.paint(
+            &format!("{}{}", theme.dim_sgr, theme.italic_sgr),
+            &format!("thinking ({} lines)", clean_lines.len())
+        )
+    );
+    for l in clean_lines.iter().take(max_lines) {
+        let safe = truncate_to_width(&sanitize_display_text(l), w.saturating_sub(6));
+        out.push_str(&format!(
+            "  {} {}\n",
+            theme.paint(&theme.border_sgr, "│"),
+            theme.paint(&format!("{}{}", theme.dim_sgr, theme.italic_sgr), &safe)
+        ));
+    }
+    if clean_lines.len() > max_lines {
+        out.push_str(&format!(
+            "  {} {}\n",
+            theme.paint(&theme.border_sgr, "╰─"),
+            theme.paint(
+                &theme.dim_sgr,
+                &format!(
+                    "… +{} more lines (Ctrl+O to expand)",
+                    clean_lines.len() - max_lines
+                )
+            )
+        ));
+    } else {
+        out.push_str(&format!("  {}\n", theme.paint(&theme.border_sgr, "╰────")));
+    }
+    out
+}
+
 /// Renders a refined, uncluttered welcome header block committed once into scrollback.
 /// Safely clamps down to narrow terminals (`width.min(92)` without ever exceeding `width`).
 #[allow(clippy::too_many_arguments)]
@@ -218,16 +333,51 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
 
         if in_code {
             let safe = sanitize_display_text(raw_line);
-            let inner_code_w = w.saturating_sub(6).min(74);
-            let colored = highlight_code_line(theme, &code_lang, &safe);
-            let pad = inner_code_w.saturating_sub(display_width(&safe));
-            out.push_str(&format!(
-                "  {} {}{colored}{}{}\n",
-                theme.paint(&theme.border_sgr, "│"),
-                theme.code_bg_sgr,
-                " ".repeat(pad),
-                theme.reset_sgr
-            ));
+            let inner_code_w = w.saturating_sub(6).clamp(16, 86);
+            if display_width(&safe) <= inner_code_w {
+                let colored = highlight_code_line(theme, &code_lang, &safe);
+                let pad = inner_code_w.saturating_sub(display_width(&safe));
+                out.push_str(&format!(
+                    "  {} {}{colored}{}{}\n",
+                    theme.paint(&theme.border_sgr, "│"),
+                    theme.code_bg_sgr,
+                    " ".repeat(pad),
+                    theme.reset_sgr
+                ));
+            } else {
+                // Strictly wrap long code lines inside the `│` gutter so borders never tear!
+                let mut cur = String::new();
+                let mut cur_w = 0usize;
+                for ch in safe.chars() {
+                    let cw = display_width(&ch.to_string());
+                    if cur_w + cw > inner_code_w && !cur.is_empty() {
+                        let colored = highlight_code_line(theme, &code_lang, &cur);
+                        let pad = inner_code_w.saturating_sub(cur_w);
+                        out.push_str(&format!(
+                            "  {} {}{colored}{}{}\n",
+                            theme.paint(&theme.border_sgr, "│"),
+                            theme.code_bg_sgr,
+                            " ".repeat(pad),
+                            theme.reset_sgr
+                        ));
+                        cur.clear();
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+                if !cur.is_empty() {
+                    let colored = highlight_code_line(theme, &code_lang, &cur);
+                    let pad = inner_code_w.saturating_sub(cur_w);
+                    out.push_str(&format!(
+                        "  {} {}{colored}{}{}\n",
+                        theme.paint(&theme.border_sgr, "│"),
+                        theme.code_bg_sgr,
+                        " ".repeat(pad),
+                        theme.reset_sgr
+                    ));
+                }
+            }
             i += 1;
             continue;
         }
@@ -796,7 +946,9 @@ pub fn render_unified_diff(
         theme.paint(&theme.ins_sgr, &format!("+{added}")),
         theme.paint(&theme.del_sgr, &format!("-{removed}"))
     );
-    for l in diff_text.lines().take(40) {
+    let all_lines: Vec<&str> = diff_text.lines().collect();
+    let cap = 40usize;
+    for l in all_lines.iter().take(cap) {
         let safe = truncate_to_width(l, row_w);
         let pad = row_w.saturating_sub(display_width(&safe));
         if l.starts_with('+') && !l.starts_with("+++") {
@@ -820,6 +972,18 @@ pub fn render_unified_diff(
         } else {
             out.push_str(&format!("    {}\n", theme.paint(&theme.muted_sgr, &safe)));
         }
+    }
+    if all_lines.len() > cap {
+        out.push_str(&format!(
+            "    {}\n",
+            theme.paint(
+                &theme.dim_sgr,
+                &format!(
+                    "… +{} more diff lines (run /diff for full view)",
+                    all_lines.len() - cap
+                )
+            )
+        ));
     }
     out
 }

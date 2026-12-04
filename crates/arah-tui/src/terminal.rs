@@ -376,6 +376,140 @@ pub fn build_composer_dock_frame(
     )
 }
 
+/// Fixed priority group for banners docked above the composer (modeled on `t3code` `ComposerBannerStack`):
+/// `Environment` (guards, watchdog, chord) always stays above `Attention` (pending gates, toast)
+/// so rows never jump position as notices arrive or dismiss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BannerGroup {
+    Environment = 0,
+    Attention = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTone {
+    Muted,
+    Dim,
+    Accent,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl SemanticTone {
+    pub fn sgr(self, theme: &ResolvedTheme) -> &str {
+        match self {
+            Self::Muted => &theme.muted_sgr,
+            Self::Dim => &theme.dim_sgr,
+            Self::Accent => &theme.accent_sgr,
+            Self::Ok => &theme.ok_sgr,
+            Self::Warn => &theme.warn_sgr,
+            Self::Error => &theme.error_sgr,
+        }
+    }
+}
+
+/// Priority banner row tucked flush above the composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockBanner {
+    pub group: BannerGroup,
+    pub tone: SemanticTone,
+    pub badge: String,
+    pub text: String,
+}
+
+/// Semantically colored footer segment with explicit drop priority (`lower = keep longer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FooterSegment {
+    pub text: String,
+    pub tone: SemanticTone,
+    pub priority: u8,
+}
+
+impl FooterSegment {
+    pub fn new(text: impl Into<String>, tone: SemanticTone, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+            priority,
+        }
+    }
+}
+
+/// Token-level composer row syntax coloring (matching `prime-agent/chat_slash.rs` & `t3code`):
+/// `/command` in accent, `@file` in ok/green, `$skill` & `#anchor` in warn, paste chips in accent.
+pub fn highlight_composer_row(
+    theme: &ResolvedTheme,
+    row_text: &str,
+    is_first_line: bool,
+) -> String {
+    if row_text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(row_text.len() + 32);
+    let mut chars = row_text.char_indices().peekable();
+    let mut at_line_start = is_first_line;
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            if idx == 0 {
+                at_line_start = false;
+            }
+            continue;
+        }
+        // Check for `[paste #...]` chip
+        if ch == '[' && row_text[idx..].starts_with("[paste #") {
+            let mut end = row_text.len();
+            for (ci, cc) in chars.by_ref() {
+                if cc == ']' {
+                    end = ci + cc.len_utf8();
+                    break;
+                }
+            }
+            let tok = &row_text[idx..end];
+            out.push_str(&format!(
+                "{}{}{tok}{}{}",
+                theme.accent_sgr, theme.bold_sgr, theme.reset_sgr, theme.surface_bg_sgr
+            ));
+            at_line_start = false;
+            continue;
+        }
+        // Scan contiguous non-whitespace word
+        let mut end = idx + ch.len_utf8();
+        while let Some(&(ni, nc)) = chars.peek() {
+            if nc.is_whitespace() {
+                break;
+            }
+            end = ni + nc.len_utf8();
+            chars.next();
+        }
+        let tok = &row_text[idx..end];
+        if at_line_start && tok.starts_with('/') && !tok[1..].contains('/') {
+            out.push_str(&format!(
+                "{}{}{tok}{}{}",
+                theme.accent_sgr, theme.bold_sgr, theme.reset_sgr, theme.surface_bg_sgr
+            ));
+        } else if tok.starts_with('@') && tok.len() > 1 {
+            out.push_str(&format!(
+                "{}{tok}{}{}",
+                theme.ok_sgr, theme.reset_sgr, theme.surface_bg_sgr
+            ));
+        } else if (tok.starts_with('$') || tok.starts_with('#'))
+            && tok.len() > 1
+            && !tok[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            out.push_str(&format!(
+                "{}{tok}{}{}",
+                theme.warn_sgr, theme.reset_sgr, theme.surface_bg_sgr
+            ));
+        } else {
+            out.push_str(&format!("{}{tok}", theme.fg_sgr));
+        }
+        at_line_start = false;
+    }
+    out
+}
+
 /// Height-bounded composer dock renderer preventing vertical overflow on short split panes
 /// and displaying optional dim inline ghost argument hints after slash commands.
 #[allow(clippy::too_many_arguments)]
@@ -393,6 +527,59 @@ pub fn build_composer_dock_frame_bounded(
     toast: Option<&str>,
     footer_left: &str,
     footer_right: &str,
+) -> DockFrame {
+    let mut banners = Vec::new();
+    if let Some(t) = toast {
+        banners.push(DockBanner {
+            group: BannerGroup::Attention,
+            tone: SemanticTone::Warn,
+            badge: String::new(),
+            text: t.to_string(),
+        });
+    }
+    let left_segs = vec![FooterSegment::new(footer_left, SemanticTone::Muted, 0)];
+    let right_segs = if footer_right.is_empty() {
+        Vec::new()
+    } else {
+        vec![FooterSegment::new(footer_right, SemanticTone::Dim, 1)]
+    };
+    build_composer_dock_frame_rich(
+        width,
+        term_rows,
+        theme,
+        composer_lines,
+        cursor_vrow,
+        cursor_vcol,
+        is_empty,
+        placeholder,
+        ghost_hint,
+        popup_lines,
+        &banners,
+        &left_segs,
+        &right_segs,
+    )
+}
+
+/// Rich composer dock renderer with:
+/// - Fixed-priority attached banner stack (`Environment` above `Attention`)
+/// - Seamless popup-to-composer join (zero double horizontal border!)
+/// - Token-level composer syntax highlighting (`/cmd`, `@file`, `$skill`, `#anchor`, `[paste]`)
+/// - Semantically colored priority footer tray (critical alerts & context bar never starved!)
+#[allow(clippy::too_many_arguments)]
+pub fn build_composer_dock_frame_rich(
+    width: usize,
+    term_rows: usize,
+    theme: &ResolvedTheme,
+    composer_lines: &[String],
+    cursor_vrow: usize,
+    cursor_vcol: usize,
+    is_empty: bool,
+    placeholder: &str,
+    ghost_hint: Option<&str>,
+    popup_lines: &[String],
+    banners: &[DockBanner],
+    footer_left: &[FooterSegment],
+    footer_right: &[FooterSegment],
 ) -> DockFrame {
     let w = width.max(20);
     let max_dock_rows = term_rows.saturating_sub(1).max(4);
@@ -412,36 +599,55 @@ pub fn build_composer_dock_frame_bounded(
     };
     let visible_comp_rows = if is_empty { 1 } else { comp_end - comp_start };
 
-    // Budget remaining rows for toast + popup so dock NEVER exceeds terminal height!
+    // Budget remaining rows for priority banners + popup so dock NEVER exceeds terminal height!
     let fixed_chrome = 3 + visible_comp_rows; // top rule + bottom rule + footer + composer
     let mut remaining_budget = max_dock_rows.saturating_sub(fixed_chrome);
 
-    if let Some(t) = toast
-        && remaining_budget > 0
-    {
-        lines.push(format!(
-            "  {}",
-            theme.paint(&theme.warn_sgr, &truncate_to_width(t, w.saturating_sub(4)))
-        ));
+    // Deterministic priority ordering: Environment above Attention (t3code ComposerBannerStack)
+    let mut sorted_banners: Vec<&DockBanner> = banners.iter().collect();
+    sorted_banners.sort_by_key(|b| b.group);
+    for b in sorted_banners.into_iter().take(3) {
+        if remaining_budget == 0 {
+            break;
+        }
+        let sgr = b.tone.sgr(theme);
+        let row = if b.badge.is_empty() {
+            format!(
+                "  {}",
+                theme.paint(sgr, &truncate_to_width(&b.text, w.saturating_sub(4)))
+            )
+        } else {
+            let prefix = format!("  [{}] ", b.badge);
+            let pw = display_width(&prefix);
+            let msg = truncate_to_width(&b.text, w.saturating_sub(pw + 2));
+            format!(
+                "  {} {}",
+                theme.paint(
+                    &format!("{sgr}{}", theme.bold_sgr),
+                    &format!("[{}]", b.badge)
+                ),
+                theme.paint(sgr, &msg)
+            )
+        };
+        lines.push(row);
         remaining_budget -= 1;
     }
 
-    if !popup_lines.is_empty() && remaining_budget >= 3 {
+    let popup_open = !popup_lines.is_empty() && remaining_budget >= 2;
+    if popup_open {
         if popup_lines.len() <= remaining_budget {
             for pl in popup_lines {
                 lines.push(pl.clone());
             }
         } else {
-            // Keep top header + (budget-2) rows + bottom border cleanly
             lines.push(popup_lines[0].clone());
-            for pl in &popup_lines[1..(remaining_budget - 1)] {
+            for pl in &popup_lines[1..remaining_budget] {
                 lines.push(pl.clone());
             }
-            lines.push(popup_lines[popup_lines.len() - 1].clone());
         }
     }
 
-    // Sleek hairline top rule (showing ↑ N more when scrolled down in tall multiline draft)
+    // Sleek hairline top rule — fuses with popup borders (`├────┤`) when open so zero double-border!
     let top_rule = if !is_empty && comp_start > 0 {
         let tag = format!(" ↑ {comp_start} more ");
         let fill = "─".repeat(w.saturating_sub(display_width(&tag)));
@@ -449,6 +655,11 @@ pub fn build_composer_dock_frame_bounded(
             "{}{}",
             theme.paint(&theme.dim_sgr, &tag),
             theme.paint(&theme.border_sgr, &fill)
+        )
+    } else if popup_open && w >= 4 {
+        theme.paint(
+            &theme.border_sgr,
+            &format!("├{}┤", "─".repeat(w.saturating_sub(2))),
         )
     } else {
         theme.paint(&theme.border_sgr, &"─".repeat(w))
@@ -480,12 +691,7 @@ pub fn build_composer_dock_frame_bounded(
             let g = if abs_idx == 0 { gutter } else { cont_gutter };
             let trimmed = truncate_to_width(row_text, text_w);
             let used_w = display_width(&trimmed);
-            let is_slash = abs_idx == 0 && trimmed.starts_with('/');
-            let txt_sgr = if is_slash {
-                &theme.accent_sgr
-            } else {
-                &theme.fg_sgr
-            };
+            let colored_text = highlight_composer_row(theme, &trimmed, abs_idx == 0);
 
             // Optional dim inline ghost argument hint on the cursor row
             let ghost_str = if abs_idx == 0
@@ -503,7 +709,7 @@ pub fn build_composer_dock_frame_bounded(
 
             if ghost_str.is_empty() {
                 lines.push(format!(
-                    "{}{}{}{g}{}{}{txt_sgr}{trimmed}{pad_spaces}{}",
+                    "{}{}{}{g}{}{}{colored_text}{pad_spaces}{}",
                     theme.surface_bg_sgr,
                     theme.accent_sgr,
                     theme.bold_sgr,
@@ -513,7 +719,7 @@ pub fn build_composer_dock_frame_bounded(
                 ));
             } else {
                 lines.push(format!(
-                    "{}{}{}{g}{}{}{txt_sgr}{trimmed}{}{ghost_str}{pad_spaces}{}",
+                    "{}{}{}{g}{}{}{colored_text}{}{ghost_str}{pad_spaces}{}",
                     theme.surface_bg_sgr,
                     theme.accent_sgr,
                     theme.bold_sgr,
@@ -541,26 +747,88 @@ pub fn build_composer_dock_frame_bounded(
     };
     lines.push(bot_rule);
 
-    // Clean 1-line metadata footer
-    let fl = truncate_to_width(footer_left, w.saturating_sub(2));
-    let fl_w = display_width(&fl);
-    let right_budget = w.saturating_sub(fl_w + 4);
-    let fr = if right_budget >= 6 {
-        truncate_to_width(footer_right, right_budget)
-    } else {
-        String::new()
+    // Priority-ordered semantically colored 1-line footer tray (right side never starved!)
+    let render_seg_group = |segs: &[FooterSegment], budget: usize| -> (String, usize) {
+        if budget < 4 || segs.is_empty() {
+            return (String::new(), 0);
+        }
+        // Keep segments in order, dropping highest-priority-number (lowest importance) first if over budget
+        let mut included: Vec<bool> = segs.iter().map(|s| !s.text.trim().is_empty()).collect();
+        let calc_w = |inc: &[bool]| -> usize {
+            let mut total = 0usize;
+            let mut count = 0usize;
+            for (s, &on) in segs.iter().zip(inc.iter()) {
+                if on {
+                    if count > 0 {
+                        total += 3; // " · "
+                    }
+                    total += display_width(&s.text);
+                    count += 1;
+                }
+            }
+            total
+        };
+        while calc_w(&included) > budget {
+            // Find drop candidate with largest priority value (least important), breaking ties from right
+            let drop_idx = segs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| included[*i])
+                .max_by_key(|(i, s)| (s.priority, *i))
+                .map(|(i, _)| i);
+            let active_count = included.iter().filter(|&&b| b).count();
+            if active_count <= 1 {
+                break;
+            }
+            if let Some(di) = drop_idx {
+                included[di] = false;
+            } else {
+                break;
+            }
+        }
+        let mut rendered = String::new();
+        let mut vis_w = 0usize;
+        let mut first = true;
+        for (s, &on) in segs.iter().zip(included.iter()) {
+            if !on {
+                continue;
+            }
+            let sep_w = if first { 0 } else { 3 };
+            let avail = budget.saturating_sub(vis_w + sep_w);
+            if avail < 3 {
+                break;
+            }
+            if !first {
+                rendered.push_str(&theme.paint(&theme.border_sgr, " · "));
+                vis_w += 3;
+            }
+            let clipped = truncate_to_width(&s.text, avail);
+            vis_w += display_width(&clipped);
+            rendered.push_str(&theme.paint(s.tone.sgr(theme), &clipped));
+            first = false;
+        }
+        (rendered, vis_w)
     };
-    let fr_w = display_width(&fr);
-    let gap = w.saturating_sub(1 + fl_w + fr_w + 1);
-    let footer_line = if fr.is_empty() {
-        format!(" {}", theme.paint(&theme.muted_sgr, &fl))
+
+    let avail_total = w.saturating_sub(2);
+    // Reserve up to 42% for right tray (context bar / cost / detail tier) so it is NEVER starved!
+    let right_max = if footer_right.is_empty() {
+        0
     } else {
-        format!(
-            " {}{}{}",
-            theme.paint(&theme.muted_sgr, &fl),
-            " ".repeat(gap),
-            theme.paint(&theme.dim_sgr, &fr)
-        )
+        (avail_total * 42 / 100).max(16).min(avail_total / 2)
+    };
+    let (fr_rendered, fr_w) = render_seg_group(footer_right, right_max);
+    let left_budget = if fr_w > 0 {
+        avail_total.saturating_sub(fr_w + 2)
+    } else {
+        avail_total
+    };
+    let (fl_rendered, fl_w) = render_seg_group(footer_left, left_budget);
+    let gap = w.saturating_sub(1 + fl_w + fr_w + 1);
+    let footer_line = if fr_rendered.is_empty() {
+        format!(" {fl_rendered}")
+    } else {
+        format!(" {fl_rendered}{}{fr_rendered}", " ".repeat(gap))
     };
     lines.push(footer_line);
 

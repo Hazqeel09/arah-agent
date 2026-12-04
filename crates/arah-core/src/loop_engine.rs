@@ -108,6 +108,8 @@ pub struct AgentLoop {
     continual: Option<Arc<RwLock<ContinualHarness>>>,
     steering_queue: VecDeque<String>,
     followup_queue: VecDeque<String>,
+    live_steering: Option<Arc<Mutex<VecDeque<String>>>>,
+    live_followup: Option<Arc<Mutex<VecDeque<String>>>>,
     stream_sink: Option<StreamSink>,
     external_abort: Option<AbortSignal>,
 }
@@ -135,9 +137,23 @@ impl AgentLoop {
             continual,
             steering_queue: VecDeque::new(),
             followup_queue: VecDeque::new(),
+            live_steering: None,
+            live_followup: None,
             stream_sink: None,
             external_abort: None,
         }
+    }
+
+    /// Attaches shared mid-turn steering & follow-up queues so an interactive TUI or
+    /// remote Web Console can steer/queue messages live while a turn is running.
+    pub fn with_live_queues(
+        mut self,
+        steering: Arc<Mutex<VecDeque<String>>>,
+        followup: Arc<Mutex<VecDeque<String>>>,
+    ) -> Self {
+        self.live_steering = Some(steering);
+        self.live_followup = Some(followup);
+        self
     }
 
     /// Attaches an optional downstream UI stream callback for live token, thinking & tool lifecycle rendering.
@@ -211,6 +227,20 @@ impl AgentLoop {
                     let _ = s.repair_dangling_tool_calls();
                 }
                 return Err(ArahError::Runtime("turn cancelled by user".into()));
+            }
+            if let Some(ls) = &self.live_steering
+                && let Ok(mut q) = ls.lock()
+            {
+                while let Some(m) = q.pop_front() {
+                    self.steering_queue.push_back(m);
+                }
+            }
+            if let Some(lf) = &self.live_followup
+                && let Ok(mut q) = lf.lock()
+            {
+                while let Some(m) = q.pop_front() {
+                    self.followup_queue.push_back(m);
+                }
             }
             if let Some(ui) = &self.stream_sink {
                 ui(StreamEvent::TurnStart { turn });
@@ -530,8 +560,19 @@ impl AgentLoop {
             if !limited_calls.is_empty() {
                 if let Some(ui) = &self.stream_sink {
                     for c in &limited_calls {
+                        let raw_args = c.arguments.to_string();
+                        let args_preview = if raw_args == "{}" || raw_args == "null" {
+                            String::new()
+                        } else if raw_args.chars().count() > 80 {
+                            let trunc: String = raw_args.chars().take(77).collect();
+                            format!("{trunc}...")
+                        } else {
+                            raw_args
+                        };
                         ui(StreamEvent::ToolStart {
+                            call_id: c.call_id.clone(),
                             name: c.name.clone(),
+                            args_preview,
                         });
                     }
                 }
@@ -567,7 +608,23 @@ impl AgentLoop {
                         .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                     for tr in &batch_results {
                         if let Some(ui) = &self.stream_sink {
+                            let diff = tr
+                                .output
+                                .get("diff")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToString::to_string);
+                            let out_str = tr.output.to_string();
+                            let output_preview = if out_str == "null" || out_str == "{}" {
+                                None
+                            } else if out_str.chars().count() > 240 {
+                                let trunc: String = out_str.chars().take(237).collect();
+                                Some(format!("{trunc}..."))
+                            } else {
+                                Some(out_str)
+                            };
                             ui(StreamEvent::ToolEnd {
+                                call_id: tr.call_id.clone(),
                                 name: tr.name.clone(),
                                 ok: tr.ok,
                                 blocked_by: tr.blocked_by.clone(),
@@ -575,6 +632,8 @@ impl AgentLoop {
                                 summary: tr.error.clone().unwrap_or_else(|| {
                                     if tr.ok { "ok".into() } else { "error".into() }
                                 }),
+                                diff,
+                                output_preview,
                             });
                         }
                         if tr.conclude_turn {
@@ -609,6 +668,13 @@ impl AgentLoop {
                 continue;
             }
 
+            if let Some(lf) = &self.live_followup
+                && let Ok(mut q) = lf.lock()
+            {
+                while let Some(m) = q.pop_front() {
+                    self.followup_queue.push_back(m);
+                }
+            }
             if let Some(followup) = self.followup_queue.pop_front() {
                 let mut s = self
                     .session

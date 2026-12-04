@@ -22,32 +22,36 @@ pub mod theme;
 pub use autocomplete::{
     AutocompletePopup, CompletionCandidate, CompletionTrigger, SlashCommandEntry,
     builtin_slash_commands, detect_completion_trigger, fuzzy_score, ghost_arg_hint,
+    is_currency_amount_query, is_path_word,
 };
 pub use editor::{
-    ComposerState, LARGE_PASTE_CHARS, LARGE_PASTE_LINES, MAX_HISTORY, sanitize_paste_text,
+    ComposerState, LARGE_PASTE_CHARS, LARGE_PASTE_LINES, LineInputState, MAX_HISTORY, MAX_STASH,
+    MAX_UNDO, sanitize_paste_text,
 };
 pub use keybinds::{KNOWN_ACTIONS, KeyDispatch, KeybindAction, KeybindRouter};
 pub use markdown::{
-    BRAILLE_SPINNER, ProofTier, render_context_bar, render_markdown, render_tool_card,
-    render_unified_diff, render_user_message, render_welcome_header,
+    BRAILLE_SPINNER, DetailLevel, ProofTier, render_compact_header, render_context_bar,
+    render_markdown, render_thinking_block, render_tool_card, render_unified_diff,
+    render_user_message, render_welcome_header,
 };
 pub use renderer::{
     DEC_2026_BEGIN, DEC_2026_END, DirtyFlags, NonBlockingRenderer, SlotState, SpeculativeSlot,
 };
 pub use selector::{
-    SelectItem, SelectorState, mask_secret_preview, run_inline_selector, run_secret_prompt,
-    run_text_prompt,
+    SecretPromptOutcome, SelectItem, SelectorState, mask_secret_preview, run_inline_selector,
+    run_secret_prompt, run_secret_prompt_interactive, run_text_prompt,
 };
 pub use terminal::{
-    DockFrame, InlineDock, TerminalGuard, build_composer_dock_frame,
-    build_composer_dock_frame_bounded, emergency_restore_terminal, normalize_crlf,
-    terminal_restore_sequence, terminal_restore_sequence_for, terminal_size_clamped,
+    BannerGroup, DockBanner, DockFrame, FooterSegment, InlineDock, SemanticTone, TerminalGuard,
+    build_composer_dock_frame, build_composer_dock_frame_bounded, build_composer_dock_frame_rich,
+    emergency_restore_terminal, highlight_composer_row, normalize_crlf, terminal_restore_sequence,
+    terminal_restore_sequence_for, terminal_size_clamped,
 };
 pub use theme::{
     ColorCapability, ResolvedTheme, display_width, osc7_cwd, osc8_hyperlink, osc9_4_progress,
     osc52_clipboard, osc7501_program_status, rgb_to_ansi256, sanitize_display_text,
     sanitize_osc_param, scroll_tail_to_width, truncate_ansi_to_width, truncate_to_width,
-    visible_width,
+    visible_width, wcag_contrast_ratio,
 };
 
 #[cfg(test)]
@@ -134,7 +138,15 @@ mod tests {
 
     #[test]
     fn theme_catalog_osc_sanitization_and_keybind_unbind_flags() {
-        assert_eq!(ResolvedTheme::builtin_themes().len(), 4);
+        assert_eq!(ResolvedTheme::builtin_themes().len(), 5);
+        assert!(
+            wcag_contrast_ratio((130, 142, 160), (22, 26, 34)) >= 4.5,
+            "dark dim_sgr must meet WCAG AA 4.5:1 on surface_bg_sgr"
+        );
+        assert!(
+            wcag_contrast_ratio((132, 142, 158), (14, 16, 20)) >= 5.0,
+            "oled dim_sgr must exceed WCAG AA on oled surface"
+        );
         let link = osc8_hyperlink("file:///tmp/a\x1b]0;evil\x07.txt", "a\x1b[31m.txt");
         assert!(!link.contains("evil\x07"));
         assert!(link.starts_with("\x1b]8;;file:///tmp/a]0;evil.txt\x1b\\"));

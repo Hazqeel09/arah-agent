@@ -31,12 +31,23 @@ use crate::e2ee::{
     ServerHello, decode_pub_b64,
 };
 use crate::events::{ConnectedPeerInfo, DEFAULT_EVENT_RING_CAPACITY, EventCursor, EventStreamRing};
-use crate::web_ui::WEB_CONSOLE_HTML;
+use crate::web_ui::{WEB_CONSOLE_CSS, WEB_CONSOLE_HTML, WEB_CONSOLE_JS};
 
 /// Application-provided RPC dispatcher invoked AFTER E2EE authentication succeeds.
 #[async_trait]
 pub trait RpcHandler: Send + Sync {
     async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value>;
+
+    /// Optional event-aware RPC entrypoint so long-running RPCs (like `run_prompt`) can
+    /// publish real-time `turn.delta`, `tool.start`, `tool.end`, and `gate.*` events!
+    async fn handle_rpc_with_events(
+        &self,
+        method: &str,
+        params: Value,
+        _events: Arc<EventStreamRing>,
+    ) -> Result<Value> {
+        self.handle_rpc(method, params).await
+    }
 }
 
 /// Default lightweight RPC handler for tests or standalone bare daemon startup.
@@ -312,6 +323,8 @@ pub async fn start_daemon(
     let state = Arc::new(DaemonState::new(config, profile, rpc));
     let app = Router::new()
         .route("/", get(handle_index))
+        .route("/app.css", get(handle_css))
+        .route("/app.js", get(handle_js))
         .route("/health", get(handle_health))
         .route("/ws", get(handle_ws_upgrade))
         .with_state(Arc::clone(&state));
@@ -360,12 +373,58 @@ async fn handle_index(
         [
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; connect-src 'self' ws: wss:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                "default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         Html(WEB_CONSOLE_HTML),
+    )
+        .into_response()
+}
+
+async fn handle_css(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> impl IntoResponse {
+    if let Err(code) = check_admission(&state, remote) {
+        return code.into_response();
+    }
+    if !state.config.enable_web_ui {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        WEB_CONSOLE_CSS,
+    )
+        .into_response()
+}
+
+async fn handle_js(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> impl IntoResponse {
+    if let Err(code) = check_admission(&state, remote) {
+        return code.into_response();
+    }
+    if !state.config.enable_web_ui {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        WEB_CONSOLE_JS,
     )
         .into_response()
 }
@@ -478,7 +537,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
     let server_pub_b64 = server_keys.public_b64();
     let session_id = format!("ws_{}", Uuid::new_v4().simple());
 
-    let mut channel = match E2eeChannel::establish(
+    let channel = match E2eeChannel::establish(
         E2eeRole::Server,
         server_keys,
         client_pub,
@@ -516,18 +575,56 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
 
     state.register_peer(&session_id, remote).await;
 
-    // Encrypted RPC loop with activity-based liveness, ping/pong handling, and built-in
-    // `poll_events` / `list_peers` / `issue_peer_ticket` daemon control RPCs
+    // Split E2EE channel into independent send & receive halves so long-running RPCs
+    // (like `run_prompt`) run concurrently alongside `decide_gate`, `cancel_turn`, `workspace_diff`,
+    // and live `subscribe_events` push while keeping `send_seq` strictly monotonic!
+    let (mut e2ee_tx, mut e2ee_rx) = channel.split();
+    enum OutFrame {
+        Encrypted(Value),
+        Pong(axum::body::Bytes),
+        Close,
+    }
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<OutFrame>();
+    let writer_handle = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            match frame {
+                OutFrame::Encrypted(payload) => {
+                    let Ok(enc) = e2ee_tx.encrypt_json(&payload) else {
+                        break;
+                    };
+                    let Ok(wire) = serde_json::to_string(&enc) else {
+                        break;
+                    };
+                    if sender.send(Message::Text(wire.into())).await.is_err() {
+                        break;
+                    }
+                }
+                OutFrame::Pong(bytes) => {
+                    if sender.send(Message::Pong(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                OutFrame::Close => {
+                    let _ = sender.close().await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    // Multiplexed encrypted RPC loop
     while let Some(Ok(msg)) = receiver.next().await {
         if state.is_shutting_down() {
-            let _ = sender.close().await;
+            let _ = out_tx.send(OutFrame::Close);
             break;
         }
         state.touch_peer(&session_id).await;
         let raw_txt = match msg {
             Message::Text(t) => t,
             Message::Ping(payload) => {
-                let _ = sender.send(Message::Pong(payload)).await;
+                let _ = out_tx.send(OutFrame::Pong(payload));
                 continue;
             }
             Message::Pong(_) => continue,
@@ -539,16 +636,16 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
             Ok(e) => e,
             Err(_) => {
                 // Reject unencrypted frames immediately
-                let _ = sender.close().await;
+                let _ = out_tx.send(OutFrame::Close);
                 break;
             }
         };
 
-        let req = match channel.decrypt_json(&env) {
+        let req = match e2ee_rx.decrypt_json(&env) {
             Ok(v) => v,
             Err(_) => {
                 // Tampered / replayed / reflected frame -> close immediately
-                let _ = sender.close().await;
+                let _ = out_tx.send(OutFrame::Close);
                 break;
             }
         };
@@ -557,58 +654,96 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         let method = req
             .get("method")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let rpc_res = match method {
-            "poll_events" => {
-                let since: Option<EventCursor> = params
-                    .get("cursor")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok());
-                let limit = params
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(100);
-                let batch = state.events.replay_since(since.as_ref(), limit);
-                serde_json::to_value(batch).map_err(ArahError::from)
+        if method == "subscribe_events" {
+            if push_task.is_none() {
+                let mut rx = state.events.subscribe();
+                let tx_ev = out_tx.clone();
+                push_task = Some(tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                let frame = json!({
+                                    "event": ev.topic,
+                                    "generation": ev.generation,
+                                    "sequence": ev.sequence,
+                                    "timestamp_ms": ev.timestamp_ms,
+                                    "payload": ev.payload,
+                                });
+                                if tx_ev.send(OutFrame::Encrypted(frame)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }));
             }
-            "list_peers" => {
-                let peers = state.connected_peers().await;
-                serde_json::to_value(peers).map_err(ArahError::from)
-            }
-            "issue_peer_ticket" => {
-                let ttl_s = params.get("ttl_s").and_then(Value::as_u64);
-                let ticket = state.issue_peer_ticket(ttl_s).await;
-                Ok(json!({"ticket": ticket}))
-            }
-            _ => {
-                let out = state.rpc.handle_rpc(method, params).await;
-                if out.is_ok() && !matches!(method, "ping" | "status") {
-                    state.events.publish(
-                        "rpc.completed",
-                        json!({"method": method, "peer": session_id}),
-                    );
-                }
-                out
-            }
-        };
-
-        let resp_payload = match rpc_res {
-            Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
-            Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
-        };
-
-        let Ok(enc_resp) = channel.encrypt_json(&resp_payload) else {
-            break;
-        };
-        let Ok(wire) = serde_json::to_string(&enc_resp) else {
-            break;
-        };
-        if sender.send(Message::Text(wire.into())).await.is_err() {
-            break;
+            let _ = out_tx.send(OutFrame::Encrypted(json!({
+                "id": req_id,
+                "ok": true,
+                "result": {"subscribed": true, "generation": state.events.generation()}
+            })));
+            continue;
         }
+
+        let state_c = Arc::clone(&state);
+        let session_c = session_id.clone();
+        let tx_c = out_tx.clone();
+        tokio::spawn(async move {
+            let rpc_res = match method.as_str() {
+                "poll_events" => {
+                    let since: Option<EventCursor> = params
+                        .get("cursor")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(100);
+                    let batch = state_c.events.replay_since(since.as_ref(), limit);
+                    serde_json::to_value(batch).map_err(ArahError::from)
+                }
+                "list_peers" => {
+                    let peers = state_c.connected_peers().await;
+                    serde_json::to_value(peers).map_err(ArahError::from)
+                }
+                "issue_peer_ticket" => {
+                    let ttl_s = params.get("ttl_s").and_then(Value::as_u64);
+                    let ticket = state_c.issue_peer_ticket(ttl_s).await;
+                    Ok(json!({"ticket": ticket}))
+                }
+                _ => {
+                    let out = state_c
+                        .rpc
+                        .handle_rpc_with_events(&method, params, Arc::clone(&state_c.events))
+                        .await;
+                    if out.is_ok() && !matches!(method.as_str(), "ping" | "status") {
+                        state_c.events.publish(
+                            "rpc.completed",
+                            json!({"method": method, "peer": session_c}),
+                        );
+                    }
+                    out
+                }
+            };
+
+            let resp_payload = match rpc_res {
+                Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
+                Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
+            };
+            let _ = tx_c.send(OutFrame::Encrypted(resp_payload));
+        });
     }
 
+    if let Some(pt) = push_task {
+        pt.abort();
+    }
+    drop(out_tx);
+    let _ = writer_handle.await;
     state.unregister_peer(&session_id).await;
 }

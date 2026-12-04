@@ -7,7 +7,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::autocomplete::fuzzy_score;
-use crate::editor::sanitize_paste_text;
+use crate::editor::{LineInputState, sanitize_paste_text};
 use crate::terminal::{DockFrame, InlineDock, terminal_size_clamped};
 use crate::theme::{ResolvedTheme, display_width, scroll_tail_to_width, truncate_to_width};
 
@@ -508,19 +508,31 @@ where
     }
 }
 
-/// Interactive masked secret input box (`••••••••`) supporting bracketed paste (ignoring
-/// leading blank clipboard lines), `Ctrl+R` reveal last-4, empty-Enter feedback, and `Esc` cancel.
-pub fn run_secret_prompt<W: Write>(
+/// Result of `run_secret_prompt_with_actions`: supports submit, cancel, or `Ctrl+O` browser launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretPromptOutcome {
+    Submitted(String),
+    OpenBrowser,
+    Cancelled,
+}
+
+/// Interactive masked secret input box (`••••••••`) with full cursor navigation (`Left`/`Right`/
+/// `Home`/`End`/`Delete`/`Ctrl+W`), bracketed paste, `Ctrl+R` reveal tail, optional `Ctrl+O`
+/// browser launch, and inline error messaging (so 401 never ejects the user!).
+#[allow(clippy::too_many_arguments)]
+pub fn run_secret_prompt_interactive<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
     theme: &ResolvedTheme,
     title: &str,
     hint: &str,
+    initial_error: Option<&str>,
     allow_empty: bool,
-) -> io::Result<Option<String>> {
-    let mut value = String::new();
+    allow_open_browser: bool,
+) -> io::Result<SecretPromptOutcome> {
+    let mut input = LineInputState::new("");
     let mut reveal_tail = false;
-    let mut err_note: Option<&'static str> = None;
+    let mut err_note: Option<String> = initial_error.map(ToString::to_string);
 
     loop {
         let (w, _) = terminal_size_clamped();
@@ -535,19 +547,23 @@ pub fn run_secret_prompt<W: Write>(
             theme.paint(&theme.border_sgr, &"─".repeat(fill)),
             theme.paint(&theme.border_sgr, "╮")
         ));
-        let sub_text = err_note.unwrap_or(hint);
-        if !sub_text.is_empty() {
-            let h = truncate_to_width(sub_text, inner_w.saturating_sub(2));
+        if let Some(err) = &err_note {
+            let h = truncate_to_width(err, inner_w.saturating_sub(2));
             let hpad = inner_w.saturating_sub(2 + display_width(&h));
-            let hsgr = if err_note.is_some() {
-                &theme.warn_sgr
-            } else {
-                &theme.muted_sgr
-            };
             lines.push(format!(
                 "{} {}{} {}",
                 theme.paint(&theme.border_sgr, "│"),
-                theme.paint(hsgr, &h),
+                theme.paint(&theme.error_sgr, &h),
+                " ".repeat(hpad),
+                theme.paint(&theme.border_sgr, "│")
+            ));
+        } else if !hint.is_empty() {
+            let h = truncate_to_width(hint, inner_w.saturating_sub(2));
+            let hpad = inner_w.saturating_sub(2 + display_width(&h));
+            lines.push(format!(
+                "{} {}{} {}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.muted_sgr, &h),
                 " ".repeat(hpad),
                 theme.paint(&theme.border_sgr, "│")
             ));
@@ -555,15 +571,27 @@ pub fn run_secret_prompt<W: Write>(
         let prefix = " Key: ";
         let prefix_w = display_width(prefix);
         let max_disp = inner_w.saturating_sub(prefix_w + 1).max(1);
-        let masked = mask_secret_preview(&value, reveal_tail, max_disp);
         let row_idx = lines.len();
-        let shown = if value.is_empty() {
-            truncate_to_width("paste or type secret key...", max_disp)
+        let (shown, caret_off) = if input.is_empty() {
+            (
+                truncate_to_width("paste or type secret key...", max_disp),
+                0,
+            )
         } else {
-            masked
+            let chars: Vec<char> = input.text().chars().collect();
+            let masked_full: String = if reveal_tail && chars.len() > 4 {
+                let dots = "•".repeat(chars.len() - 4);
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("{dots}{tail}")
+            } else if reveal_tail {
+                input.text().to_string()
+            } else {
+                "•".repeat(chars.len())
+            };
+            input.visible_window(&masked_full, max_disp)
         };
         let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
-        let sgr = if value.is_empty() {
+        let sgr = if input.is_empty() {
             &theme.dim_sgr
         } else {
             &theme.fg_sgr
@@ -576,7 +604,11 @@ pub fn run_secret_prompt<W: Write>(
             " ".repeat(pad),
             theme.paint(&theme.border_sgr, "│")
         ));
-        let footer = " Enter verify & save · Ctrl+R reveal tail · Esc cancel ";
+        let footer = if allow_open_browser {
+            " Enter verify & save · Ctrl+O open key page · Ctrl+R reveal · Esc cancel "
+        } else {
+            " Enter verify & save · Ctrl+R reveal tail · Esc cancel "
+        };
         let fh = truncate_to_width(footer, inner_w.saturating_sub(2));
         let ffill = inner_w.saturating_sub(display_width(&fh));
         lines.push(format!(
@@ -586,14 +618,7 @@ pub fn run_secret_prompt<W: Write>(
             theme.paint(&theme.border_sgr, &"─".repeat(ffill)),
             theme.paint(&theme.border_sgr, "╯")
         ));
-        let caret_col = (1
-            + prefix_w
-            + if value.is_empty() {
-                0
-            } else {
-                display_width(&shown)
-            })
-        .min(w.saturating_sub(2));
+        let caret_col = (1 + prefix_w + caret_off).min(w.saturating_sub(2));
         dock.paint(
             writer,
             &DockFrame {
@@ -610,33 +635,62 @@ pub fn run_secret_prompt<W: Write>(
                 match (k.code, k.modifiers) {
                     (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                         dock.clear(writer)?;
-                        return Ok(None);
+                        return Ok(SecretPromptOutcome::Cancelled);
+                    }
+                    (KeyCode::Char('o'), KeyModifiers::CONTROL) if allow_open_browser => {
+                        dock.clear(writer)?;
+                        return Ok(SecretPromptOutcome::OpenBrowser);
                     }
                     (KeyCode::Enter, _) => {
-                        let trimmed = value.trim().to_string();
+                        let trimmed = input.text().trim().to_string();
                         if trimmed.is_empty() && !allow_empty {
-                            err_note =
-                                Some("Please paste or type an API key (or press Esc to cancel).");
+                            err_note = Some(
+                                "Please paste or type an API key (or press Esc to cancel).".into(),
+                            );
                             continue;
                         }
                         dock.clear(writer)?;
-                        return Ok(Some(trimmed));
+                        return Ok(SecretPromptOutcome::Submitted(trimmed));
                     }
                     (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                         reveal_tail = !reveal_tail;
                     }
+                    (KeyCode::Left, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+                        input.move_left();
+                    }
+                    (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                        input.move_right();
+                    }
+                    (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                        input.move_home();
+                    }
+                    (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                        input.move_end();
+                    }
+                    (KeyCode::Delete, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                        input.delete_forward();
+                        err_note = None;
+                    }
+                    (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                        input.delete_word_backward();
+                        err_note = None;
+                    }
+                    (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
+                        input.kill_to_end();
+                        err_note = None;
+                    }
                     (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                        value.clear();
+                        input.clear();
                         err_note = None;
                     }
                     (KeyCode::Backspace, _) => {
-                        value.pop();
+                        input.backspace();
                         err_note = None;
                     }
                     (KeyCode::Char(c), m)
                         if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
                     {
-                        value.push(c);
+                        input.insert_char(c);
                         err_note = None;
                     }
                     _ => {}
@@ -649,7 +703,7 @@ pub fn run_secret_prompt<W: Write>(
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                value.push_str(&clean);
+                input.insert_str(&clean);
                 err_note = None;
             }
             Event::Resize(new_w, _) => {
@@ -660,7 +714,25 @@ pub fn run_secret_prompt<W: Write>(
     }
 }
 
-/// Interactive single-line text input box with horizontal left-scroll, default prefill & `Esc` cancel.
+/// Interactive masked secret input box (`••••••••`) supporting full cursor editing, bracketed paste,
+/// `Ctrl+R` reveal last-4, empty-Enter feedback, and `Esc` cancel.
+pub fn run_secret_prompt<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    title: &str,
+    hint: &str,
+    allow_empty: bool,
+) -> io::Result<Option<String>> {
+    match run_secret_prompt_interactive(writer, dock, theme, title, hint, None, allow_empty, false)?
+    {
+        SecretPromptOutcome::Submitted(s) => Ok(Some(s)),
+        SecretPromptOutcome::OpenBrowser | SecretPromptOutcome::Cancelled => Ok(None),
+    }
+}
+
+/// Interactive single-line text input box with full cursor navigation (`Left`/`Right`/`Home`/`End`/
+/// `Delete`/`Ctrl+W`), horizontal scroll window, default prefill & `Esc` cancel.
 pub fn run_text_prompt<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -669,7 +741,7 @@ pub fn run_text_prompt<W: Write>(
     hint: &str,
     initial: &str,
 ) -> io::Result<Option<String>> {
-    let mut value = initial.to_string();
+    let mut input = LineInputState::new(initial);
     loop {
         let (w, _) = terminal_size_clamped();
         let inner_w = w.saturating_sub(2).max(14);
@@ -697,7 +769,7 @@ pub fn run_text_prompt<W: Write>(
         let prefix = " > ";
         let prefix_w = display_width(prefix);
         let max_disp = inner_w.saturating_sub(prefix_w + 1).max(1);
-        let shown = scroll_tail_to_width(&value, max_disp);
+        let (shown, caret_off) = input.visible_window(input.text(), max_disp);
         let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
         let row_idx = lines.len();
         lines.push(format!(
@@ -709,7 +781,7 @@ pub fn run_text_prompt<W: Write>(
             theme.paint(&theme.border_sgr, "│")
         ));
         let fh = truncate_to_width(
-            " Enter confirm · Ctrl+U clear · Esc cancel ",
+            " Enter confirm · ←→ edit · Ctrl+U clear · Esc cancel ",
             inner_w.saturating_sub(2),
         );
         let ffill = inner_w.saturating_sub(display_width(&fh));
@@ -720,7 +792,7 @@ pub fn run_text_prompt<W: Write>(
             theme.paint(&theme.border_sgr, &"─".repeat(ffill)),
             theme.paint(&theme.border_sgr, "╯")
         ));
-        let caret_col = (1 + prefix_w + display_width(&shown)).min(w.saturating_sub(2));
+        let caret_col = (1 + prefix_w + caret_off).min(w.saturating_sub(2));
         dock.paint(
             writer,
             &DockFrame {
@@ -741,16 +813,35 @@ pub fn run_text_prompt<W: Write>(
                     }
                     (KeyCode::Enter, _) => {
                         dock.clear(writer)?;
-                        return Ok(Some(value.trim().to_string()));
+                        return Ok(Some(input.text().trim().to_string()));
                     }
-                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => value.clear(),
-                    (KeyCode::Backspace, _) => {
-                        value.pop();
+                    (KeyCode::Left, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+                        input.move_left();
                     }
+                    (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
+                        input.move_right();
+                    }
+                    (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                        input.move_home();
+                    }
+                    (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                        input.move_end();
+                    }
+                    (KeyCode::Delete, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                        input.delete_forward();
+                    }
+                    (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                        input.delete_word_backward();
+                    }
+                    (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
+                        input.kill_to_end();
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => input.clear(),
+                    (KeyCode::Backspace, _) => input.backspace(),
                     (KeyCode::Char(c), m)
                         if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
                     {
-                        value.push(c);
+                        input.insert_char(c);
                     }
                     _ => {}
                 }
@@ -762,7 +853,7 @@ pub fn run_text_prompt<W: Write>(
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                value.push_str(&clean);
+                input.insert_str(&clean);
             }
             Event::Resize(new_w, _) => {
                 dock.handle_resize(new_w as usize);

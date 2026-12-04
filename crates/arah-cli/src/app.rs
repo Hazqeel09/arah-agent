@@ -1,6 +1,7 @@
 //! `ArahAgentApp`: composition root wiring config, tape, spatiotemporal microkernel,
 //! core engine, runtime, plugins (built-in + external JSON-RPC), and remote E2EE RPC.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -9,19 +10,26 @@ use serde_json::{Value, json};
 
 use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
-    AbortSignal, AgentLoop, ContextManager, ContinualHarness, HashlineEditor, InternalVFS,
-    LlmProvider, LoopTurnOutcome, SessionStore, StreamSink, SubagentSupervisor,
-    ToolExecutionPipeline, TtsrEngine, build_provider, resolve_api_key,
+    AbortSignal, AcpSubscriptionProvider, AgentLoop, ByosKind, ClaudeCliProvider,
+    CodexAppServerProvider, ContextManager, ContinualHarness, HashlineEditor, InternalVFS,
+    LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink, SubagentSupervisor,
+    ToolExecutionPipeline, TtsrEngine, build_provider, is_byos_provider_name, probe_all_byos_clis,
+    resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
     ArahPlugin, CoreBuiltinsPlugin, CoreServices, DemoticPlugin, SynergyPlugin,
     discover_external_plugins,
 };
-use arah_remote::{RpcHandler, RunningDaemon, start_daemon};
+use arah_remote::{EventStreamRing, RpcHandler, RunningDaemon, start_daemon};
 use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
-use arah_tape::{LeanVerifierBackend, TapeGraphIR, TapeStore, verify_tape_graph};
+use arah_tape::{
+    LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
+};
 use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
+
+/// Shared `(steering_queue, followup_queue)` pair for live mid-turn interactive steering.
+pub type LiveQueuePair = (Arc<Mutex<VecDeque<String>>>, Arc<Mutex<VecDeque<String>>>);
 
 pub struct ArahAgentApp {
     pub config: Config,
@@ -219,6 +227,8 @@ impl ArahAgentApp {
             || cur_provider.api_key_env.trim().is_empty()
         {
             true
+        } else if let Some(kind) = ByosKind::from_provider_name(&cur_provider.name) {
+            arah_core::probe_byos_cli(kind).installed
         } else {
             resolve_api_key(&cur_provider.api_key_env, None).is_some()
         };
@@ -246,6 +256,8 @@ impl ArahAgentApp {
                 "name": cur_provider.name,
                 "model": cur_provider.model,
                 "api_base": cur_provider.api_base,
+                "reasoning_effort": cur_provider.reasoning_effort,
+                "is_byos_subscription": is_byos_provider_name(&cur_provider.name),
                 "credentials_present": cred_configured,
             },
             "loaded_plugins": summary["loaded_plugins"],
@@ -375,10 +387,30 @@ impl ArahAgentApp {
         stream_sink: Option<StreamSink>,
         abort_signal: Option<AbortSignal>,
     ) -> Result<LoopTurnOutcome> {
+        self.run_prompt_streaming_full(
+            prompt,
+            goal,
+            provider_override,
+            stream_sink,
+            abort_signal,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_prompt_streaming_full(
+        &self,
+        prompt: &str,
+        goal: Option<&str>,
+        provider_override: Option<Arc<dyn LlmProvider>>,
+        stream_sink: Option<StreamSink>,
+        abort_signal: Option<AbortSignal>,
+        live_queues: Option<LiveQueuePair>,
+    ) -> Result<LoopTurnOutcome> {
         let cur_provider = self.current_provider();
         let provider: Arc<dyn LlmProvider> = match provider_override {
             Some(p) => p,
-            None => build_provider(&cur_provider, None)?,
+            None => self.build_provider_for_workspace(&cur_provider)?,
         };
         let mut loop_cfg = self.config.clone();
         loop_cfg.provider = cur_provider;
@@ -407,12 +439,82 @@ impl ArahAgentApp {
         if let Some(sig) = abort_signal {
             agent = agent.with_abort_signal(sig);
         }
+        if let Some((steer, follow)) = live_queues {
+            agent = agent.with_live_queues(steer, follow);
+        }
         agent.run_turn(prompt, goal).await
+    }
+
+    /// Builds the active `LlmProvider` pinned to this app's canonical `workspace`.
+    pub fn build_provider_for_workspace(
+        &self,
+        cfg: &ProviderConfig,
+    ) -> Result<Arc<dyn LlmProvider>> {
+        if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
+            return match kind {
+                ByosKind::Antigravity | ByosKind::Kimi | ByosKind::CustomAcp => Ok(Arc::new(
+                    AcpSubscriptionProvider::new(kind, cfg.clone())
+                        .with_workspace(self.workspace.clone()),
+                )),
+                ByosKind::Codex => Ok(Arc::new(
+                    CodexAppServerProvider::new(cfg.clone()).with_workspace(self.workspace.clone()),
+                )),
+                ByosKind::Claude => Ok(Arc::new(
+                    ClaudeCliProvider::new(cfg.clone()).with_workspace(self.workspace.clone()),
+                )),
+            };
+        }
+        build_provider(cfg, None)
+    }
+
+    /// Runs `git diff` safely inside the workspace (no shell interpolation, 100% argument-safe).
+    pub fn workspace_git_diff(&self, path: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(&self.workspace)
+            .arg("diff")
+            .arg("--no-color");
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--").arg(p);
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Lists sealed `arah-pce-v1` proof bundles in `.arah-agent/proof_bundles/`.
+    pub fn list_proof_bundles(&self) -> Vec<String> {
+        let dir = self.workspace.join(".arah-agent").join("proof_bundles");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    Some(
+                        p.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort();
+        files.reverse();
+        files
     }
 
     pub async fn start_remote_daemon(self: &Arc<Self>) -> Result<RunningDaemon> {
         let handler = Arc::new(AppRpcHandler {
             app: Arc::clone(self),
+            active_turn_abort: Mutex::new(None),
         });
         start_daemon(
             self.config.remote.clone(),
@@ -431,11 +533,16 @@ impl ArahAgentApp {
 
 struct AppRpcHandler {
     app: Arc<ArahAgentApp>,
+    active_turn_abort: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
-#[async_trait]
-impl RpcHandler for AppRpcHandler {
-    async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value> {
+impl AppRpcHandler {
+    async fn dispatch_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        events: Option<Arc<EventStreamRing>>,
+    ) -> Result<Value> {
         match method {
             "ping" => Ok(json!({"pong": true, "profile": self.app.config.profile.name})),
             "status" => Ok(json!({
@@ -447,6 +554,7 @@ impl RpcHandler for AppRpcHandler {
             })),
             "doctor" => Ok(self.app.doctor_report().await),
             "inspect" => Ok(serde_json::to_value(self.app.inspect().await)?),
+            "byos_status" => Ok(serde_json::to_value(probe_all_byos_clis())?),
             "list_tools" => Ok(serde_json::to_value(
                 self.app.services.pipeline.list_specs(),
             )?),
@@ -473,6 +581,167 @@ impl RpcHandler for AppRpcHandler {
             "list_sessions" => {
                 let sessions = SessionStore::list_sessions(self.app.sessions_dir())?;
                 Ok(serde_json::to_value(sessions)?)
+            }
+            "get_session_entries" => {
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(80)
+                    .clamp(1, 500);
+                let requested_id = params.get("session_id").and_then(Value::as_str);
+                let entries: Vec<Value> = if let Some(sid) = requested_id {
+                    let st = SessionStore::open_or_create(
+                        self.app.sessions_dir(),
+                        Some(sid),
+                        &format!("arah-agent ({})", self.app.config.profile.name),
+                    )?;
+                    let all = st.entries();
+                    let start = all.len().saturating_sub(limit);
+                    all[start..]
+                        .iter()
+                        .map(|e| {
+                            let content =
+                                st.resolve_content(e).unwrap_or_else(|_| e.content.clone());
+                            json!({
+                                "id": e.id,
+                                "kind": e.kind,
+                                "role": e.role,
+                                "content": content,
+                                "meta": e.metadata,
+                            })
+                        })
+                        .collect()
+                } else {
+                    let g = self
+                        .app
+                        .session
+                        .read()
+                        .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                    let all = g.entries();
+                    let start = all.len().saturating_sub(limit);
+                    all[start..]
+                        .iter()
+                        .map(|e| {
+                            let content =
+                                g.resolve_content(e).unwrap_or_else(|_| e.content.clone());
+                            json!({
+                                "id": e.id,
+                                "kind": e.kind,
+                                "role": e.role,
+                                "content": content,
+                                "meta": e.metadata,
+                            })
+                        })
+                        .collect()
+                };
+                Ok(json!({"entries": entries}))
+            }
+            "create_session" => {
+                let new_id = self.app.switch_session(None)?;
+                if let Some(ev) = &events {
+                    ev.publish("session.updated", json!({"session_id": new_id}));
+                }
+                Ok(json!({"session_id": new_id}))
+            }
+            "switch_session" => {
+                let sid = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ArahError::Remote("switch_session requires 'session_id'".into())
+                    })?;
+                let active_id = self.app.switch_session(Some(sid))?;
+                if let Some(ev) = &events {
+                    ev.publish("session.updated", json!({"session_id": active_id}));
+                }
+                Ok(json!({"session_id": active_id}))
+            }
+            "branch_session" => {
+                let eid = params
+                    .get("entry_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ArahError::Remote("branch_session requires 'entry_id'".into())
+                    })?;
+                let mut g = self
+                    .app
+                    .session
+                    .write()
+                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                g.branch_from(eid)?;
+                if let Some(ev) = &events {
+                    ev.publish("session.updated", json!({"branched_to": eid}));
+                }
+                Ok(json!({"ok": true, "head": eid}))
+            }
+            "set_effort" => {
+                let eff = params
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .unwrap_or("off")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(eff.as_str(), "" | "off" | "low" | "medium" | "high" | "max") {
+                    return Err(ArahError::Remote(format!(
+                        "invalid reasoning effort '{eff}'"
+                    )));
+                }
+                let mut p = self.app.current_provider();
+                p.reasoning_effort = if eff == "off" {
+                    String::new()
+                } else {
+                    eff.clone()
+                };
+                self.app.set_active_provider(p);
+                Ok(json!({"ok": true, "reasoning_effort": eff}))
+            }
+            "workspace_diff" => {
+                let path = params.get("path").and_then(Value::as_str);
+                let diff = self.app.workspace_git_diff(path);
+                Ok(json!({"diff": diff}))
+            }
+            "list_proof_bundles" => {
+                let bundles = self.app.list_proof_bundles();
+                Ok(json!({"bundles": bundles}))
+            }
+            "verify_proof_bundle" => {
+                let raw_name = params.get("path").and_then(Value::as_str).ok_or_else(|| {
+                    ArahError::Remote("verify_proof_bundle requires 'path'".into())
+                })?;
+                // Restrict strictly to files inside `.arah-agent/proof_bundles/` (blocks path traversal!)
+                let fname = Path::new(raw_name)
+                    .file_name()
+                    .ok_or_else(|| ArahError::Security("invalid proof bundle filename".into()))?;
+                let full = self
+                    .app
+                    .workspace
+                    .join(".arah-agent")
+                    .join("proof_bundles")
+                    .join(fname);
+                let text = std::fs::read_to_string(&full)?;
+                let bundle: ProofCarryingBundle = serde_json::from_str(&text)?;
+                let tape_guard = self.app.services.tape.read().ok();
+                let report = bundle.verify_offline(tape_guard.as_deref());
+                Ok(json!({
+                    "path": fname.to_string_lossy(),
+                    "ok": report.valid,
+                    "verified_links": report.verified_links,
+                    "violations": report.violations,
+                    "schema_version": bundle.schema_version,
+                    "links": bundle.links.len(),
+                }))
+            }
+            "cancel_turn" => {
+                let cancelled = if let Ok(g) = self.active_turn_abort.lock()
+                    && let Some(tx) = g.as_ref()
+                {
+                    let _ = tx.send(true);
+                    true
+                } else {
+                    false
+                };
+                Ok(json!({"cancelled": cancelled}))
             }
             "list_subagents" => {
                 let list = self.app.services.subagents.list().await;
@@ -532,6 +801,12 @@ impl RpcHandler for AppRpcHandler {
                     .services
                     .dag
                     .open_decision_gate_with_ttl(run_id, gate_id, prompt, ttl_ms)?;
+                if let Some(ev) = &events {
+                    ev.publish(
+                        "gate.opened",
+                        serde_json::to_value(&rec).unwrap_or_default(),
+                    );
+                }
                 Ok(serde_json::to_value(rec)?)
             }
             "expire_gates" => {
@@ -566,12 +841,16 @@ impl RpcHandler for AppRpcHandler {
                     .services
                     .dag
                     .decide_gate(gate_id, decision, actor)?;
-                Ok(json!({
+                let payload = json!({
                     "gate_id": gate_id,
                     "won": won,
                     "winner": winner,
                     "actor": actor,
-                }))
+                });
+                if let Some(ev) = &events {
+                    ev.publish("gate.decided", payload.clone());
+                }
+                Ok(payload)
             }
             "tape_verify" => {
                 let gval = params
@@ -587,10 +866,73 @@ impl RpcHandler for AppRpcHandler {
                     .and_then(Value::as_str)
                     .ok_or_else(|| ArahError::Remote("run_prompt requires 'prompt'".into()))?;
                 let goal = params.get("goal").and_then(Value::as_str);
-                let out = self.app.run_prompt(prompt, goal, None).await?;
-                Ok(serde_json::to_value(out)?)
+                let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+                if let Ok(mut g) = self.active_turn_abort.lock() {
+                    *g = Some(abort_tx);
+                }
+                let sink: Option<StreamSink> = events.clone().map(|ev_ring| {
+                    Arc::new(move |se: StreamEvent| match se {
+                        StreamEvent::TextDelta(t) => {
+                            ev_ring.publish("turn.delta", json!({"text": t}));
+                        }
+                        StreamEvent::ThinkingDelta(t) => {
+                            ev_ring.publish("turn.thinking", json!({"text": t}));
+                        }
+                        StreamEvent::ToolStart {
+                            call_id,
+                            name,
+                            args_preview,
+                        } => {
+                            ev_ring.publish(
+                                "tool.start",
+                                json!({"call_id": call_id, "name": name, "args_preview": args_preview}),
+                            );
+                        }
+                        StreamEvent::ToolEnd {
+                            call_id,
+                            name,
+                            ok,
+                            elapsed_ms,
+                            summary,
+                            ..
+                        } => {
+                            ev_ring.publish(
+                                "tool.end",
+                                json!({"call_id": call_id, "name": name, "ok": ok, "elapsed_ms": elapsed_ms, "summary": summary}),
+                            );
+                        }
+                        _ => {}
+                    }) as StreamSink
+                });
+                let res = self
+                    .app
+                    .run_prompt_streaming_abortable(prompt, goal, None, sink, Some(abort_rx))
+                    .await;
+                if let Ok(mut g) = self.active_turn_abort.lock() {
+                    *g = None;
+                }
+                if let Some(ev) = &events {
+                    ev.publish("turn.completed", json!({"ok": res.is_ok()}));
+                }
+                Ok(serde_json::to_value(res?)?)
             }
             other => Err(ArahError::Remote(format!("unknown RPC method '{other}'"))),
         }
+    }
+}
+
+#[async_trait]
+impl RpcHandler for AppRpcHandler {
+    async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value> {
+        self.dispatch_rpc(method, params, None).await
+    }
+
+    async fn handle_rpc_with_events(
+        &self,
+        method: &str,
+        params: Value,
+        events: Arc<EventStreamRing>,
+    ) -> Result<Value> {
+        self.dispatch_rpc(method, params, Some(events)).await
     }
 }

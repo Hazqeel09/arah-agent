@@ -46,6 +46,14 @@ pub enum CompletionTrigger {
         start_char: usize,
         query: String,
     },
+    SkillMention {
+        start_char: usize,
+        query: String,
+    },
+    TapeAnchor {
+        start_char: usize,
+        query: String,
+    },
 }
 
 impl CompletionTrigger {
@@ -57,9 +65,37 @@ impl CompletionTrigger {
             | Self::SlashArg {
                 token_start_char, ..
             } => *token_start_char,
-            Self::FileMention { start_char, .. } => *start_char,
+            Self::FileMention { start_char, .. }
+            | Self::SkillMention { start_char, .. }
+            | Self::TapeAnchor { start_char, .. } => *start_char,
         }
     }
+}
+
+/// Guards `/` slash popup against Unix paths like `/usr/local/bin` or `/home/user` (modeled on `t3code` `isPathWord`).
+pub fn is_path_word(after_slash: &str) -> bool {
+    let trimmed = after_slash.trim_start();
+    if trimmed.contains('/') {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "usr" | "etc" | "var" | "tmp" | "home" | "opt" | "bin" | "dev" | "proc" | "sys" | "mnt"
+    )
+}
+
+/// Guards `$` skill popup against currency amounts like `$100` or `$42.50` (modeled on `t3code` `isCurrencyAmountQuery`).
+pub fn is_currency_amount_query(query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    q.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        && q.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | 'k' | 'K' | 'm' | 'M' | 'b' | 'B')
+        })
 }
 
 /// Complete built-in slash command catalog exposed immediately when typing `/`.
@@ -70,7 +106,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             args_hint: "[provider|status|logout]".into(),
             category: "Auth".into(),
             description:
-                "Connect provider (OpenRouter OAuth PKCE, Browser+Key, Local Ollama, Device Flow)"
+                "Connect subscription (Antigravity/Codex/Kimi/Claude BYOS), OpenRouter PKCE, or API key"
                     .into(),
             takes_required_arg: false,
         },
@@ -82,6 +118,20 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             takes_required_arg: false,
         },
         SlashCommandEntry {
+            name: "effort".into(),
+            args_hint: "[off|low|medium|high|max]".into(),
+            category: "Auth".into(),
+            description: "Set reasoning / thinking effort level (also Shift+Tab)".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "mcp-setup".into(),
+            args_hint: "[antigravity|claude|codex|kimi]".into(),
+            category: "Auth".into(),
+            description: "Install arah-agent MCP bridge + Arah skill into Antigravity, Claude, Codex, or Kimi".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
             name: "profile".into(),
             args_hint: "[core|arah|demotic|arah-demotic]".into(),
             category: "System".into(),
@@ -90,7 +140,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
         },
         SlashCommandEntry {
             name: "theme".into(),
-            args_hint: "[dark|light|solarized-dark|high-contrast]".into(),
+            args_hint: "[dark|oled|light|solarized-dark|high-contrast]".into(),
             category: "System".into(),
             description: "Switch TUI theme with live preview".into(),
             takes_required_arg: false,
@@ -162,6 +212,34 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             takes_required_arg: true,
         },
         SlashCommandEntry {
+            name: "diff".into(),
+            args_hint: "[path]".into(),
+            category: "Tools".into(),
+            description: "Inspect workspace git diff & recent Hashline edits with syntax colors".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "copy".into(),
+            args_hint: "[last|code|diff]".into(),
+            category: "Tools".into(),
+            description: "Copy last assistant response, code block, or diff to clipboard (OSC 52 + native)".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "context".into(),
+            args_hint: "".into(),
+            category: "Session".into(),
+            description: "Inspect structured context-window tree breakdown & token budget".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "new".into(),
+            args_hint: "".into(),
+            category: "Session".into(),
+            description: "Start a fresh JSONL session and clear viewport".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
             name: "sessions".into(),
             args_hint: "".into(),
             category: "Session".into(),
@@ -179,7 +257,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             name: "compact".into(),
             args_hint: "".into(),
             category: "Session".into(),
-            description: "Preview Tape-safe observation masking & context compaction budget".into(),
+            description: "Run Tape-safe context compaction and save summary checkpoint".into(),
             takes_required_arg: false,
         },
         SlashCommandEntry {
@@ -229,6 +307,13 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             args_hint: "".into(),
             category: "System".into(),
             description: "Clear terminal viewport".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "hotkeys".into(),
+            args_hint: "".into(),
+            category: "System".into(),
+            description: "Show active Ghostty chords & composer keyboard shortcuts".into(),
             takes_required_arg: false,
         },
         SlashCommandEntry {
@@ -356,7 +441,14 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
             if !cmd_clean.is_empty()
                 && matches!(
                     cmd_clean.as_str(),
-                    "tool" | "vfs" | "theme" | "profile" | "login"
+                    "tool"
+                        | "vfs"
+                        | "theme"
+                        | "profile"
+                        | "login"
+                        | "effort"
+                        | "mcp-setup"
+                        | "copy"
                 )
             {
                 let leading_ws = rest.chars().take_while(|c| c.is_whitespace()).count();
@@ -372,10 +464,11 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                 if cmd_clean == "vfs" && arg_query.contains("://") {
                     return None;
                 }
-                if cmd_clean == "tool" && arg_query.contains(char::is_whitespace) {
-                    return None;
-                }
-                if cmd_clean == "login" && arg_query.contains(char::is_whitespace) {
+                if matches!(
+                    cmd_clean.as_str(),
+                    "tool" | "login" | "effort" | "mcp-setup" | "copy"
+                ) && arg_query.contains(char::is_whitespace)
+                {
                     return None;
                 }
                 return Some(CompletionTrigger::SlashArg {
@@ -386,29 +479,49 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
             }
             return None;
         }
+        if is_path_word(after_slash) {
+            return None;
+        }
         return Some(CompletionTrigger::SlashCommand {
             query: after_slash.to_string(),
             token_start_char: 0,
         });
     }
 
-    // Check for `@path` token ending at cursor (allows whitespace, `(`, `[`, `,` before `@`)
+    // Check for `@path`, `$skill`, or `#anchor` token ending at cursor
     let chars: Vec<char> = prefix.chars().collect();
     let mut i = chars.len();
     while i > 0 {
         let c = chars[i - 1];
-        if c == '@' {
+        if matches!(c, '@' | '$' | '#') {
             let prev_ok = i == 1
                 || chars[i - 2].is_whitespace()
                 || matches!(chars[i - 2], '(' | '[' | '{' | ',' | ':');
-            if prev_ok {
-                let query: String = chars[i..].iter().collect();
-                return Some(CompletionTrigger::FileMention {
+            if !prev_ok {
+                return None;
+            }
+            let query: String = chars[i..].iter().collect();
+            return match c {
+                '@' => Some(CompletionTrigger::FileMention {
                     start_char: i - 1,
                     query,
-                });
-            }
-            return None;
+                }),
+                '$' => {
+                    if is_currency_amount_query(&query) {
+                        None
+                    } else {
+                        Some(CompletionTrigger::SkillMention {
+                            start_char: i - 1,
+                            query,
+                        })
+                    }
+                }
+                '#' => Some(CompletionTrigger::TapeAnchor {
+                    start_char: i - 1,
+                    query,
+                }),
+                _ => None,
+            };
         }
         if c.is_whitespace() {
             return None;
@@ -678,8 +791,38 @@ impl AutocompletePopup {
                 .collect(),
                 "login" => [
                     (
+                        "antigravity",
+                        "Use your Google Antigravity subscription (official agy acp + MCP)",
+                        true,
+                    ),
+                    (
+                        "codex",
+                        "Use your ChatGPT Plus/Pro subscription (official codex app-server + MCP)",
+                        true,
+                    ),
+                    (
+                        "kimi",
+                        "Use your Kimi Code subscription (official kimi acp + MCP)",
+                        true,
+                    ),
+                    (
+                        "claude",
+                        "Claude Code CLI / MCP bridge (or ANTHROPIC_API_KEY)",
+                        true,
+                    ),
+                    (
+                        "openrouter",
+                        "Connect or switch to OpenRouter (1-click OAuth PKCE)",
+                        true,
+                    ),
+                    ("deepseek", "Connect or switch to DeepSeek API", true),
+                    ("anthropic", "Connect or switch to Anthropic API", true),
+                    ("openai", "Connect or switch to OpenAI API", true),
+                    ("gemini", "Connect or switch to Google Gemini API", true),
+                    ("ollama", "Connect or switch to local Ollama", true),
+                    (
                         "status",
-                        "Inspect saved credentials & active provider health",
+                        "Inspect saved credentials, BYOS CLIs & active provider health",
                         true,
                     ),
                     (
@@ -687,16 +830,6 @@ impl AutocompletePopup {
                         "Remove a saved provider credential interactively",
                         true,
                     ),
-                    (
-                        "openrouter",
-                        "Connect or switch to OpenRouter (OAuth PKCE)",
-                        true,
-                    ),
-                    ("deepseek", "Connect or switch to DeepSeek", true),
-                    ("anthropic", "Connect or switch to Anthropic Claude", true),
-                    ("openai", "Connect or switch to OpenAI", true),
-                    ("gemini", "Connect or switch to Google Gemini", true),
-                    ("ollama", "Connect or switch to local Ollama", true),
                 ]
                 .into_iter()
                 .filter_map(|(sub, desc, exec)| {
@@ -708,6 +841,78 @@ impl AutocompletePopup {
                         description: desc.into(),
                         category: "Auth".into(),
                         execute_immediately: exec,
+                        score: s,
+                    })
+                })
+                .collect(),
+                "effort" => [
+                    ("off", "Disable explicit reasoning/thinking effort override"),
+                    ("low", "Fast lightweight reasoning (2K thinking budget)"),
+                    ("medium", "Balanced reasoning depth (8K thinking budget)"),
+                    ("high", "Deep analytical reasoning (16K thinking budget)"),
+                    ("max", "Maximum reasoning depth (32K thinking budget)"),
+                ]
+                .into_iter()
+                .filter_map(|(lvl, desc)| {
+                    let s = fuzzy_score(lvl, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: lvl.into(),
+                        label: lvl.into(),
+                        detail: "effort".into(),
+                        description: desc.into(),
+                        category: "Auth".into(),
+                        execute_immediately: true,
+                        score: s,
+                    })
+                })
+                .collect(),
+                "mcp-setup" => [
+                    (
+                        "antigravity",
+                        "Write .agents/mcp_config.json + Arah SKILL.md for Antigravity subscription",
+                    ),
+                    (
+                        "claude",
+                        "Write .mcp.json + Arah guidance for native Claude Code",
+                    ),
+                    (
+                        "codex",
+                        "Print & configure Codex CLI mcp_servers.arah_agent",
+                    ),
+                    (
+                        "kimi",
+                        "Configure Kimi Code MCP bridge for arah-agent tools",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(target, desc)| {
+                    let s = fuzzy_score(target, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: target.into(),
+                        label: target.into(),
+                        detail: "mcp".into(),
+                        description: desc.into(),
+                        category: "Auth".into(),
+                        execute_immediately: true,
+                        score: s,
+                    })
+                })
+                .collect(),
+                "copy" => [
+                    ("last", "Copy the last assistant response to clipboard"),
+                    ("code", "Copy the last fenced code block to clipboard"),
+                    ("diff", "Copy the latest workspace git diff to clipboard"),
+                ]
+                .into_iter()
+                .filter_map(|(part, desc)| {
+                    let s = fuzzy_score(part, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: part.into(),
+                        label: part.into(),
+                        detail: "clip".into(),
+                        description: desc.into(),
+                        category: "Tools".into(),
+                        execute_immediately: true,
                         score: s,
                     })
                 })
@@ -734,12 +939,71 @@ impl AutocompletePopup {
                     })
                 })
                 .collect(),
+            CompletionTrigger::SkillMention { query, .. } => [
+                (
+                    "arah-director",
+                    "Enforce Arah Director ranking & OS-isolated Author/Verifier discipline",
+                ),
+                (
+                    "arah-training-free",
+                    "Enforce strict training-free / zero donor vendoring invariants",
+                ),
+                (
+                    "demotic-preflight",
+                    "Run Demotic preflight unit discipline & SHA-256 oracle verification",
+                ),
+                (
+                    "proof-bundle",
+                    "Require offline-verifiable arah-pce-v1 cryptographic proof bundle",
+                ),
+                (
+                    "continual-refine",
+                    "Capture verified failure learnings into ContinualHarness",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(skill, desc)| {
+                let s = fuzzy_score(skill, query)
+                    .or_else(|| fuzzy_score(desc, query).map(|v| v / 4))?;
+                Some(CompletionCandidate {
+                    insert_text: format!("${skill} "),
+                    label: format!("${skill}"),
+                    detail: "skill".into(),
+                    description: desc.into(),
+                    category: "Skill".into(),
+                    execute_immediately: false,
+                    score: s,
+                })
+            })
+            .collect(),
+            CompletionTrigger::TapeAnchor { query, .. } => [
+                ("tape://list", "Reference all live TapeStore proof drops"),
+                ("arah://bundles", "Reference sealed arah-pce-v1 proof bundles"),
+                ("session://head", "Reference active Tree JSONL session head"),
+                ("guards", "Reference locked monotonic guards for this profile"),
+            ]
+            .into_iter()
+            .filter_map(|(anchor, desc)| {
+                let s = fuzzy_score(anchor, query)?;
+                Some(CompletionCandidate {
+                    insert_text: format!("#{anchor} "),
+                    label: format!("#{anchor}"),
+                    detail: "anchor".into(),
+                    description: desc.into(),
+                    category: "Tape".into(),
+                    execute_immediately: false,
+                    score: s,
+                })
+            })
+            .collect(),
         };
 
         let is_empty_query = match &trigger {
             CompletionTrigger::SlashCommand { query, .. }
             | CompletionTrigger::SlashArg { query, .. }
-            | CompletionTrigger::FileMention { query, .. } => query.trim().is_empty(),
+            | CompletionTrigger::FileMention { query, .. }
+            | CompletionTrigger::SkillMention { query, .. }
+            | CompletionTrigger::TapeAnchor { query, .. } => query.trim().is_empty(),
         };
         if !is_empty_query {
             ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
@@ -768,12 +1032,25 @@ impl AutocompletePopup {
     /// Renders the live popup panel cleanly width-clamped down to 16 columns, with
     /// right-border scrollbar thumb (`█` / `│`) when scrollable.
     pub fn render_lines(&self, width: usize, theme: &ResolvedTheme) -> Vec<String> {
+        self.render_lines_fused(width, theme, false)
+    }
+
+    /// Like `render_lines`, with `fuse_bottom=true` omitting the bottom box rule so the popup
+    /// merges seamlessly onto the composer's top hairline (zero double-border seam!).
+    pub fn render_lines_fused(
+        &self,
+        width: usize,
+        theme: &ResolvedTheme,
+        fuse_bottom: bool,
+    ) -> Vec<String> {
         if !self.is_open() || width < 16 {
             return Vec::new();
         }
         let inner_w = width.saturating_sub(2);
         let visible_count = self.items.len().min(self.max_visible);
         let end = (self.scroll_offset + visible_count).min(self.items.len());
+        let show_category =
+            matches!(self.trigger, Some(CompletionTrigger::SlashCommand { .. })) && inner_w >= 64;
         let header_title = match &self.trigger {
             Some(CompletionTrigger::SlashCommand { .. }) => "Commands",
             Some(CompletionTrigger::SlashArg { command, .. }) => match command.as_str() {
@@ -781,10 +1058,15 @@ impl AutocompletePopup {
                 "vfs" => "VFS Schemes",
                 "theme" => "Themes",
                 "profile" => "Profiles",
-                "login" => "Sign-In Options",
+                "login" => "Connect Subscription or API",
+                "effort" => "Reasoning Effort",
+                "mcp-setup" => "MCP Bridge Setup",
+                "copy" => "Copy to Clipboard",
                 _ => "Options",
             },
             Some(CompletionTrigger::FileMention { .. }) => "Workspace Files (@attach)",
+            Some(CompletionTrigger::SkillMention { .. }) => "Arah & Demotic Skills ($)",
+            Some(CompletionTrigger::TapeAnchor { .. }) => "Tape & Proof Anchors (#)",
             None => "Options",
         };
         let counter = format!("{}/{}", self.selected + 1, self.items.len());
@@ -863,9 +1145,19 @@ impl AutocompletePopup {
             let left_trimmed = truncate_to_width(&raw_left, max_label_col);
             let left_pad = max_label_col.saturating_sub(display_width(&left_trimmed));
 
+            let cat_tag = if show_category && !item.category.is_empty() {
+                format!("[{}] ", item.category)
+            } else {
+                String::new()
+            };
+            let full_desc = if cat_tag.is_empty() {
+                item.description.clone()
+            } else {
+                format!("{cat_tag}{}", item.description)
+            };
             let desc_budget = inner_w.saturating_sub(3 + max_label_col + 2);
             let desc_trimmed = if desc_budget >= 8 {
-                truncate_to_width(&item.description, desc_budget)
+                truncate_to_width(&full_desc, desc_budget)
             } else {
                 String::new()
             };
@@ -923,7 +1215,9 @@ impl AutocompletePopup {
             ));
         }
 
-        lines.push(theme.paint(&theme.border_sgr, &format!("╰{}╯", "─".repeat(inner_w))));
+        if !fuse_bottom {
+            lines.push(theme.paint(&theme.border_sgr, &format!("╰{}╯", "─".repeat(inner_w))));
+        }
         lines
     }
 }

@@ -257,6 +257,28 @@ impl ResolvedTheme {
                 bold_sgr: "\x1b[1m".into(),
                 italic_sgr: "\x1b[3m".into(),
             },
+            "oled" | "true-black" => Self {
+                name: "oled".into(),
+                mode: "dark".into(),
+                accent_sgr: fg_rgb(cap, 114, 190, 250),
+                ok_sgr: fg_rgb(cap, 96, 214, 158),
+                warn_sgr: fg_rgb(cap, 240, 188, 96),
+                error_sgr: fg_rgb(cap, 240, 116, 132),
+                muted_sgr: fg_rgb(cap, 154, 164, 178),
+                ins_sgr: fg_rgb(cap, 96, 214, 158),
+                del_sgr: fg_rgb(cap, 240, 116, 132),
+                reset_sgr: "\x1b[0m".into(),
+                fg_sgr: fg_rgb(cap, 238, 241, 246),
+                dim_sgr: fg_rgb(cap, 132, 142, 158),
+                border_sgr: fg_rgb(cap, 46, 52, 62),
+                surface_bg_sgr: bg_rgb(cap, 14, 16, 20),
+                selection_bg_sgr: bg_rgb(cap, 28, 34, 46),
+                code_bg_sgr: bg_rgb(cap, 10, 12, 16),
+                ins_bg_sgr: bg_rgb(cap, 14, 42, 30),
+                del_bg_sgr: bg_rgb(cap, 52, 18, 24),
+                bold_sgr: "\x1b[1m".into(),
+                italic_sgr: "\x1b[3m".into(),
+            },
             _ => Self {
                 name: "dark".into(),
                 mode: "dark".into(),
@@ -264,12 +286,13 @@ impl ResolvedTheme {
                 ok_sgr: fg_rgb(cap, 92, 209, 154),
                 warn_sgr: fg_rgb(cap, 238, 184, 92),
                 error_sgr: fg_rgb(cap, 235, 111, 128),
-                muted_sgr: fg_rgb(cap, 138, 150, 168),
+                muted_sgr: fg_rgb(cap, 152, 164, 182),
                 ins_sgr: fg_rgb(cap, 92, 209, 154),
                 del_sgr: fg_rgb(cap, 235, 111, 128),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: fg_rgb(cap, 232, 237, 245),
-                dim_sgr: fg_rgb(cap, 102, 113, 130),
+                // >= 4.9:1 WCAG AA contrast on surface_bg_sgr rgb(22, 26, 34)
+                dim_sgr: fg_rgb(cap, 130, 142, 160),
                 border_sgr: fg_rgb(cap, 58, 67, 82),
                 surface_bg_sgr: bg_rgb(cap, 22, 26, 34),
                 selection_bg_sgr: bg_rgb(cap, 36, 44, 58),
@@ -285,6 +308,7 @@ impl ResolvedTheme {
     pub fn builtin_themes() -> Vec<ResolvedTheme> {
         vec![
             Self::resolve("dark"),
+            Self::resolve("oled"),
             Self::resolve("light"),
             Self::resolve("solarized-dark"),
             Self::resolve("high-contrast"),
@@ -331,6 +355,21 @@ impl ResolvedTheme {
     }
 }
 
+/// Computes WCAG 2.1 relative contrast ratio (`1.0..=21.0`) between two sRGB colors.
+pub fn wcag_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+    fn channel(c: u8) -> f64 {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let l1 = 0.2126 * channel(fg.0) + 0.7152 * channel(fg.1) + 0.0722 * channel(fg.2);
+    let l2 = 0.2126 * channel(bg.0) + 0.7152 * channel(bg.1) + 0.0722 * channel(bg.2);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
 /// Strips raw ASCII C0/DEL and Unicode C1 (`U+0080..=U+009F`) control characters so
 /// untrusted strings can never inject terminal escape sequences inside OSC payloads or rows.
 pub fn sanitize_osc_param(raw: &str) -> String {

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::broadcast;
 
 pub const DEFAULT_EVENT_RING_CAPACITY: usize = 4096;
 
@@ -47,6 +48,7 @@ pub struct EventStreamRing {
     capacity: usize,
     inner: Mutex<RingState>,
     cooldowns: Mutex<HashMap<String, Instant>>,
+    live_tx: broadcast::Sender<DaemonEvent>,
 }
 
 struct RingState {
@@ -56,6 +58,7 @@ struct RingState {
 
 impl EventStreamRing {
     pub fn new(generation: u64, capacity: usize) -> Self {
+        let (live_tx, _) = broadcast::channel(512);
         Self {
             generation,
             capacity: capacity.max(16),
@@ -64,7 +67,13 @@ impl EventStreamRing {
                 ring: VecDeque::with_capacity(capacity.min(4096)),
             }),
             cooldowns: Mutex::new(HashMap::new()),
+            live_tx,
         }
+    }
+
+    /// Subscribes to real-time live `DaemonEvent` broadcasts for multiplexed E2EE push.
+    pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.live_tx.subscribe()
     }
 
     pub fn generation(&self) -> u64 {
@@ -86,6 +95,7 @@ impl EventStreamRing {
             guard.ring.pop_front();
         }
         guard.ring.push_back(ev.clone());
+        let _ = self.live_tx.send(ev.clone());
         ev
     }
 

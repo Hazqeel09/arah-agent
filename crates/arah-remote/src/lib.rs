@@ -12,14 +12,14 @@ pub use daemon::{
     DaemonState, EchoRpcHandler, RpcHandler, RunningDaemon, is_private_ip, start_daemon,
 };
 pub use e2ee::{
-    ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeRole, EncryptedEnvelope, EphemeralKeypair,
-    ServerHello,
+    ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeReceiver, E2eeRole, E2eeSender,
+    EncryptedEnvelope, EphemeralKeypair, ServerHello,
 };
 pub use events::{
     ConnectedPeerInfo, DEFAULT_EVENT_RING_CAPACITY, DaemonEvent, EventCursor, EventReplayBatch,
     EventStreamRing, ReplayStatus,
 };
-pub use web_ui::WEB_CONSOLE_HTML;
+pub use web_ui::{MCP_APP_HTML, WEB_CONSOLE_CSS, WEB_CONSOLE_HTML, WEB_CONSOLE_JS};
 
 #[cfg(test)]
 mod tests {

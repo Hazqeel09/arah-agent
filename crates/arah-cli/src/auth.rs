@@ -30,15 +30,17 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, oneshot};
 
 use arah_config::{ProviderConfig, user_config_path};
-use arah_core::load_saved_credentials_map;
+use arah_core::{ByosKind, is_byos_provider_name, load_saved_credentials_map, probe_byos_cli};
 use arah_tui::{
-    BRAILLE_SPINNER, DockFrame, InlineDock, ResolvedTheme, SelectItem, SelectorState,
-    osc8_hyperlink, osc7501_program_status, run_inline_selector, run_secret_prompt,
-    run_text_prompt, sanitize_paste_text, terminal_size_clamped, truncate_to_width,
+    BRAILLE_SPINNER, DockFrame, InlineDock, ResolvedTheme, SecretPromptOutcome, SelectItem,
+    SelectorState, osc8_hyperlink, osc7501_program_status, run_inline_selector, run_secret_prompt,
+    run_secret_prompt_interactive, run_text_prompt, sanitize_paste_text, terminal_size_clamped,
+    truncate_to_width,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
+    ByosSubscription,
     OpenRouterPkce,
     BrowserApiKey,
     LocalNoKey,
@@ -63,6 +65,54 @@ pub struct ProviderPreset {
 
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
+        id: "sub:antigravity",
+        display_name: "Antigravity (Sub · agy acp)",
+        auth_mode: AuthMode::ByosSubscription,
+        auth_badge: "BYOS Sub",
+        default_api_base: "",
+        default_model: "default",
+        default_env_key: "",
+        dashboard_url: "https://antigravity.google",
+        description: "Use your Google Antigravity subscription via official `agy acp` + MCP",
+        curated_models: &["default"],
+    },
+    ProviderPreset {
+        id: "sub:codex",
+        display_name: "OpenAI Codex (ChatGPT Sub)",
+        auth_mode: AuthMode::ByosSubscription,
+        auth_badge: "BYOS Sub",
+        default_api_base: "",
+        default_model: "default",
+        default_env_key: "",
+        dashboard_url: "https://chatgpt.com/codex",
+        description: "Use your ChatGPT Plus/Pro/Business plan via official `codex app-server` + MCP",
+        curated_models: &["default", "gpt-5.3-codex", "o4-mini"],
+    },
+    ProviderPreset {
+        id: "sub:kimi",
+        display_name: "Kimi Code (Kimi Sub)",
+        auth_mode: AuthMode::ByosSubscription,
+        auth_badge: "BYOS Sub",
+        default_api_base: "",
+        default_model: "default",
+        default_env_key: "",
+        dashboard_url: "https://code.kimi.com",
+        description: "Use your Kimi For Coding subscription via official `kimi acp` + MCP",
+        curated_models: &["default"],
+    },
+    ProviderPreset {
+        id: "sub:claude",
+        display_name: "Claude Code CLI (Sub* / MCP)",
+        auth_mode: AuthMode::ByosSubscription,
+        auth_badge: "BYOS / MCP",
+        default_api_base: "",
+        default_model: "default",
+        default_env_key: "",
+        dashboard_url: "https://claude.ai",
+        description: "Official `claude` CLI / MCP bridge (Anthropic restricts Pro/Max in 3P harnesses; MCP recommended)",
+        curated_models: &["default", "sonnet", "opus"],
+    },
+    ProviderPreset {
         id: "openrouter",
         display_name: "OpenRouter",
         auth_mode: AuthMode::OpenRouterPkce,
@@ -82,9 +132,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "deepseek",
-        display_name: "DeepSeek",
+        display_name: "DeepSeek API",
         auth_mode: AuthMode::BrowserApiKey,
-        auth_badge: "Browser + Key",
+        auth_badge: "API Key",
         default_api_base: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
         default_env_key: "DEEPSEEK_API_KEY",
@@ -94,14 +144,14 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "anthropic",
-        display_name: "Anthropic",
+        display_name: "Anthropic API",
         auth_mode: AuthMode::BrowserApiKey,
-        auth_badge: "Browser + Key",
+        auth_badge: "API Key",
         default_api_base: "https://api.anthropic.com/v1",
         default_model: "claude-sonnet-4-20250514",
         default_env_key: "ANTHROPIC_API_KEY",
         dashboard_url: "https://console.anthropic.com/settings/keys",
-        description: "Native /v1/messages SSE, 3-breakpoint prompt caching & thinking",
+        description: "Native /v1/messages SSE, 3-breakpoint prompt caching & extended thinking",
         curated_models: &[
             "claude-sonnet-4-20250514",
             "claude-opus-4-20250514",
@@ -111,9 +161,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "openai",
-        display_name: "OpenAI",
+        display_name: "OpenAI API",
         auth_mode: AuthMode::BrowserApiKey,
-        auth_badge: "Browser + Key",
+        auth_badge: "API Key",
         default_api_base: "https://api.openai.com/v1",
         default_model: "gpt-4.1",
         default_env_key: "OPENAI_API_KEY",
@@ -123,15 +173,27 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         id: "gemini",
-        display_name: "Google Gemini",
+        display_name: "Google Gemini API",
         auth_mode: AuthMode::BrowserApiKey,
-        auth_badge: "Browser + Key",
+        auth_badge: "API Key",
         default_api_base: "https://generativelanguage.googleapis.com/v1beta/openai",
         default_model: "gemini-2.5-pro",
         default_env_key: "GEMINI_API_KEY",
         dashboard_url: "https://aistudio.google.com/apikey",
         description: "Google AI Studio OpenAI-compatible endpoint",
         curated_models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    ProviderPreset {
+        id: "kimi",
+        display_name: "Kimi Coding API",
+        auth_mode: AuthMode::BrowserApiKey,
+        auth_badge: "API Key",
+        default_api_base: "https://api.kimi.com/coding/v1",
+        default_model: "kimi-for-coding",
+        default_env_key: "KIMI_API_KEY",
+        dashboard_url: "https://platform.moonshot.ai/console/api-keys",
+        description: "Moonshot Kimi Coding / Platform API key endpoint",
+        curated_models: &["kimi-for-coding", "kimi-k2-0711-preview"],
     },
     ProviderPreset {
         id: "ollama",
@@ -185,9 +247,88 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
 
 pub fn find_preset(id: &str) -> Option<&'static ProviderPreset> {
     let lower = id.trim().to_ascii_lowercase();
-    PROVIDER_PRESETS
-        .iter()
-        .find(|p| p.id == lower || (lower == "claude" && p.id == "anthropic"))
+    let alias = match lower.as_str() {
+        "antigravity" | "agy" => "sub:antigravity",
+        "codex" | "codex-sub" => "sub:codex",
+        "kimi-sub" | "kimi-code" => "sub:kimi",
+        "claude" | "claude-sub" => "sub:claude",
+        other => other,
+    };
+    PROVIDER_PRESETS.iter().find(|p| p.id == alias)
+}
+
+/// Passively auto-detects an immediately usable provider from exported shell environment keys
+/// or saved credentials when `config.provider.name == "mock"` (fixes fresh-install dead-end!).
+pub fn detect_auto_provider_from_env() -> Option<(ProviderConfig, String)> {
+    let saved = load_saved_credentials_map();
+    for preset in PROVIDER_PRESETS {
+        if preset.auth_mode != AuthMode::OpenRouterPkce
+            && preset.auth_mode != AuthMode::BrowserApiKey
+        {
+            continue;
+        }
+        if preset.default_env_key.is_empty() {
+            continue;
+        }
+        if std::env::var(preset.default_env_key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some((
+                ProviderConfig {
+                    name: preset.id.to_string(),
+                    model: preset.default_model.to_string(),
+                    api_base: preset.default_api_base.to_string(),
+                    api_key_env: preset.default_env_key.to_string(),
+                    ..Default::default()
+                },
+                format!("shell env ${}", preset.default_env_key),
+            ));
+        }
+        if saved
+            .get(preset.default_env_key)
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some((
+                ProviderConfig {
+                    name: preset.id.to_string(),
+                    model: preset.default_model.to_string(),
+                    api_base: preset.default_api_base.to_string(),
+                    api_key_env: preset.default_env_key.to_string(),
+                    ..Default::default()
+                },
+                format!("saved {}", preset.default_env_key),
+            ));
+        }
+    }
+    None
+}
+
+/// Derives a sanitized host-scoped env variable name for custom endpoints so multiple custom
+/// servers do not overwrite each other's credentials.
+pub fn custom_env_key_for_url(api_base: &str) -> String {
+    let stripped = api_base
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = stripped.split('/').next().unwrap_or("CUSTOM");
+    let host_no_port = host.split(':').next().unwrap_or(host);
+    let slug: String = host_no_port
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "ARAH_AGENT_API_KEY".to_string()
+    } else {
+        format!("ARAH_CUSTOM_{trimmed}_API_KEY")
+    }
 }
 
 pub fn credentials_path() -> Option<PathBuf> {
@@ -321,6 +462,16 @@ pub fn persist_provider_config(cfg: &ProviderConfig) -> Result<PathBuf> {
                 "api_key_env".into(),
                 toml::Value::String(cfg.api_key_env.clone()),
             );
+            ptbl.insert(
+                "reasoning_effort".into(),
+                toml::Value::String(cfg.reasoning_effort.clone()),
+            );
+            if !cfg.cli_binary.trim().is_empty() {
+                ptbl.insert(
+                    "cli_binary".into(),
+                    toml::Value::String(cfg.cli_binary.clone()),
+                );
+            }
         }
     })
 }
@@ -352,7 +503,23 @@ pub fn provider_auth_status_list(active_provider: &str) -> Vec<ProviderAuthStatu
     PROVIDER_PRESETS
         .iter()
         .map(|p| {
-            let (source, fp) = if p.auth_mode == AuthMode::LocalNoKey {
+            let (source, fp) = if p.auth_mode == AuthMode::ByosSubscription {
+                if let Some(kind) = ByosKind::from_provider_name(p.id) {
+                    let rep = probe_byos_cli(kind);
+                    if rep.installed && rep.credentials_detected {
+                        ("sub_ready".to_string(), Some(rep.protocol))
+                    } else if rep.installed {
+                        ("sub_login".to_string(), Some(rep.login_command))
+                    } else {
+                        (
+                            "sub_missing".to_string(),
+                            Some(format!("install `{}`", rep.binary_name)),
+                        )
+                    }
+                } else {
+                    ("none".to_string(), None)
+                }
+            } else if p.auth_mode == AuthMode::LocalNoKey {
                 ("local".to_string(), None)
             } else if !p.default_env_key.is_empty() {
                 if let Ok(v) = std::env::var(p.default_env_key)
@@ -401,10 +568,16 @@ pub fn resolve_existing_key(env_key: &str) -> Option<(String, &'static str)> {
     None
 }
 
-/// Returns `true` when `cfg` is a real provider AND has usable credentials (or needs none).
+/// Returns `true` when `cfg` is a real provider AND has usable credentials (or an installed BYOS CLI).
 pub fn provider_is_ready(cfg: &ProviderConfig) -> bool {
     if cfg.name == "mock" {
         return false;
+    }
+    if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
+        if !cfg.cli_binary.trim().is_empty() {
+            return true;
+        }
+        return probe_byos_cli(kind).installed;
     }
     if cfg.name != "anthropic" && cfg.api_base.trim().is_empty() {
         return false;
@@ -752,7 +925,7 @@ async fn handle_callback(
         let _ = tx.send(Ok(code));
     }
     Html(
-        "<!doctype html><html><body style=\"font-family:system-ui;background:#0e1218;color:#e8edf5;padding:40px;text-align:center\"><h2 style=\"color:#5cd19a\">Connected to arah-agent</h2><p>Your API key has been exchanged securely via PKCE S256. You may close this tab.</p></body></html>",
+        "<!doctype html><html><body style=\"font-family:system-ui;background:#0e1218;color:#e8edf5;padding:40px;text-align:center\"><h2 style=\"color:#67b7f7\">Authorization code received</h2><p>Returning to arah-agent to finish the PKCE S256 key exchange. You may close this tab.</p></body></html>",
     )
 }
 
@@ -1203,6 +1376,9 @@ pub async fn run_interactive_login_for<W: Write>(
             .zip(statuses.iter())
             .map(|(p, st)| {
                 let badge = match st.source.as_str() {
+                    "sub_ready" => "✓ sub ready".to_string(),
+                    "sub_login" => "○ run login".to_string(),
+                    "sub_missing" => "◌ CLI missing".to_string(),
                     "env" => format!("✓ env · {}", p.auth_badge),
                     "saved" => format!("✓ saved · {}", p.auth_badge),
                     "local" => p.auth_badge.to_string(),
@@ -1223,8 +1399,8 @@ pub async fn run_interactive_login_for<W: Write>(
             .collect();
 
         let mut sel = SelectorState::new(
-            "Connect LLM Provider",
-            "Pick a provider · OpenRouter supports zero-copy-paste OAuth PKCE; API-key providers verify BEFORE saving",
+            "Connect Subscription (BYOS) or API Provider",
+            "Top: use your existing Antigravity/Codex/Kimi/Claude plan via official ACP/CLI + MCP · Below: OpenRouter PKCE & direct API keys",
             items,
             true,
         );
@@ -1249,6 +1425,7 @@ pub async fn run_interactive_login_for<W: Write>(
     };
 
     let result = match preset.auth_mode {
+        AuthMode::ByosSubscription => login_byos_interactive(writer, dock, theme, preset).await,
         AuthMode::OpenRouterPkce => login_openrouter_interactive(writer, dock, theme, preset).await,
         AuthMode::BrowserApiKey => login_browser_key_interactive(writer, dock, theme, preset).await,
         AuthMode::LocalNoKey => login_local_ollama_interactive(writer, dock, theme, preset).await,
@@ -1324,6 +1501,204 @@ fn clear_auth_status<W: Write>(writer: &mut W) {
     let _ = writer.flush();
 }
 
+/// Official BYOS subscription connection flow (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`):
+/// - Strictly passive CLI & auth probe (zero OAuth token spoofing!)
+/// - Shows clear compliance guidance (especially Anthropic's consumer sub rule!)
+/// - Lets user either activate the official ACP/CLI driver inside `arah-agent` OR install the
+///   official `arah-agent mcp` bridge + Arah `SKILL.md` into Antigravity / Claude / Codex / Kimi!
+async fn login_byos_interactive<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    preset: &ProviderPreset,
+) -> Result<Option<ProviderConfig>> {
+    let Some(kind) = ByosKind::from_provider_name(preset.id) else {
+        return Ok(None);
+    };
+    let probe = probe_byos_cli(kind);
+    let status_line = if probe.installed && probe.credentials_detected {
+        format!(
+            "  {} {} detected at {} (cached subscription login found)",
+            theme.ok("●"),
+            theme.bold(preset.display_name),
+            probe.binary_path.as_deref().unwrap_or(&probe.binary_name)
+        )
+    } else if probe.installed {
+        format!(
+            "  {} {} detected at {} — run `{}` in a shell if not yet logged in",
+            theme.warn("○"),
+            theme.bold(preset.display_name),
+            probe.binary_path.as_deref().unwrap_or(&probe.binary_name),
+            probe.login_command
+        )
+    } else {
+        format!(
+            "  {} `{}` CLI not found in PATH — install it first and run `{}`",
+            theme.warn("◌"),
+            probe.binary_name,
+            probe.login_command
+        )
+    };
+    dock.commit_above(writer, &status_line)?;
+    dock.commit_above(
+        writer,
+        &format!(
+            "  {} {}",
+            theme.muted("Policy:"),
+            theme.dim(&probe.compliance_note)
+        ),
+    )?;
+
+    let mcp_target = match kind {
+        ByosKind::Antigravity => "antigravity",
+        ByosKind::Codex => "codex",
+        ByosKind::Kimi => "kimi",
+        ByosKind::Claude => "claude",
+        ByosKind::CustomAcp => "antigravity",
+    };
+
+    let mut items = Vec::new();
+    if kind == ByosKind::Claude {
+        items.push(SelectItem {
+            id: "install_mcp".into(),
+            label: "Install `arah-agent mcp` bridge into Claude Code (Recommended for Pro/Max)".into(),
+            badge: "Compliant".into(),
+            description: "Writes .mcp.json + Arah SKILL.md so native `claude` uses your Pro/Max sub with all arah-agent tools".into(),
+        });
+        items.push(SelectItem {
+            id: "activate_byos".into(),
+            label: format!("Activate `{}` driver inside arah-agent ({})", preset.id, probe.protocol),
+            badge: "CLI Subprocess".into(),
+            description: "Spawns local `claude` CLI in stream-json mode with --mcp-config (for API/enterprise use)".into(),
+        });
+    } else {
+        items.push(SelectItem {
+            id: "activate_byos".into(),
+            label: format!("Activate {} inside arah-agent ({})", preset.display_name, probe.protocol),
+            badge: if probe.installed { "Ready" } else { "Install CLI" }.into(),
+            description: "Uses your subscription via official subprocess protocol + auto-injects `arah-agent mcp`".into(),
+        });
+        items.push(SelectItem {
+            id: "install_mcp".into(),
+            label: format!("Install `arah-agent mcp` bridge into {mcp_target} (use inside native app/CLI)"),
+            badge: "Official MCP".into(),
+            description: "Writes workspace MCP config + Arah paradigm SKILL.md (preserving existing MCP servers)".into(),
+        });
+    }
+
+    let mut sel = SelectorState::new(
+        format!("{} Setup", preset.display_name),
+        "Choose how to connect your subscription (zero OAuth spoofing)",
+        items,
+        false,
+    );
+    let Some(choice) = run_inline_selector(
+        writer,
+        dock,
+        theme,
+        &mut sel,
+        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if choice.id == "install_mcp" {
+        let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let outcome = crate::mcp::install_mcp_bridge(mcp_target, &ws, "arah-demotic", false)?;
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Installed MCP bridge at {}",
+                theme.ok("✓"),
+                outcome.config_path.display()
+            ),
+        )?;
+        if let Some(sp) = outcome.skill_path {
+            dock.commit_above(
+                writer,
+                &format!(
+                    "  {} Installed Arah paradigm skill at {}",
+                    theme.ok("✓"),
+                    sp.display()
+                ),
+            )?;
+        }
+        dock.commit_above(
+            writer,
+            &format!("  {} {}", theme.accent("Next:"), outcome.next_step),
+        )?;
+        return Ok(None);
+    }
+
+    let model = if preset.curated_models.len() > 1 {
+        let model_items: Vec<SelectItem> = preset
+            .curated_models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| SelectItem {
+                id: (*m).to_string(),
+                label: (*m).to_string(),
+                badge: if i == 0 {
+                    "Default".into()
+                } else {
+                    String::new()
+                },
+                description: format!("{} model", preset.display_name),
+            })
+            .collect();
+        let mut msel = SelectorState::new(
+            format!("Select {} Model", preset.display_name),
+            "Choose `default` to honor the CLI's own configured subscription model",
+            model_items,
+            false,
+        );
+        match run_inline_selector(
+            writer,
+            dock,
+            theme,
+            &mut msel,
+            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+        )? {
+            Some(picked) => picked.id,
+            None => return Ok(None),
+        }
+    } else {
+        preset.default_model.to_string()
+    };
+
+    let cfg = ProviderConfig {
+        name: preset.id.to_string(),
+        model,
+        api_base: String::new(),
+        api_key_env: String::new(),
+        ..Default::default()
+    };
+    let cfg_path = persist_provider_config(&cfg)?;
+    dock.commit_above(
+        writer,
+        &format!(
+            "  {} Active BYOS subscription: {} · {} (saved to {})",
+            theme.ok("✓"),
+            theme.bold(&cfg.name),
+            theme.accent(&cfg.model),
+            theme.muted(&cfg_path.display().to_string())
+        ),
+    )?;
+    if !probe.installed {
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Install `{}` and run `{}` before sending your first prompt.",
+                theme.warn("!"),
+                probe.binary_name,
+                probe.login_command
+            ),
+        )?;
+    }
+    Ok(Some(cfg))
+}
+
 async fn login_openrouter_interactive<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -1331,62 +1706,63 @@ async fn login_openrouter_interactive<W: Write>(
     preset: &ProviderPreset,
 ) -> Result<Option<ProviderConfig>> {
     let existing = resolve_existing_key(preset.default_env_key);
-    let mut method_items = Vec::new();
-    if let Some((ref k, src)) = existing {
-        method_items.push(SelectItem {
-            id: "quick_activate".into(),
-            label: format!(
-                "Activate OpenRouter immediately ({})",
-                mask_key_fingerprint(k)
-            ),
-            badge: format!("✓ {src}"),
-            description: format!(
-                "Switch to {} without re-authenticating",
-                preset.default_model
-            ),
-        });
-        method_items.push(SelectItem {
-            id: "reuse".into(),
-            label: format!(
-                "Verify existing key & pick model ({})",
-                mask_key_fingerprint(k)
-            ),
-            badge: format!("✓ {src}"),
-            description: "Keep existing OPENROUTER_API_KEY and browse live models".into(),
-        });
-    }
-    method_items.push(SelectItem {
-        id: "pkce".into(),
-        label: "Sign in with OpenRouter (Browser OAuth PKCE)".into(),
-        badge: "OAuth PKCE".into(),
-        description: "Opens browser & exchanges key automatically via 127.0.0.1 (zero copy-paste)"
-            .into(),
-    });
-    method_items.push(SelectItem {
-        id: "paste".into(),
-        label: "Paste API key manually (SSH / headless)".into(),
-        badge: "Fallback".into(),
-        description: "Opens openrouter.ai/settings/keys or paste sk-or-v1-... directly".into(),
-    });
-
-    let mut msel = SelectorState::new(
-        "OpenRouter Authentication",
-        "Choose sign-in method",
-        method_items,
-        false,
-    );
-    let Some(method) = run_inline_selector(
-        writer,
-        dock,
-        theme,
-        &mut msel,
-        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-    )?
-    else {
-        return Ok(None);
+    let chosen_method = if let Some((ref k, src)) = existing {
+        let method_items = vec![
+            SelectItem {
+                id: "quick_activate".into(),
+                label: format!(
+                    "Activate OpenRouter immediately ({})",
+                    mask_key_fingerprint(k)
+                ),
+                badge: format!("✓ {src}"),
+                description: format!(
+                    "Switch to {} without re-authenticating",
+                    preset.default_model
+                ),
+            },
+            SelectItem {
+                id: "reuse".into(),
+                label: format!(
+                    "Verify existing key & pick model ({})",
+                    mask_key_fingerprint(k)
+                ),
+                badge: format!("✓ {src}"),
+                description: "Keep existing OPENROUTER_API_KEY and browse live models".into(),
+            },
+            SelectItem {
+                id: "pkce".into(),
+                label: "Re-authenticate with OpenRouter (Browser OAuth PKCE)".into(),
+                badge: "OAuth PKCE".into(),
+                description: "Opens browser & exchanges key automatically via 127.0.0.1".into(),
+            },
+            SelectItem {
+                id: "paste".into(),
+                label: "Paste new API key manually".into(),
+                badge: "Fallback".into(),
+                description: "Paste sk-or-v1-... directly".into(),
+            },
+        ];
+        let mut msel = SelectorState::new(
+            "OpenRouter Authentication",
+            "Existing key detected — choose action",
+            method_items,
+            false,
+        );
+        match run_inline_selector(
+            writer,
+            dock,
+            theme,
+            &mut msel,
+            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+        )? {
+            Some(m) => m.id,
+            None => return Ok(None),
+        }
+    } else {
+        "pkce".to_string()
     };
 
-    if method.id == "quick_activate" {
+    if chosen_method == "quick_activate" {
         let cfg = ProviderConfig {
             name: preset.id.to_string(),
             model: preset.default_model.to_string(),
@@ -1408,7 +1784,9 @@ async fn login_openrouter_interactive<W: Write>(
         return Ok(Some(cfg));
     }
 
-    let (api_key, should_save) = match method.id.as_str() {
+    let method_id = chosen_method;
+
+    let (api_key, should_save) = match method_id.as_str() {
         "reuse" => (existing.map(|(k, _)| k).unwrap_or_default(), false),
         "paste" => {
             let opened = open_in_browser(preset.dashboard_url);
@@ -1585,69 +1963,56 @@ async fn login_browser_key_interactive<W: Write>(
     preset: &ProviderPreset,
 ) -> Result<Option<ProviderConfig>> {
     let existing = resolve_existing_key(preset.default_env_key);
-    let mut choices = Vec::new();
-    if let Some((ref k, src)) = existing {
-        choices.push(SelectItem {
-            id: "quick_activate".into(),
-            label: format!(
-                "Activate {} immediately ({})",
-                preset.display_name,
-                mask_key_fingerprint(k)
-            ),
-            badge: format!("✓ {src}"),
-            description: format!("Switch to {} without re-pasting key", preset.default_model),
-        });
-        choices.push(SelectItem {
-            id: "reuse".into(),
-            label: format!(
-                "Verify {} & pick model ({})",
-                preset.default_env_key,
-                mask_key_fingerprint(k)
-            ),
-            badge: format!("✓ {src}"),
-            description: "Query live /models and choose a model".into(),
-        });
-    }
-    choices.push(SelectItem {
-        id: "browser".into(),
-        label: format!(
-            "Open {} key dashboard in browser & paste key",
-            preset.display_name
-        ),
-        badge: "Browser + Key".into(),
-        description: preset.dashboard_url.to_string(),
-    });
-    choices.push(SelectItem {
-        id: "paste_only".into(),
-        label: "I already have an API key — paste now".into(),
-        badge: "Verify first".into(),
-        description: format!(
-            "Verified live BEFORE saving under {} (0600)",
-            preset.default_env_key
-        ),
-    });
-
-    let mut sel = SelectorState::new(
-        format!("{} Sign-In", preset.display_name),
-        format!(
-            "{} uses API keys for third-party harnesses (verified live before saving)",
-            preset.display_name
-        ),
-        choices,
-        false,
-    );
-    let Some(mode) = run_inline_selector(
-        writer,
-        dock,
-        theme,
-        &mut sel,
-        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-    )?
-    else {
-        return Ok(None);
+    let mode_id = if let Some((ref k, src)) = existing {
+        let choices = vec![
+            SelectItem {
+                id: "quick_activate".into(),
+                label: format!(
+                    "Activate {} immediately ({})",
+                    preset.display_name,
+                    mask_key_fingerprint(k)
+                ),
+                badge: format!("✓ {src}"),
+                description: format!("Switch to {} without re-pasting key", preset.default_model),
+            },
+            SelectItem {
+                id: "reuse".into(),
+                label: format!(
+                    "Verify {} & pick model ({})",
+                    preset.default_env_key,
+                    mask_key_fingerprint(k)
+                ),
+                badge: format!("✓ {src}"),
+                description: "Query live /models and choose a model".into(),
+            },
+            SelectItem {
+                id: "paste_new".into(),
+                label: "Enter a new API key (Ctrl+O inside prompt opens dashboard)".into(),
+                badge: "Verify first".into(),
+                description: preset.dashboard_url.to_string(),
+            },
+        ];
+        let mut sel = SelectorState::new(
+            format!("{} Sign-In", preset.display_name),
+            "Existing key found — activate, browse models, or replace key",
+            choices,
+            false,
+        );
+        match run_inline_selector(
+            writer,
+            dock,
+            theme,
+            &mut sel,
+            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+        )? {
+            Some(m) => m.id,
+            None => return Ok(None),
+        }
+    } else {
+        "paste_new".to_string()
     };
 
-    if mode.id == "quick_activate" {
+    if mode_id == "quick_activate" {
         let cfg = ProviderConfig {
             name: preset.id.to_string(),
             model: preset.default_model.to_string(),
@@ -1669,53 +2034,88 @@ async fn login_browser_key_interactive<W: Write>(
         return Ok(Some(cfg));
     }
 
-    let (api_key, should_save) = if mode.id == "reuse" {
-        (existing.map(|(k, _)| k).unwrap_or_default(), false)
-    } else {
-        if mode.id == "browser" {
-            let opened = open_in_browser(preset.dashboard_url);
-            let link = osc8_hyperlink(preset.dashboard_url, preset.dashboard_url);
-            dock.commit_above(
-                writer,
-                &format!(
-                    "  {} {}",
-                    theme.accent("→"),
-                    if opened {
-                        format!(
-                            "Opened {link} in your browser. Create/copy your key and paste below."
-                        )
-                    } else {
-                        format!("Open {link} to create/copy your key, then paste below.")
-                    }
-                ),
-            )?;
-        }
-        let Some(k) = run_secret_prompt(
+    if mode_id == "reuse" {
+        let k = existing.map(|(k, _)| k).unwrap_or_default();
+        return finish_model_pick_and_save(
+            writer,
+            dock,
+            theme,
+            preset.id,
+            preset.default_api_base,
+            preset.default_env_key,
+            preset.default_model,
+            Some(&k),
+            false,
+        )
+        .await;
+    }
+
+    if !preset.dashboard_url.is_empty() {
+        let link = osc8_hyperlink(preset.dashboard_url, preset.dashboard_url);
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Key dashboard: {link} (press Ctrl+O below to open in browser)",
+                theme.accent("→")
+            ),
+        )?;
+    }
+
+    let mut last_err: Option<String> = None;
+    loop {
+        match run_secret_prompt_interactive(
             writer,
             dock,
             theme,
             &format!("{} ({})", preset.display_name, preset.default_env_key),
-            "Masked input · verified against provider BEFORE overwriting saved keys",
+            "Masked input · verified live BEFORE overwriting saved keys",
+            last_err.as_deref(),
             false,
-        )?
-        else {
-            return Ok(None);
-        };
-        (k, true)
-    };
-
-    finish_model_pick_and_save(
-        writer,
-        dock,
-        theme,
-        preset.id,
-        preset.default_api_base,
-        preset.default_env_key,
-        preset.default_model,
-        Some(&api_key),
-        should_save,
-    )
-    .await
+            !preset.dashboard_url.is_empty(),
+        )? {
+            SecretPromptOutcome::Cancelled => return Ok(None),
+            SecretPromptOutcome::OpenBrowser => {
+                let opened = open_in_browser(preset.dashboard_url);
+                dock.commit_above(
+                    writer,
+                    &format!(
+                        "  {} {}",
+                        theme.accent("→"),
+                        if opened {
+                            format!("Opened {} in your browser.", preset.dashboard_url)
+                        } else {
+                            format!("Open {} manually to create your key.", preset.dashboard_url)
+                        }
+                    ),
+                )?;
+                continue;
+            }
+            SecretPromptOutcome::Submitted(api_key) => {
+                match finish_model_pick_and_save_inner(
+                    writer,
+                    dock,
+                    theme,
+                    preset.id,
+                    preset.default_api_base,
+                    preset.default_env_key,
+                    preset.default_model,
+                    Some(&api_key),
+                    true,
+                )
+                .await?
+                {
+                    ModelPickOutcome::Saved(cfg) => return Ok(Some(cfg)),
+                    ModelPickOutcome::Cancelled => return Ok(None),
+                    ModelPickOutcome::Unauthorized(msg) => {
+                        last_err = Some(format!(
+                            "Key rejected ({msg}) — retry below or press Esc to cancel"
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn login_local_ollama_interactive<W: Write>(
@@ -2125,7 +2525,7 @@ async fn login_custom_openai_interactive<W: Write>(
     let (env_key, should_save) = if key_val.is_empty() {
         (String::new(), false)
     } else {
-        ("ARAH_AGENT_API_KEY".to_string(), true)
+        (custom_env_key_for_url(&base), true)
     };
     finish_model_pick_and_save(
         writer,
@@ -2145,8 +2545,21 @@ async fn login_custom_openai_interactive<W: Write>(
     .await
 }
 
-/// Verifies credentials live BEFORE saving to disk, discovers models, runs interactive
-/// arrow-key model selector, warns if a shell env var shadows `credentials.env`, and saves config.
+fn curated_models_for(provider_name: &str) -> Vec<String> {
+    find_preset(provider_name)
+        .map(|p| p.curated_models.iter().map(|s| (*s).to_string()).collect())
+        .unwrap_or_default()
+}
+
+enum ModelPickOutcome {
+    Saved(ProviderConfig),
+    Unauthorized(String),
+    Cancelled,
+}
+
+/// Verifies credentials live BEFORE saving to disk, discovers models with an animated cancelable
+/// spinner, runs interactive arrow-key model selector, warns if a shell env var shadows
+/// `credentials.env`, and saves config.
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_model_pick_and_save<W: Write>(
     writer: &mut W,
@@ -2159,19 +2572,95 @@ pub async fn finish_model_pick_and_save<W: Write>(
     api_key: Option<&str>,
     save_new_credential: bool,
 ) -> Result<Option<ProviderConfig>> {
-    let (w, _) = terminal_size_clamped();
-    let probe_msg = truncate_to_width(
-        &format!("Verifying connection & discovering models from {api_base}..."),
-        w.saturating_sub(6),
-    );
-    dock.paint(
+    match finish_model_pick_and_save_inner(
         writer,
-        &DockFrame {
-            lines: vec![format!("  {} {probe_msg}", theme.accent("⠋"))],
-            cursor: None,
-        },
-    )?;
-    let discovery = discover_provider_models(provider_name, api_base, api_key).await;
+        dock,
+        theme,
+        provider_name,
+        api_base,
+        api_key_env,
+        default_model,
+        api_key,
+        save_new_credential,
+    )
+    .await?
+    {
+        ModelPickOutcome::Saved(cfg) => Ok(Some(cfg)),
+        ModelPickOutcome::Unauthorized(msg) => {
+            dock.commit_above(
+                writer,
+                &format!(
+                    "  {} Provider rejected credentials ({msg}). Existing saved keys were NOT overwritten.",
+                    theme.error("✗")
+                ),
+            )?;
+            Ok(None)
+        }
+        ModelPickOutcome::Cancelled => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_model_pick_and_save_inner<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    provider_name: &str,
+    api_base: &str,
+    api_key_env: &str,
+    default_model: &str,
+    api_key: Option<&str>,
+    save_new_credential: bool,
+) -> Result<ModelPickOutcome> {
+    let p_owned = provider_name.to_string();
+    let b_owned = api_base.to_string();
+    let k_owned = api_key.map(ToString::to_string);
+    let handle = tokio::spawn(async move {
+        discover_provider_models(&p_owned, &b_owned, k_owned.as_deref()).await
+    });
+
+    let mut tick: usize = 0;
+    let discovery = loop {
+        if handle.is_finished() {
+            break handle
+                .await
+                .unwrap_or_else(|_| ModelDiscoveryResult::OfflineFallback {
+                    models: curated_models_for(provider_name),
+                    reason: "model discovery task interrupted".into(),
+                });
+        }
+        let (w, _) = terminal_size_clamped();
+        let spin = BRAILLE_SPINNER[tick % BRAILLE_SPINNER.len()];
+        let probe_msg = truncate_to_width(
+            &format!("Verifying connection & discovering models from {api_base}… (Esc cancel)"),
+            w.saturating_sub(6),
+        );
+        dock.paint(
+            writer,
+            &DockFrame {
+                lines: vec![format!("  {} {probe_msg}", theme.accent(spin))],
+                cursor: None,
+            },
+        )?;
+        tick = tick.wrapping_add(1);
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && matches!(
+                            (k.code, k.modifiers),
+                            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                        ) =>
+                {
+                    handle.abort();
+                    dock.clear(writer)?;
+                    return Ok(ModelPickOutcome::Cancelled);
+                }
+                Event::Resize(nw, _) => dock.handle_resize(nw as usize),
+                _ => {}
+            }
+        }
+    };
     dock.clear(writer)?;
 
     let (models, status_note) = match discovery {
@@ -2183,14 +2672,7 @@ pub async fn finish_model_pick_and_save<W: Write>(
             ),
         ),
         ModelDiscoveryResult::Unauthorized(msg) => {
-            dock.commit_above(
-                writer,
-                &format!(
-                    "  {} Provider rejected credentials ({msg}). Existing saved keys were NOT overwritten.",
-                    theme.error("✗")
-                ),
-            )?;
-            return Ok(None);
+            return Ok(ModelPickOutcome::Unauthorized(msg));
         }
         ModelDiscoveryResult::NotSupported(m) => (
             m,
@@ -2206,7 +2688,6 @@ pub async fn finish_model_pick_and_save<W: Write>(
     };
     dock.commit_above(writer, &format!("  {status_note}"))?;
 
-    // Save the verified credential ONLY after passing auth check (never clobbering on 401!)
     if save_new_credential
         && !api_key_env.is_empty()
         && let Some(k) = api_key.filter(|s| !s.is_empty())
@@ -2246,7 +2727,7 @@ pub async fn finish_model_pick_and_save<W: Write>(
             default_model,
         )?
         else {
-            return Ok(None);
+            return Ok(ModelPickOutcome::Cancelled);
         };
         m
     } else {
@@ -2287,7 +2768,7 @@ pub async fn finish_model_pick_and_save<W: Write>(
             None::<fn(&SelectItem, &mut ResolvedTheme)>,
         )?
         else {
-            return Ok(None);
+            return Ok(ModelPickOutcome::Cancelled);
         };
         if picked.id == "__custom__" {
             let Some(m) = run_text_prompt(
@@ -2299,7 +2780,7 @@ pub async fn finish_model_pick_and_save<W: Write>(
                 default_model,
             )?
             else {
-                return Ok(None);
+                return Ok(ModelPickOutcome::Cancelled);
             };
             m
         } else {
@@ -2325,10 +2806,10 @@ pub async fn finish_model_pick_and_save<W: Write>(
             theme.muted(&cfg_path.display().to_string())
         ),
     )?;
-    Ok(Some(cfg))
+    Ok(ModelPickOutcome::Saved(cfg))
 }
 
-/// Interactive `/model` live switcher using current active provider credentials.
+/// Interactive `/model` live switcher using current active provider credentials (supports BYOS too!).
 pub async fn run_interactive_model_picker<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -2339,11 +2820,66 @@ pub async fn run_interactive_model_picker<W: Write>(
         dock.commit_above(
             writer,
             &format!(
-                "  {} Run /login first to connect a provider.",
+                "  {} Run /login first to connect a subscription or API provider.",
                 theme.warn("!")
             ),
         )?;
         return Ok(None);
+    }
+    if is_byos_provider_name(&current.name) {
+        let curated = curated_models_for(&current.name);
+        let mut items: Vec<SelectItem> = curated
+            .into_iter()
+            .map(|m| SelectItem {
+                id: m.clone(),
+                label: m,
+                badge: "BYOS".into(),
+                description: format!("{} subscription model", current.name),
+            })
+            .collect();
+        items.push(SelectItem {
+            id: "__custom__".into(),
+            label: "Enter custom model ID...".into(),
+            badge: "Manual".into(),
+            description: "Pass any model slug supported by your CLI subscription".into(),
+        });
+        let mut msel = SelectorState::new(
+            format!("Select {} Model", current.name),
+            "Choose `default` to follow your subscription CLI default",
+            items,
+            true,
+        );
+        msel.select_by_id(&current.model);
+        let Some(picked) = run_inline_selector(
+            writer,
+            dock,
+            theme,
+            &mut msel,
+            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+        )?
+        else {
+            return Ok(None);
+        };
+        let model = if picked.id == "__custom__" {
+            let Some(m) = run_text_prompt(
+                writer,
+                dock,
+                theme,
+                "BYOS Model ID",
+                "Enter exact model ID (or `default`)",
+                &current.model,
+            )?
+            else {
+                return Ok(None);
+            };
+            m
+        } else {
+            picked.id
+        };
+        let mut cfg = current.clone();
+        cfg.model = model;
+        persist_provider_config(&cfg)?;
+        return Ok(Some(cfg));
     }
     let key = resolve_existing_key(&current.api_key_env).map(|(k, _)| k);
     finish_model_pick_and_save(

@@ -78,6 +78,112 @@ pub fn decode_pub_b64(raw: &str) -> Result<[u8; 32]> {
     Ok(arr)
 }
 
+/// Split send half of an established `E2eeChannel` (strictly monotonic `send_seq`, zero lock contention).
+pub struct E2eeSender {
+    session_id: String,
+    send_dir: &'static str,
+    send_cipher: Aes256Gcm,
+    send_iv_base: [u8; 12],
+    send_seq: u64,
+}
+
+impl E2eeSender {
+    pub fn encrypt_json(&mut self, value: &serde_json::Value) -> Result<EncryptedEnvelope> {
+        let plaintext = serde_json::to_vec(value)?;
+        self.encrypt_bytes(&plaintext)
+    }
+
+    pub fn encrypt_bytes(&mut self, plaintext: &[u8]) -> Result<EncryptedEnvelope> {
+        self.send_seq = self
+            .send_seq
+            .checked_add(1)
+            .ok_or_else(|| ArahError::Remote("E2EE sequence counter overflow".into()))?;
+        let seq = self.send_seq;
+        let nonce_bytes = derive_nonce(&self.send_iv_base, seq);
+        let aad = format!(
+            "{E2EE_PROTOCOL_VERSION}|{}|{}|{seq}",
+            self.session_id, self.send_dir
+        );
+        let ct = self
+            .send_cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| ArahError::Remote("AES-256-GCM encryption failed".into()))?;
+        Ok(EncryptedEnvelope {
+            protocol: E2EE_PROTOCOL_VERSION.to_string(),
+            seq,
+            dir: self.send_dir.to_string(),
+            ciphertext_b64: B64.encode(ct),
+        })
+    }
+}
+
+/// Split receive half of an established `E2eeChannel` (monotonic replay & reflection defense).
+pub struct E2eeReceiver {
+    session_id: String,
+    recv_dir: &'static str,
+    recv_cipher: Aes256Gcm,
+    recv_iv_base: [u8; 12],
+    last_recv_seq: u64,
+}
+
+impl E2eeReceiver {
+    pub fn decrypt_json(&mut self, env: &EncryptedEnvelope) -> Result<serde_json::Value> {
+        let pt = self.decrypt_bytes(env)?;
+        Ok(serde_json::from_slice(&pt)?)
+    }
+
+    pub fn decrypt_bytes(&mut self, env: &EncryptedEnvelope) -> Result<Vec<u8>> {
+        if env.protocol != E2EE_PROTOCOL_VERSION {
+            return Err(ArahError::Remote(format!(
+                "E2EE protocol downgrade rejected: expected '{E2EE_PROTOCOL_VERSION}', got '{}'",
+                env.protocol
+            )));
+        }
+        if env.dir != self.recv_dir {
+            return Err(ArahError::Remote(format!(
+                "E2EE direction mismatch / reflection rejected: expected '{}', got '{}'",
+                self.recv_dir, env.dir
+            )));
+        }
+        if env.seq <= self.last_recv_seq {
+            return Err(ArahError::Remote(format!(
+                "E2EE replay/out-of-order rejected: seq {} <= last {}",
+                env.seq, self.last_recv_seq
+            )));
+        }
+        let ct = B64
+            .decode(env.ciphertext_b64.trim())
+            .map_err(|e| ArahError::Remote(format!("invalid ciphertext base64: {e}")))?;
+        let nonce_bytes = derive_nonce(&self.recv_iv_base, env.seq);
+        let aad = format!(
+            "{E2EE_PROTOCOL_VERSION}|{}|{}|{}",
+            self.session_id, self.recv_dir, env.seq
+        );
+        let pt = self
+            .recv_cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                ArahError::Remote(
+                    "AES-256-GCM authentication failed (tampered frame or wrong key)".into(),
+                )
+            })?;
+        self.last_recv_seq = env.seq;
+        Ok(pt)
+    }
+}
+
 /// Active directional AES-256-GCM session channel with monotonic replay defense.
 pub struct E2eeChannel {
     session_id: String,
@@ -156,6 +262,26 @@ impl E2eeChannel {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Splits this channel into independent send & receive halves for multiplexed full-duplex WS I/O.
+    pub fn split(self) -> (E2eeSender, E2eeReceiver) {
+        (
+            E2eeSender {
+                session_id: self.session_id.clone(),
+                send_dir: self.send_dir,
+                send_cipher: self.send_cipher,
+                send_iv_base: self.send_iv_base,
+                send_seq: self.send_seq,
+            },
+            E2eeReceiver {
+                session_id: self.session_id,
+                recv_dir: self.recv_dir,
+                recv_cipher: self.recv_cipher,
+                recv_iv_base: self.recv_iv_base,
+                last_recv_seq: self.last_recv_seq,
+            },
+        )
     }
 
     pub fn encrypt_json(&mut self, value: &serde_json::Value) -> Result<EncryptedEnvelope> {

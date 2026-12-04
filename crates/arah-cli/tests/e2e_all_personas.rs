@@ -2356,7 +2356,7 @@ async fn uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_co
             .text()
             .await
             .unwrap()
-            .contains("Connected to arah-agent")
+            .contains("Authorization code received")
     );
 
     // Spin up mock OpenRouter exchange + /v1/models + Ollama /api/tags + RFC 8628 Device Flow server
@@ -2568,12 +2568,15 @@ async fn uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_co
     let files = scan_workspace_files_for_completion(tmp.path(), 100);
     assert_eq!(files, vec!["src/main.rs".to_string()]);
 
-    // 6. Redesigned Web Console includes Ctrl+K command palette, theme toggle, and URL token scrubbing
+    // 6. Redesigned strict-CSP Web Console splits HTML/CSS/JS with live E2EE v2, Ctrl/Cmd+K palette, theme toggle, and URL token scrubbing
+    use arah_remote::{WEB_CONSOLE_CSS, WEB_CONSOLE_JS};
     assert!(WEB_CONSOLE_HTML.contains("palette-backdrop"));
-    assert!(WEB_CONSOLE_HTML.contains("history.replaceState"));
-    assert!(WEB_CONSOLE_HTML.contains("data-theme"));
+    assert!(WEB_CONSOLE_HTML.contains(r#"<script src="/app.js"></script>"#));
+    assert!(WEB_CONSOLE_JS.contains("history.replaceState"));
+    assert!(WEB_CONSOLE_JS.contains("ArahE2eeClient"));
+    assert!(WEB_CONSOLE_CSS.contains("[data-theme=\"light\"]"));
     assert!(
-        !WEB_CONSOLE_HTML.contains("—"),
+        !WEB_CONSOLE_HTML.contains("—") && !WEB_CONSOLE_JS.contains("—"),
         "no em dashes in product UI copy"
     );
 }
@@ -2734,7 +2737,7 @@ async fn uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_ab
     let sink: arah_core::StreamSink = Arc::new(move |ev: StreamEvent| {
         let tag = match ev {
             StreamEvent::TurnStart { turn } => format!("turn:{turn}"),
-            StreamEvent::ToolStart { name } => format!("tool_start:{name}"),
+            StreamEvent::ToolStart { name, .. } => format!("tool_start:{name}"),
             StreamEvent::ToolEnd { name, ok, .. } => format!("tool_end:{name}:{ok}"),
             _ => return,
         };

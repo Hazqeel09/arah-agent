@@ -118,6 +118,10 @@ pub struct ProviderConfig {
     pub model: String,
     pub api_base: String,
     pub api_key_env: String,
+    /// Optional reasoning/thinking effort level: `""`, `"off"`, `"low"`, `"medium"`, `"high"`, or `"max"`.
+    pub reasoning_effort: String,
+    /// Optional CLI binary override for official BYOS subscription drivers (`agy`, `codex`, `kimi`, `claude`).
+    pub cli_binary: String,
     pub timeout_s: f64,
     pub max_tokens: u32,
     pub temperature: f64,
@@ -131,6 +135,8 @@ impl Default for ProviderConfig {
             model: "deepseek-chat".to_string(),
             api_base: String::new(),
             api_key_env: "ARAH_AGENT_API_KEY".to_string(),
+            reasoning_effort: String::new(),
+            cli_binary: String::new(),
             timeout_s: 120.0,
             max_tokens: 8192,
             temperature: 0.0,
@@ -380,7 +386,7 @@ impl Default for TuiConfig {
             theme: "dark".to_string(),
             fps_cap: 60,
             inline_scrollback: true,
-            leader_key: "ctrl+a".to_string(),
+            leader_key: "ctrl+x".to_string(),
             show_inspector: false,
             keybinds: BTreeMap::new(),
         }
@@ -836,6 +842,15 @@ fn parse_cli_literal(raw: &str) -> serde_json::Value {
 
 pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnostic> {
     let mut diags = existing;
+    let eff = cfg.provider.reasoning_effort.trim().to_ascii_lowercase();
+    if !matches!(eff.as_str(), "" | "off" | "low" | "medium" | "high" | "max") {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "provider.reasoning_effort",
+            "must be one of '', 'off', 'low', 'medium', 'high', 'max'",
+            "<validate>",
+        ));
+    }
     if cfg.loop_cfg.max_turns < 1 {
         diags.push(Diagnostic::new(
             DiagnosticSeverity::Error,

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod auth;
 pub mod chat;
+pub mod mcp;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -59,8 +60,18 @@ pub struct Cli {
 pub enum Commands {
     /// Start an interactive agent terminal session (default when no subcommand is passed).
     Chat,
-    /// Configure LLM provider & API key in ~/.config/arah-agent/.
+    /// Configure BYOS subscription (Antigravity/Codex/Kimi/Claude), OpenRouter PKCE, or API key.
     Login,
+    /// Run the official MCP 2025-03-26 JSON-RPC 2.0 stdio server (for Antigravity, Claude, Codex, Kimi).
+    Mcp,
+    /// Install `arah-agent mcp` + Arah paradigm SKILL.md into Antigravity, Claude Code, Codex, or Kimi.
+    SetupMcp {
+        /// Target harness: `antigravity`, `claude`, `codex`, or `kimi`.
+        target: String,
+        /// Install into user-global config (`~/.gemini/config/mcp_config.json`, etc.) instead of workspace.
+        #[arg(long)]
+        global: bool,
+    },
     /// Persist default profile (core | arah | demotic | arah-demotic) in ~/.config/arah-agent/config.toml.
     SetProfile { name: String },
     /// Inspect loaded plugins, declared chains, active fibers, services, and tools (JSON).
@@ -317,6 +328,27 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 let _ = run_login_wizard(&mut reader, &mut stdout)?;
             }
         }
+        Commands::Mcp => {
+            let app = Arc::new(
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?,
+            );
+            mcp::run_mcp_stdio_server(Arc::clone(&app)).await?;
+            app.shutdown().await?;
+        }
+        Commands::SetupMcp { target, global } => {
+            let loaded = load_config(&load_opts);
+            let out = mcp::install_mcp_bridge(&target, &ws, &loaded.config.profile.name, global)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "target": out.target,
+                    "config_path": out.config_path.display().to_string(),
+                    "skill_path": out.skill_path.map(|p| p.display().to_string()),
+                    "next_step": out.next_step,
+                }))?
+            );
+        }
         Commands::SetProfile { name } => {
             let (norm, path) = set_user_default_profile(&name)?;
             println!("Default profile set to '{norm}' in {}", path.display());
@@ -379,12 +411,14 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             let app = Arc::new(ArahAgentApp::boot(&ws, opts).await?);
             let daemon = app.start_remote_daemon().await?;
             let token = daemon.state.issue_pairing_token(None).await;
+            let console_url = format!("{}/#pair={token}", daemon.http_url());
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "status": "listening",
                     "profile": app.config.profile.name,
                     "http_url": daemon.http_url(),
+                    "console_url": console_url,
                     "ws_url": daemon.ws_url(),
                     "pairing_token": token,
                     "protocol": "arah-e2ee-v2",

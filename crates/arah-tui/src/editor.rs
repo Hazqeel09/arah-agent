@@ -7,8 +7,181 @@ use std::collections::BTreeMap;
 use crate::theme::display_width;
 
 pub const MAX_HISTORY: usize = 100;
+pub const MAX_UNDO: usize = 64;
+pub const MAX_STASH: usize = 50;
 pub const LARGE_PASTE_LINES: usize = 10;
 pub const LARGE_PASTE_CHARS: usize = 1000;
+
+/// Single-line editable buffer with full cursor navigation (`Left`/`Right`/`Home`/`End`,
+/// `Delete`, `Backspace`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`) and horizontal viewport scrolling
+/// shared by `run_text_prompt` and `run_secret_prompt`.
+#[derive(Debug, Clone, Default)]
+pub struct LineInputState {
+    text: String,
+    cursor_char: usize,
+}
+
+impl LineInputState {
+    pub fn new(initial: &str) -> Self {
+        let s = initial.to_string();
+        let len = s.chars().count();
+        Self {
+            text: s,
+            cursor_char: len,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn cursor_char(&self) -> usize {
+        self.cursor_char
+    }
+
+    fn byte_index_of(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.text.len())
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor_char = 0;
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+            return;
+        }
+        let b = self.byte_index_of(self.cursor_char);
+        self.text.insert(b, ch);
+        self.cursor_char += 1;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if c != '\n' && c != '\r' {
+                self.insert_char(c);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor_char == 0 {
+            return;
+        }
+        let s = self.byte_index_of(self.cursor_char - 1);
+        let e = self.byte_index_of(self.cursor_char);
+        self.text.replace_range(s..e, "");
+        self.cursor_char -= 1;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.cursor_char >= self.char_len() {
+            return;
+        }
+        let s = self.byte_index_of(self.cursor_char);
+        let e = self.byte_index_of(self.cursor_char + 1);
+        self.text.replace_range(s..e, "");
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor_char = self.cursor_char.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor_char < self.char_len() {
+            self.cursor_char += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor_char = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor_char = self.char_len();
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let orig = self.cursor_char;
+        let mut i = orig;
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i < orig {
+            let s = self.byte_index_of(i);
+            let e = self.byte_index_of(orig);
+            self.text.replace_range(s..e, "");
+            self.cursor_char = i;
+        }
+    }
+
+    pub fn kill_to_end(&mut self) {
+        let s = self.byte_index_of(self.cursor_char);
+        self.text.truncate(s);
+    }
+
+    /// Computes a horizontally scrolled visible window `(rendered_slice, caret_display_offset)`
+    /// that always keeps the cursor inside `max_w` columns.
+    pub fn visible_window(&self, display_source: &str, max_w: usize) -> (String, usize) {
+        let budget = max_w.max(2);
+        let chars: Vec<char> = display_source.chars().collect();
+        let cursor = self.cursor_char.min(chars.len());
+        let mut widths: Vec<usize> = Vec::with_capacity(chars.len());
+        for &c in &chars {
+            widths.push(display_width(&c.to_string()));
+        }
+        let total_w: usize = widths.iter().sum();
+        if total_w <= budget {
+            let caret_w: usize = widths[..cursor].iter().sum();
+            return (display_source.to_string(), caret_w);
+        }
+        // Keep cursor visible inside [start..end) with left ellipsis `…` if scrolled
+        let mut start = 0usize;
+        let mut cursor_w: usize = widths[..cursor].iter().sum();
+        while cursor_w + 2 > budget && start < cursor {
+            cursor_w = cursor_w.saturating_sub(widths[start]);
+            start += 1;
+        }
+        let mut out = String::new();
+        let mut used = 0usize;
+        let mut caret_col = 0usize;
+        if start > 0 {
+            out.push('…');
+            used = 1;
+            caret_col = 1;
+        }
+        for (idx, (&ch, &cw)) in chars[start..].iter().zip(&widths[start..]).enumerate() {
+            let abs = start + idx;
+            if used + cw > budget {
+                break;
+            }
+            if abs < cursor {
+                caret_col += cw;
+            }
+            out.push(ch);
+            used += cw;
+        }
+        (out, caret_col)
+    }
+}
 
 /// Sanitizes untrusted pasted text following Ghostty `input/paste.zig` rules:
 /// strips C0/C1 control bytes & embedded CSI/OSC escape sequences while preserving
@@ -64,6 +237,10 @@ pub struct ComposerState {
     saved_draft: String,
     pastes: BTreeMap<usize, (String, String)>, // id -> (marker, full_payload)
     next_paste_id: usize,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+    last_killed: String,
+    stashes: Vec<String>,
 }
 
 impl Default for ComposerState {
@@ -82,7 +259,81 @@ impl ComposerState {
             saved_draft: String::new(),
             pastes: BTreeMap::new(),
             next_paste_id: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_killed: String::new(),
+            stashes: Vec::new(),
         }
+    }
+
+    fn snapshot_undo(&mut self) {
+        let snap = (self.text.clone(), self.cursor_char);
+        if self.undo_stack.last() != Some(&snap) {
+            self.undo_stack.push(snap);
+            if self.undo_stack.len() > MAX_UNDO {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+    }
+
+    /// `Ctrl+Z` / `Ctrl+_`: restores previous editing snapshot.
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push((self.text.clone(), self.cursor_char));
+        self.text = prev_text;
+        self.cursor_char = prev_cursor.min(self.char_len());
+        self.history_index = None;
+        true
+    }
+
+    /// Redoes an undone editing snapshot.
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push((self.text.clone(), self.cursor_char));
+        self.text = next_text;
+        self.cursor_char = next_cursor.min(self.char_len());
+        self.history_index = None;
+        true
+    }
+
+    /// `Ctrl+Y`: yanks the last killed span (`Ctrl+U` / `Ctrl+K` / `Ctrl+W`) at cursor.
+    pub fn yank(&mut self) -> bool {
+        if self.last_killed.is_empty() {
+            return false;
+        }
+        let killed = self.last_killed.clone();
+        self.insert_str(&killed);
+        true
+    }
+
+    /// `Ctrl+S` (modeled on `t3code` Prompt Stash): stashes current draft or pops last stash if empty.
+    /// Returns `Some(true)` if stashed, `Some(false)` if restored, `None` if both empty.
+    pub fn toggle_stash(&mut self) -> Option<bool> {
+        if !self.text.trim().is_empty() {
+            let draft = self.text.clone();
+            self.stashes.push(draft);
+            if self.stashes.len() > MAX_STASH {
+                self.stashes.remove(0);
+            }
+            self.snapshot_undo();
+            self.clear();
+            Some(true)
+        } else if let Some(restored) = self.stashes.pop() {
+            self.snapshot_undo();
+            self.set_text(restored);
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn stash_count(&self) -> usize {
+        self.stashes.len()
     }
 
     pub fn text(&self) -> &str {
@@ -131,6 +382,9 @@ impl ComposerState {
         if (code < 0x20 && ch != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code) {
             return;
         }
+        if ch.is_whitespace() || ch == '\n' || self.text.is_empty() {
+            self.snapshot_undo();
+        }
         let b = self.byte_index_of(self.cursor_char);
         self.text.insert(b, ch);
         self.cursor_char += 1;
@@ -138,6 +392,9 @@ impl ComposerState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.snapshot_undo();
+        }
         let b = self.byte_index_of(self.cursor_char);
         self.text.insert_str(b, s);
         self.cursor_char += s.chars().count();
@@ -297,31 +554,35 @@ impl ComposerState {
         self.cursor_char = i;
     }
 
-    /// `Ctrl+W` / `Alt+Backspace`: deletes word immediately before cursor.
+    /// `Ctrl+W` / `Alt+Backspace`: deletes word immediately before cursor (saving to kill-ring).
     pub fn delete_word_backward(&mut self) {
         let orig = self.cursor_char;
         self.move_word_left();
         if self.cursor_char < orig {
+            self.snapshot_undo();
             let start = self.byte_index_of(self.cursor_char);
             let end = self.byte_index_of(orig);
+            self.last_killed = self.text[start..end].to_string();
             self.text.replace_range(start..end, "");
             self.history_index = None;
         }
     }
 
-    /// `Ctrl+U`: kills from start of current line to cursor.
+    /// `Ctrl+U`: kills from start of current line to cursor (saving to kill-ring + undo).
     pub fn kill_to_line_start(&mut self) {
         let orig = self.cursor_char;
         self.move_line_start();
         if self.cursor_char < orig {
+            self.snapshot_undo();
             let start = self.byte_index_of(self.cursor_char);
             let end = self.byte_index_of(orig);
+            self.last_killed = self.text[start..end].to_string();
             self.text.replace_range(start..end, "");
             self.history_index = None;
         }
     }
 
-    /// `Ctrl+K`: kills from cursor to end of current line.
+    /// `Ctrl+K`: kills from cursor to end of current line (saving to kill-ring + undo).
     pub fn kill_to_line_end(&mut self) {
         let b = self.byte_index_of(self.cursor_char);
         let end = self.text[b..]
@@ -329,8 +590,66 @@ impl ComposerState {
             .map(|rel| b + rel)
             .unwrap_or(self.text.len());
         if end > b {
+            self.snapshot_undo();
+            self.last_killed = self.text[b..end].to_string();
             self.text.replace_range(b..end, "");
             self.history_index = None;
+        }
+    }
+
+    /// Visual-row-aware Up navigation: moves up inside wrapped long paragraphs before
+    /// falling back to prompt history!
+    pub fn move_up_visual_or_history(&mut self, content_width: usize) {
+        let rows = self.wrapped_lines(content_width);
+        let (vrow, vcol) = self.cursor_visual_position(content_width);
+        if vrow > 0 {
+            self.set_cursor_from_visual(&rows, vrow - 1, vcol);
+            return;
+        }
+        self.history_prev();
+    }
+
+    /// Visual-row-aware Down navigation: moves down inside wrapped long paragraphs before
+    /// falling back to prompt history!
+    pub fn move_down_visual_or_history(&mut self, content_width: usize) {
+        let rows = self.wrapped_lines(content_width);
+        let (vrow, vcol) = self.cursor_visual_position(content_width);
+        if vrow + 1 < rows.len() {
+            self.set_cursor_from_visual(&rows, vrow + 1, vcol);
+            return;
+        }
+        self.history_next();
+    }
+
+    fn set_cursor_from_visual(
+        &mut self,
+        visual_rows: &[String],
+        target_vrow: usize,
+        target_vcol: usize,
+    ) {
+        let mut char_offset = 0usize;
+        let all_chars: Vec<char> = self.text.chars().collect();
+        for (ri, r) in visual_rows.iter().enumerate() {
+            let r_chars: Vec<char> = r.chars().collect();
+            if ri == target_vrow {
+                let mut acc_w = 0usize;
+                let mut chosen = 0usize;
+                for (ci, &ch) in r_chars.iter().enumerate() {
+                    let cw = display_width(&ch.to_string());
+                    if acc_w + cw > target_vcol {
+                        break;
+                    }
+                    acc_w += cw;
+                    chosen = ci + 1;
+                }
+                self.cursor_char = (char_offset + chosen).min(all_chars.len());
+                return;
+            }
+            char_offset += r_chars.len();
+            // Advance past explicit newline boundary if present in original text
+            if all_chars.get(char_offset) == Some(&'\n') {
+                char_offset += 1;
+            }
         }
     }
 

@@ -88,14 +88,19 @@ pub enum StreamEvent {
         turn: usize,
     },
     ToolStart {
+        call_id: String,
         name: String,
+        args_preview: String,
     },
     ToolEnd {
+        call_id: String,
         name: String,
         ok: bool,
         blocked_by: Option<String>,
         elapsed_ms: u64,
         summary: String,
+        diff: Option<String>,
+        output_preview: Option<String>,
     },
 }
 
@@ -507,12 +512,30 @@ pub fn resolve_api_key(env_key: &str, explicit: Option<&str>) -> Option<String> 
     load_saved_credentials_map().remove(env_key)
 }
 
-/// Unified provider factory supporting `mock`, native `anthropic`, and OpenAI-compatible endpoints.
+/// Unified provider factory supporting `mock`, official BYOS subscription drivers
+/// (`sub:antigravity`, `sub:codex`, `sub:kimi`, `sub:claude`, `sub:acp`),
+/// native `anthropic`, and OpenAI-compatible HTTP endpoints.
 pub fn build_provider(
     cfg: &ProviderConfig,
     explicit_api_key: Option<String>,
 ) -> Result<Arc<dyn LlmProvider>> {
-    match cfg.name.trim().to_ascii_lowercase().as_str() {
+    let lower = cfg.name.trim().to_ascii_lowercase();
+    if let Some(kind) = crate::byos::ByosKind::from_provider_name(&lower) {
+        return match kind {
+            crate::byos::ByosKind::Antigravity
+            | crate::byos::ByosKind::Kimi
+            | crate::byos::ByosKind::CustomAcp => Ok(Arc::new(
+                crate::byos::AcpSubscriptionProvider::new(kind, cfg.clone()),
+            )),
+            crate::byos::ByosKind::Codex => Ok(Arc::new(crate::byos::CodexAppServerProvider::new(
+                cfg.clone(),
+            ))),
+            crate::byos::ByosKind::Claude => {
+                Ok(Arc::new(crate::byos::ClaudeCliProvider::new(cfg.clone())))
+            }
+        };
+    }
+    match lower.as_str() {
         "mock" => Ok(Arc::new(MockProvider::new(vec![]))),
         "anthropic" => Ok(Arc::new(AnthropicProvider::new_with_key(
             cfg.clone(),
@@ -702,6 +725,15 @@ impl OpenAICompatibleProvider {
         });
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
+        }
+        let effort = self.config.reasoning_effort.trim().to_ascii_lowercase();
+        if matches!(effort.as_str(), "low" | "medium" | "high" | "max") {
+            let api_effort = if effort == "max" {
+                "high"
+            } else {
+                effort.as_str()
+            };
+            body["reasoning_effort"] = Value::String(api_effort.to_string());
         }
         if stream {
             body["stream"] = Value::Bool(true);
@@ -1229,17 +1261,44 @@ impl AnthropicProvider {
             obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
         }
 
+        let effort = self.config.reasoning_effort.trim().to_ascii_lowercase();
+        let thinking_budget: Option<u32> = match effort.as_str() {
+            "low" => Some(2048),
+            "medium" => Some(8192),
+            "high" => Some(16384),
+            "max" => Some(32768),
+            _ => None,
+        };
+        let effective_max_tokens = if let Some(budget) = thinking_budget {
+            self.config.max_tokens.max(budget.saturating_add(4096))
+        } else {
+            self.config.max_tokens
+        };
         let mut body = json!({
             "model": self.config.model,
-            "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
+            "max_tokens": effective_max_tokens,
             "messages": api_messages_json,
         });
+        if let Some(budget) = thinking_budget {
+            // Anthropic API requires temperature=1 (or omitted) when extended thinking is enabled
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+        } else {
+            body["temperature"] = json!(self.config.temperature);
+        }
         if !system_blocks.is_empty() {
             body["system"] = Value::Array(system_blocks);
         }
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
+        }
+        let effort = self.config.reasoning_effort.trim().to_ascii_lowercase();
+        if matches!(effort.as_str(), "low" | "medium" | "high" | "max") {
+            let api_effort = if effort == "max" {
+                "high"
+            } else {
+                effort.as_str()
+            };
+            body["reasoning_effort"] = Value::String(api_effort.to_string());
         }
         if stream {
             body["stream"] = Value::Bool(true);
