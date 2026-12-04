@@ -141,7 +141,10 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum AgentCommands {
     /// List all managed multi-harness agents and their lifecycle states (working|blocked|done|idle).
-    List,
+    List {
+        #[arg(long)]
+        dag_node: Option<String>,
+    },
     /// Start a managed agent session (claude, codex, antigravity, kimi, pi, opencode, arah-agent).
     Start {
         name: String,
@@ -151,6 +154,9 @@ pub enum AgentCommands {
         cwd: Option<PathBuf>,
         #[arg(long)]
         dag_node: Option<String>,
+        /// Optional command argv to spawn inside the managed supervisor (`--cmd sh -c ...`).
+        #[arg(long, num_args = 1..)]
+        cmd: Vec<String>,
     },
     /// Send a prompt to a managed agent with pre-flight blocked guard and optional 2-phase --wait.
     Prompt {
@@ -177,6 +183,20 @@ pub enum AgentCommands {
     },
     /// Explain which TOML detection rule or hook determined the agent's current lifecycle state.
     Explain { target: String },
+    /// Mark a Done agent as seen (transitions Done -> Idle).
+    MarkSeen { target: String },
+    /// Report authoritative hook lifecycle state (`working|blocked|idle|done`) from local hook scripts.
+    ReportState {
+        target: String,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        state: String,
+        #[arg(long)]
+        session_ref: Option<String>,
+    },
+    /// Hot-reload custom TOML detection manifests from `~/.config/arah-agent/agent-detection/`.
+    ReloadManifests,
     /// Stop a managed agent cleanly.
     Stop { target: String },
 }
@@ -470,9 +490,10 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             if let Some(p) = port {
                 opts.cli_overrides.push(format!("remote.port={p}"));
             }
-            let sock_path = unix_socket.unwrap_or_else(|| ws.join(".arah-agent").join("arah.sock"));
-            opts.cli_overrides
-                .push(format!("remote.unix_socket={}", sock_path.display()));
+            if let Some(sock_path) = unix_socket {
+                opts.cli_overrides
+                    .push(format!("remote.unix_socket={}", sock_path.display()));
+            }
             let app = Arc::new(ArahAgentApp::boot(&ws, opts).await?);
             let daemon = app.start_remote_daemon().await?;
             let token = daemon.state.issue_pairing_token(None).await;
@@ -499,21 +520,31 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 .or_else(|| std::env::var_os("ARAH_SOCKET_PATH").map(PathBuf::from))
                 .unwrap_or_else(|| ws.join(".arah-agent").join("arah.sock"));
             let (method, params) = match action {
-                AgentCommands::List => ("agent.list", json!({})),
+                AgentCommands::List { dag_node } => {
+                    let mut p = json!({});
+                    if let Some(dn) = dag_node {
+                        p["dag_node_id"] = json!(dn);
+                    }
+                    ("agent.list", p)
+                }
                 AgentCommands::Start {
                     name,
                     kind,
                     cwd,
                     dag_node,
-                } => (
-                    "agent.start",
-                    json!({
+                    cmd,
+                } => {
+                    let mut p = json!({
                         "name": name,
                         "kind": kind,
                         "cwd": cwd.unwrap_or_else(|| ws.clone()).display().to_string(),
                         "dag_node_id": dag_node,
-                    }),
-                ),
+                    });
+                    if !cmd.is_empty() {
+                        p["custom_cmd"] = json!(cmd);
+                    }
+                    ("agent.start", p)
+                }
                 AgentCommands::Prompt {
                     target,
                     text,
@@ -542,6 +573,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                         "agent.wait",
                         json!({
                             "target": target,
+                            "until_states": states,
                             "until": states,
                             "timeout_ms": timeout_ms,
                         }),
@@ -551,10 +583,31 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                     ("agent.read", json!({ "target": target, "lines": lines }))
                 }
                 AgentCommands::Explain { target } => ("agent.explain", json!({ "target": target })),
+                AgentCommands::MarkSeen { target } => {
+                    ("agent.mark_seen", json!({ "target": target }))
+                }
+                AgentCommands::ReportState {
+                    target,
+                    seq,
+                    state,
+                    session_ref,
+                } => (
+                    "agent.report_state",
+                    json!({
+                        "target": target,
+                        "seq": seq,
+                        "state": state,
+                        "session_ref": session_ref,
+                    }),
+                ),
+                AgentCommands::ReloadManifests => ("agent.reload_manifests", json!({})),
                 AgentCommands::Stop { target } => ("agent.stop", json!({ "target": target })),
             };
             let resp = call_local_unix_rpc(&sock, method, params).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            if resp.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                std::process::exit(1);
+            }
         }
         Commands::Connect {
             url,
@@ -666,7 +719,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
 }
 
 fn print_shell_completions(shell: &str) -> Result<()> {
-    let cmds = "chat login mcp setup-mcp set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
+    let cmds = "chat login mcp setup-mcp set-profile inspect doctor completions run tool daemon agent connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
     let bins = "arah-agent arah-agent-bare arah-agent-arah arah-agent-demotic arah-agent-science";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => {
@@ -675,8 +728,10 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20 local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
                  \x20 if [[ $COMP_CWORD -eq 1 ]]; then\n\
                  \x20   COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n\
+                 \x20 elif [[ \"${{COMP_WORDS[1]}}\" == \"agent\" && $COMP_CWORD -eq 2 ]]; then\n\
+                 \x20   COMPREPLY=( $(compgen -W \"list start prompt wait read explain mark-seen report-state reload-manifests stop\" -- \"$cur\") )\n\
                  \x20 else\n\
-                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --global --help --version\" -- \"$cur\") )\n\
+                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --global --socket --unix-socket --help --version\" -- \"$cur\") )\n\
                  \x20 fi\n\
                  }}\n\
                  for _b in {bins}; do complete -F _arah_agent_completions \"$_b\"; done"
@@ -698,7 +753,8 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20   'completions:Generate shell completions'\n\
                  \x20   'run:Execute a single prompt turn'\n\
                  \x20   'tool:Invoke a registered tool directly'\n\
-                 \x20   'daemon:Start E2EE v2 remote daemon'\n\
+                 \x20   'daemon:Start E2EE v2 remote daemon & local Unix socket'\n\
+                 \x20   'agent:Manage multi-harness background agents (list|start|prompt|wait|read|explain|stop)'\n\
                  \x20   'connect:Connect to remote E2EE v2 daemon'\n\
                  \x20   'plugin:List or scaffold external plugins'\n\
                  \x20   'fleet:List fleet agents and SQLite DAG tasks'\n\

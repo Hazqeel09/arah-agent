@@ -41,6 +41,10 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     #[serde(default)]
     pub estimated_cost_usd: f64,
+    /// `true` for OpenAI/DeepSeek/OpenRouter where `input_tokens` (`prompt_tokens`) ALREADY
+    /// includes `cache_read_tokens`; `false` for Anthropic where `input_tokens` is uncached only.
+    #[serde(default)]
+    pub input_includes_cached: bool,
 }
 
 /// Model pricing & context-window catalog (per 1M tokens, USD) with optional long-context tier.
@@ -56,21 +60,46 @@ pub struct ModelPricing {
     pub context_window: usize,
 }
 
+fn matches_pricing_family(leaf: &str, family: &str) -> bool {
+    leaf == family
+        || leaf
+            .strip_prefix(family)
+            .is_some_and(|rest| rest.starts_with(['-', '_', '.', ':']))
+}
+
 /// Looks up accurate per-model pricing & context window (returns `None` for unknown custom models
-/// so resource meters never print misleading `$0.00`).
+/// or local/BYOS providers so resource meters never fabricate fake charges).
 pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPricing> {
     let p = provider_name.trim().to_ascii_lowercase();
-    if p == "ollama" || p == "mock" || p.starts_with("sub:") {
+    if p == "ollama"
+        || p == "mock"
+        || p.starts_with("sub:")
+        || matches!(
+            p.as_str(),
+            "antigravity"
+                | "agy"
+                | "codex"
+                | "codex-sub"
+                | "kimi-sub"
+                | "kimi-code"
+                | "claude-sub"
+                | "claude-cli"
+                | "acp"
+        )
+    {
         return None;
     }
     let m = model
         .trim()
         .to_ascii_lowercase()
-        .rsplit('/')
+        .rsplit(['/', ':'])
         .next()
         .unwrap_or("")
         .to_string();
-    if m.contains("claude-opus-4-6") || m.contains("claude-opus-4-5") || m.contains("claude-opus-5")
+    let m_dash = m.replace('.', "-");
+    if m_dash.contains("claude-opus-4-6")
+        || m_dash.contains("claude-opus-4-5")
+        || m_dash.contains("claude-opus-5")
     {
         return Some(ModelPricing {
             input_per_m: 5.0,
@@ -83,7 +112,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 1_000_000,
         });
     }
-    if m.contains("claude-opus") {
+    if m_dash.contains("claude-opus") {
         return Some(ModelPricing {
             input_per_m: 15.0,
             cached_input_per_m: 1.50,
@@ -95,7 +124,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 200_000,
         });
     }
-    if m.contains("claude-sonnet") {
+    if m_dash.contains("claude-sonnet") {
         return Some(ModelPricing {
             input_per_m: 3.0,
             cached_input_per_m: 0.30,
@@ -107,7 +136,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 200_000,
         });
     }
-    if m.contains("claude-haiku") {
+    if m_dash.contains("claude-haiku") {
         return Some(ModelPricing {
             input_per_m: 0.80,
             cached_input_per_m: 0.08,
@@ -119,7 +148,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 200_000,
         });
     }
-    if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+    if m_dash.contains("deepseek-reasoner") || m_dash.contains("deepseek-r1") {
         return Some(ModelPricing {
             input_per_m: 0.55,
             cached_input_per_m: 0.14,
@@ -131,7 +160,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 128_000,
         });
     }
-    if m.contains("deepseek") {
+    if m_dash.contains("deepseek") {
         return Some(ModelPricing {
             input_per_m: 0.27,
             cached_input_per_m: 0.07,
@@ -143,19 +172,36 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 128_000,
         });
     }
-    if m.contains("gpt-5") || m.contains("gpt-6") {
+    // Check `nano` / `mini` variants BEFORE flagship `gpt-5` / `gpt-4` / `o3` / `o4`!
+    if m_dash.contains("gpt-5-nano") || (m_dash.contains("gpt-") && m_dash.contains("nano")) {
         return Some(ModelPricing {
-            input_per_m: 1.25,
-            cached_input_per_m: 0.125,
-            cache_write_per_m: 1.25,
-            output_per_m: 10.0,
-            long_context_above: Some(272_000),
-            long_input_per_m: Some(2.50),
-            long_output_per_m: Some(15.0),
+            input_per_m: 0.05,
+            cached_input_per_m: 0.005,
+            cache_write_per_m: 0.05,
+            output_per_m: 0.40,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
             context_window: 400_000,
         });
     }
-    if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") || m.contains("o4-mini") {
+    if m_dash.contains("gpt-5-mini") {
+        return Some(ModelPricing {
+            input_per_m: 0.25,
+            cached_input_per_m: 0.025,
+            cache_write_per_m: 0.25,
+            output_per_m: 2.00,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 400_000,
+        });
+    }
+    if m_dash.contains("gpt-4-1-mini")
+        || m_dash.contains("gpt-4o-mini")
+        || m_dash.contains("o4-mini")
+        || m_dash.contains("o3-mini")
+    {
         return Some(ModelPricing {
             input_per_m: 0.40,
             cached_input_per_m: 0.10,
@@ -167,7 +213,22 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 200_000,
         });
     }
-    if m.contains("gpt-4") || m.starts_with("o3") {
+    if m_dash.contains("gpt-5") || m_dash.contains("gpt-6") {
+        return Some(ModelPricing {
+            input_per_m: 1.25,
+            cached_input_per_m: 0.125,
+            cache_write_per_m: 1.25,
+            output_per_m: 10.0,
+            long_context_above: Some(272_000),
+            long_input_per_m: Some(2.50),
+            long_output_per_m: Some(15.0),
+            context_window: 400_000,
+        });
+    }
+    if m_dash.contains("gpt-4")
+        || matches_pricing_family(&m_dash, "o3")
+        || matches_pricing_family(&m_dash, "o4")
+    {
         return Some(ModelPricing {
             input_per_m: 2.0,
             cached_input_per_m: 0.50,
@@ -179,19 +240,8 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 200_000,
         });
     }
-    if m.contains("gemini-2.5-pro") || m.contains("gemini-3") || m.contains("gemini-4") {
-        return Some(ModelPricing {
-            input_per_m: 1.25,
-            cached_input_per_m: 0.31,
-            cache_write_per_m: 1.25,
-            output_per_m: 10.0,
-            long_context_above: Some(200_000),
-            long_input_per_m: Some(2.50),
-            long_output_per_m: Some(15.0),
-            context_window: 1_000_000,
-        });
-    }
-    if m.contains("gemini") {
+    // Check `flash` BEFORE flagship `gemini-3` / `gemini-4`!
+    if m_dash.contains("gemini") && m_dash.contains("flash") {
         return Some(ModelPricing {
             input_per_m: 0.15,
             cached_input_per_m: 0.0375,
@@ -203,7 +253,34 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 1_000_000,
         });
     }
-    if m.contains("kimi") || m.contains("moonshot") {
+    if m_dash.contains("gemini-2-5-pro")
+        || m_dash.contains("gemini-3")
+        || m_dash.contains("gemini-4")
+    {
+        return Some(ModelPricing {
+            input_per_m: 1.25,
+            cached_input_per_m: 0.31,
+            cache_write_per_m: 1.25,
+            output_per_m: 10.0,
+            long_context_above: Some(200_000),
+            long_input_per_m: Some(2.50),
+            long_output_per_m: Some(15.0),
+            context_window: 1_000_000,
+        });
+    }
+    if m_dash.contains("gemini") {
+        return Some(ModelPricing {
+            input_per_m: 0.15,
+            cached_input_per_m: 0.0375,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.60,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 1_000_000,
+        });
+    }
+    if m_dash.contains("kimi") || m_dash.contains("moonshot") {
         return Some(ModelPricing {
             input_per_m: 0.60,
             cached_input_per_m: 0.15,
@@ -219,8 +296,54 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
 }
 
 impl TokenUsage {
+    /// Total prompt tokens processed (never double-counting `cache_read_tokens` for OpenAI/DeepSeek
+    /// and always including `cache_read_tokens + cache_write_tokens` for Anthropic!).
+    pub fn effective_prompt_tokens(&self) -> u64 {
+        if self.input_includes_cached {
+            self.input_tokens.max(self.cache_read_tokens)
+        } else {
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens)
+        }
+    }
+
+    /// Prompt cache hit ratio in `[0, 100]` percent.
+    pub fn cache_hit_pct(&self) -> u64 {
+        let total = self.effective_prompt_tokens();
+        self.cache_read_tokens
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100)
+    }
+
     pub fn accumulate(&mut self, other: &TokenUsage) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        let self_empty = self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0;
+        let other_nonempty = other.input_tokens > 0
+            || other.output_tokens > 0
+            || other.cache_read_tokens > 0
+            || other.cache_write_tokens > 0;
+        if self_empty && other_nonempty {
+            self.input_includes_cached = other.input_includes_cached;
+        }
+        let add_input = if self.input_includes_cached == other.input_includes_cached {
+            other.input_tokens
+        } else if self.input_includes_cached {
+            other
+                .input_tokens
+                .saturating_add(other.cache_read_tokens)
+                .saturating_add(other.cache_write_tokens)
+        } else {
+            other
+                .input_tokens
+                .saturating_sub(other.cache_read_tokens)
+                .saturating_sub(other.cache_write_tokens)
+        };
+        self.input_tokens = self.input_tokens.saturating_add(add_input);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self
             .cache_read_tokens
@@ -228,7 +351,12 @@ impl TokenUsage {
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
-        self.estimated_cost_usd += other.estimated_cost_usd;
+        if !self.estimated_cost_usd.is_finite() || self.estimated_cost_usd < 0.0 {
+            self.estimated_cost_usd = 0.0;
+        }
+        if other.estimated_cost_usd.is_finite() && other.estimated_cost_usd > 0.0 {
+            self.estimated_cost_usd += other.estimated_cost_usd;
+        }
     }
 
     /// Estimates USD cost for Anthropic-style usage where `input_tokens` excludes cached tokens.
@@ -248,8 +376,8 @@ impl TokenUsage {
         inp + out + cr + cw
     }
 
-    /// Accurate USD cost honoring long-context tier switching AND zero double-counting for
-    /// OpenAI/DeepSeek/OpenRouter (where `prompt_tokens` already includes `cached_tokens`).
+    /// Accurate USD cost honoring long-context tier switching (including 2x Anthropic long-context
+    /// cache rates) AND zero double-counting for OpenAI/DeepSeek/OpenRouter.
     pub fn estimate_cost_with_pricing(
         pricing: &ModelPricing,
         input_tokens: u64,
@@ -259,7 +387,7 @@ impl TokenUsage {
         input_includes_cached: bool,
     ) -> f64 {
         let total_ctx = if input_includes_cached {
-            input_tokens
+            input_tokens.max(cache_read_tokens)
         } else {
             input_tokens
                 .saturating_add(cache_read_tokens)
@@ -278,6 +406,11 @@ impl TokenUsage {
         } else {
             pricing.output_per_m
         };
+        let cache_scale = if long_tier && !input_includes_cached && pricing.input_per_m > 0.0 {
+            inp_rate / pricing.input_per_m
+        } else {
+            1.0
+        };
         let uncached_input = if input_includes_cached {
             input_tokens.saturating_sub(cache_read_tokens)
         } else {
@@ -285,8 +418,8 @@ impl TokenUsage {
         };
         let m = 1_000_000.0;
         let inp = (uncached_input as f64 / m) * inp_rate;
-        let cr = (cache_read_tokens as f64 / m) * pricing.cached_input_per_m;
-        let cw = (cache_write_tokens as f64 / m) * pricing.cache_write_per_m;
+        let cr = (cache_read_tokens as f64 / m) * (pricing.cached_input_per_m * cache_scale);
+        let cw = (cache_write_tokens as f64 / m) * (pricing.cache_write_per_m * cache_scale);
         let out = (output_tokens as f64 / m) * out_rate;
         inp + cr + cw + out
     }
@@ -876,102 +1009,211 @@ impl OpenAICompatibleProvider {
         tools: &[ToolSpec],
         stream: bool,
     ) -> Value {
+        enum BuiltMsg {
+            System(String),
+            User {
+                persistent: Vec<String>,
+                ephemeral: Vec<String>,
+            },
+            Assistant(Value),
+            Tool {
+                obj: Value,
+                content: String,
+                ephemeral: bool,
+            },
+        }
+
         let prov_lc = self.config.name.trim().to_ascii_lowercase();
         let is_openrouter_anthropic = prov_lc == "openrouter"
             && (self.config.model.to_ascii_lowercase().contains("claude")
                 || self.config.model.to_ascii_lowercase().contains("gemini"));
         let mut seen_non_system = false;
-        let mut msgs_json: Vec<Value> = messages
-            .iter()
-            .map(|m| {
-                let is_leading_system = m.role == "system" && !seen_non_system;
-                if m.role != "system" {
-                    seen_non_system = true;
-                }
-                if m.role == "assistant" && !m.tool_calls.is_empty() {
-                    let tcs: Vec<Value> = m
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments.to_string(),
-                                }
-                            })
+        let mut built: Vec<BuiltMsg> = Vec::with_capacity(messages.len());
+
+        for m in messages {
+            let is_leading_system = m.role == "system" && !seen_non_system;
+            if m.role != "system" {
+                seen_non_system = true;
+            }
+            if is_leading_system {
+                built.push(BuiltMsg::System(m.content.clone()));
+            } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+                let tcs: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments.to_string(),
+                            }
                         })
-                        .collect();
-                    let content_val = if m.content.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::String(m.content.clone())
-                    };
-                    let mut obj = json!({
-                        "role": "assistant",
-                        "content": content_val,
-                        "tool_calls": tcs,
-                    });
-                    if let Some(rc) = &m.reasoning_content {
-                        obj["reasoning_content"] = Value::String(rc.clone());
-                    }
-                    obj
-                } else if m.role == "tool" {
-                    let mut obj = json!({
-                        "role": "tool",
-                        "content": m.content,
-                    });
-                    if let Some(id) = &m.tool_call_id {
-                        obj["tool_call_id"] = Value::String(id.clone());
-                    }
-                    if let Some(name) = &m.tool_name {
-                        obj["name"] = Value::String(name.clone());
-                    }
-                    obj
-                } else if m.role == "system" && !is_leading_system {
-                    // Keep mid-conversation reminders (TTSR / compaction / meter) in chronological
-                    // order as `user` messages so leading prefix KV cache stays untouched.
-                    json!({"role": "user", "content": m.content})
-                } else if is_leading_system
-                    && self.config.enable_prompt_cache
-                    && is_openrouter_anthropic
-                {
-                    json!({
-                        "role": "system",
-                        "content": [{
-                            "type": "text",
-                            "text": m.content,
-                            "cache_control": {"type": "ephemeral"}
-                        }]
                     })
+                    .collect();
+                let content_val = if m.content.is_empty() {
+                    Value::Null
                 } else {
-                    let mut obj = json!({"role": m.role, "content": m.content});
-                    if m.role == "assistant"
-                        && let Some(rc) = &m.reasoning_content
-                    {
-                        obj["reasoning_content"] = Value::String(rc.clone());
+                    Value::String(m.content.clone())
+                };
+                let mut obj = json!({
+                    "role": "assistant",
+                    "content": content_val,
+                    "tool_calls": tcs,
+                });
+                if let Some(rc) = &m.reasoning_content {
+                    obj["reasoning_content"] = Value::String(rc.clone());
+                }
+                built.push(BuiltMsg::Assistant(obj));
+            } else if m.role == "assistant" {
+                let mut obj = json!({"role": "assistant", "content": m.content});
+                if let Some(rc) = &m.reasoning_content {
+                    obj["reasoning_content"] = Value::String(rc.clone());
+                }
+                built.push(BuiltMsg::Assistant(obj));
+            } else if m.role == "tool" {
+                let mut obj = json!({
+                    "role": "tool",
+                    "content": m.content,
+                });
+                if let Some(id) = &m.tool_call_id {
+                    obj["tool_call_id"] = Value::String(id.clone());
+                }
+                if let Some(name) = &m.tool_name {
+                    obj["name"] = Value::String(name.clone());
+                }
+                built.push(BuiltMsg::Tool {
+                    obj,
+                    content: m.content.clone(),
+                    ephemeral: m.ephemeral,
+                });
+            } else if let Some(BuiltMsg::User {
+                persistent,
+                ephemeral,
+            }) = built.last_mut()
+            {
+                // Merge consecutive `user` / mid-conversation `system` / ephemeral messages so
+                // DeepSeek-Reasoner and strict OpenAI endpoints never see back-to-back `user` roles.
+                if !m.content.is_empty() {
+                    if m.ephemeral {
+                        ephemeral.push(m.content.clone());
+                    } else {
+                        persistent.push(m.content.clone());
+                    }
+                }
+            } else {
+                let mut persistent = Vec::new();
+                let mut ephemeral = Vec::new();
+                if !m.content.is_empty() {
+                    if m.ephemeral {
+                        ephemeral.push(m.content.clone());
+                    } else {
+                        persistent.push(m.content.clone());
+                    }
+                }
+                built.push(BuiltMsg::User {
+                    persistent,
+                    ephemeral,
+                });
+            }
+        }
+
+        let cache_openrouter = self.config.enable_prompt_cache && is_openrouter_anthropic;
+        let last_leading_sys_idx = built
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| matches!(item, BuiltMsg::System(_)))
+            .map(|(i, _)| i);
+        // Place OpenRouter rolling cache breakpoint strictly on the LAST non-ephemeral user/tool
+        // block BEFORE any ephemeral tail block so the persistent prefix stays 100% cached!
+        let cache_tail_idx = if cache_openrouter {
+            built
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, item)| match item {
+                    BuiltMsg::User { persistent, .. } => !persistent.is_empty(),
+                    BuiltMsg::Tool { ephemeral, .. } => !ephemeral,
+                    _ => false,
+                })
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+
+        let msgs_json: Vec<Value> = built
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| match item {
+                BuiltMsg::System(text) => {
+                    if cache_openrouter && Some(idx) == last_leading_sys_idx {
+                        json!({
+                            "role": "system",
+                            "content": [{
+                                "type": "text",
+                                "text": text,
+                                "cache_control": {"type": "ephemeral"}
+                            }]
+                        })
+                    } else {
+                        json!({"role": "system", "content": text})
+                    }
+                }
+                BuiltMsg::Assistant(obj) => obj,
+                BuiltMsg::Tool {
+                    mut obj, content, ..
+                } => {
+                    if cache_openrouter && Some(idx) == cache_tail_idx {
+                        obj["content"] = json!([{
+                            "type": "text",
+                            "text": content,
+                            "cache_control": {"type": "ephemeral"}
+                        }]);
                     }
                     obj
+                }
+                BuiltMsg::User {
+                    persistent,
+                    ephemeral,
+                } => {
+                    if cache_openrouter && Some(idx) == cache_tail_idx {
+                        let p_text = persistent.join("\n\n");
+                        if ephemeral.is_empty() {
+                            json!({
+                                "role": "user",
+                                "content": [{
+                                    "type": "text",
+                                    "text": p_text,
+                                    "cache_control": {"type": "ephemeral"}
+                                }]
+                            })
+                        } else {
+                            let e_text = ephemeral.join("\n\n");
+                            json!({
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": p_text,
+                                        "cache_control": {"type": "ephemeral"}
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": e_text
+                                    }
+                                ]
+                            })
+                        }
+                    } else {
+                        let mut parts = persistent;
+                        parts.extend(ephemeral);
+                        json!({"role": "user", "content": parts.join("\n\n")})
+                    }
                 }
             })
             .collect();
-
-        // OpenRouter Claude/Gemini prompt cache rolling tail breakpoint
-        if self.config.enable_prompt_cache
-            && is_openrouter_anthropic
-            && let Some(last_user) = msgs_json
-                .iter_mut()
-                .rev()
-                .find(|m| m["role"].as_str() == Some("user"))
-            && let Some(text) = last_user["content"].as_str().map(ToString::to_string)
-        {
-            last_user["content"] = json!([{
-                "type": "text",
-                "text": text,
-                "cache_control": {"type": "ephemeral"}
-            }]);
-        }
 
         let tools_json: Vec<Value> = tools
             .iter()
@@ -1025,6 +1267,35 @@ impl OpenAICompatibleProvider {
         Self::parse_openai_usage_with_model(&self.config.name, &self.config.model, u)
     }
 
+    fn has_openai_usage_data(u: &Value) -> bool {
+        let Some(obj) = u.as_object() else {
+            return false;
+        };
+        if obj.is_empty() {
+            return false;
+        }
+        obj.get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+            || obj
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            || obj
+                .get("prompt_cache_hit_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            || obj
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+    }
+
     fn parse_openai_usage_with_model(provider_name: &str, model: &str, u: &Value) -> TokenUsage {
         if !u.is_object() {
             return TokenUsage::default();
@@ -1050,17 +1321,14 @@ impl OpenAICompatibleProvider {
                     )
                 })
             })
-            .unwrap_or_else(|| {
-                // Fallback neutral estimate without double-counting cached input tokens
-                let uncached = input_tokens.saturating_sub(cache_read_tokens);
-                TokenUsage::estimate_cost(uncached, output_tokens, cache_read_tokens, 0, 1.0, 4.0)
-            });
+            .unwrap_or(0.0);
         TokenUsage {
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_write_tokens: 0,
             estimated_cost_usd,
+            input_includes_cached: true,
         }
     }
 
@@ -1242,11 +1510,11 @@ impl LlmProvider for OpenAICompatibleProvider {
                     "in-stream provider error: {err}"
                 )));
             }
-            if ev["usage"].is_object() {
+            if Self::has_openai_usage_data(&ev["usage"]) {
                 *usage = self.parse_openai_usage_for(&ev["usage"]);
             }
             if let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) {
-                if choice["usage"].is_object() {
+                if Self::has_openai_usage_data(&choice["usage"]) {
                     *usage = self.parse_openai_usage_for(&choice["usage"]);
                 }
                 if let Some(fr) = choice["finish_reason"].as_str()
@@ -1435,38 +1703,36 @@ impl AnthropicProvider {
         self
     }
 
-    fn build_request_body(
+    fn build_request_body_with_anchor(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
         stream: bool,
-    ) -> Value {
+    ) -> (Value, Option<usize>) {
         let mut system_blocks = Vec::new();
-        let mut api_messages: Vec<(String, Vec<Value>)> = Vec::new();
+        // Each block tracks `(block_json, is_ephemeral)` so rolling `cache_control` breakpoints
+        // are placed STRICTLY on the last non-ephemeral user/tool block BEFORE ephemeral tail notes!
+        let mut api_messages: Vec<(String, Vec<(Value, bool)>)> = Vec::new();
         let mut seen_non_system = false;
 
-        let push_blocks =
-            |out: &mut Vec<(String, Vec<Value>)>, role: &str, mut blocks: Vec<Value>| {
-                if blocks.is_empty() {
-                    return;
-                }
-                if let Some((last_role, last_blocks)) = out.last_mut()
-                    && last_role == role
-                {
-                    last_blocks.append(&mut blocks);
-                } else {
-                    out.push((role.to_string(), blocks));
-                }
-            };
+        let push_blocks = |out: &mut Vec<(String, Vec<(Value, bool)>)>,
+                           role: &str,
+                           mut blocks: Vec<(Value, bool)>| {
+            if blocks.is_empty() {
+                return;
+            }
+            if let Some((last_role, last_blocks)) = out.last_mut()
+                && last_role == role
+            {
+                last_blocks.append(&mut blocks);
+            } else {
+                out.push((role.to_string(), blocks));
+            }
+        };
 
         for m in messages {
             if m.role == "system" && !seen_non_system {
-                let mut block = json!({"type": "text", "text": m.content});
-                // Cache Breakpoint #1: StablePrefix leading system block
-                if self.config.enable_prompt_cache && system_blocks.is_empty() {
-                    block["cache_control"] = json!({"type": "ephemeral"});
-                }
-                system_blocks.push(block);
+                system_blocks.push(json!({"type": "text", "text": m.content}));
                 continue;
             }
             seen_non_system = true;
@@ -1475,11 +1741,14 @@ impl AnthropicProvider {
                 push_blocks(
                     &mut api_messages,
                     "user",
-                    vec![json!({
-                        "type": "tool_result",
-                        "tool_use_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
-                        "content": m.content,
-                    })],
+                    vec![(
+                        json!({
+                            "type": "tool_result",
+                            "tool_use_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
+                            "content": m.content,
+                        }),
+                        m.ephemeral,
+                    )],
                 );
                 continue;
             }
@@ -1490,14 +1759,17 @@ impl AnthropicProvider {
                     && !thinking.is_empty()
                     && !sig.is_empty()
                 {
-                    blocks.push(json!({
-                        "type": "thinking",
-                        "thinking": thinking,
-                        "signature": sig,
-                    }));
+                    blocks.push((
+                        json!({
+                            "type": "thinking",
+                            "thinking": thinking,
+                            "signature": sig,
+                        }),
+                        m.ephemeral,
+                    ));
                 }
                 if !m.content.is_empty() {
-                    blocks.push(json!({"type": "text", "text": m.content}));
+                    blocks.push((json!({"type": "text", "text": m.content}), m.ephemeral));
                 }
                 for tc in &m.tool_calls {
                     // Anthropic strictly requires `tool_use.input` to be a JSON object
@@ -1506,54 +1778,76 @@ impl AnthropicProvider {
                     } else {
                         json!({"value": tc.arguments})
                     };
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": tc.call_id,
-                        "name": tc.name,
-                        "input": input_obj,
-                    }));
+                    blocks.push((
+                        json!({
+                            "type": "tool_use",
+                            "id": tc.call_id,
+                            "name": tc.name,
+                            "input": input_obj,
+                        }),
+                        m.ephemeral,
+                    ));
                 }
                 push_blocks(&mut api_messages, "assistant", blocks);
             } else {
-                // Both `user` and mid-conversation `system` (TTSR/compaction) stay in chronological order
+                // Both `user` and mid-conversation `system` (TTSR/compaction/ephemeral tail) stay in chronological order
                 push_blocks(
                     &mut api_messages,
                     "user",
-                    vec![json!({"type": "text", "text": m.content})],
+                    vec![(json!({"type": "text", "text": m.content}), m.ephemeral)],
                 );
             }
         }
 
-        // Rolling Anthropic cache breakpoints (FreeHand `request_ends[-2:]` + current tail, max 4 total
-        // across system + tools.last() + rolling user blocks so near-tail context edits keep cache hits!)
+        // Cache Breakpoint #1: Last leading system block caches StablePrefix + constant ImmutableDirectives
+        if self.config.enable_prompt_cache
+            && let Some(last_sys) = system_blocks.last_mut()
+            && let Some(obj) = last_sys.as_object_mut()
+        {
+            obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+
+        // Rolling Anthropic cache breakpoints strictly on non-ephemeral user/tool blocks (max 4 total
+        // across system + tools.last() + up to 2 user anchors). `recent_request_ends` is ONLY updated
+        // after HTTP 2xx success in `complete_streaming`, never here!
+        let mut persistent_anchor_msg_idx: Option<usize> = None;
         if self.config.enable_prompt_cache {
-            let mut marked_indices = Vec::new();
-            if let Some((last_idx, _)) = api_messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, (r, _))| r == "user")
+            let mut marked_anchors: Vec<(usize, usize)> = Vec::new();
+            for (mi, (role, blocks)) in api_messages.iter().enumerate().rev() {
+                if role == "user"
+                    && let Some((bi, _)) = blocks
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, (_, is_eph))| !*is_eph)
+                {
+                    persistent_anchor_msg_idx = Some(mi);
+                    marked_anchors.push((mi, bi));
+                    break;
+                }
+            }
+            if let Some(last_idx) = persistent_anchor_msg_idx
+                && let Ok(ends) = self.recent_request_ends.lock()
             {
-                marked_indices.push(last_idx);
-                if let Ok(mut ends) = self.recent_request_ends.lock() {
-                    // Add up to 1 earlier anchor (leaving room for system + tools + tail = 4 max)
-                    if let Some(&prev_idx) = ends.iter().rev().find(|&&i| {
-                        i < last_idx && api_messages.get(i).is_some_and(|(r, _)| r == "user")
-                    }) {
-                        marked_indices.push(prev_idx);
-                    }
-                    if ends.back().copied() != Some(last_idx) {
-                        ends.push_back(last_idx);
-                        while ends.len() > 3 {
-                            ends.pop_front();
-                        }
+                for &prev_idx in ends.iter().rev() {
+                    if prev_idx < last_idx
+                        && let Some((role, blocks)) = api_messages.get(prev_idx)
+                        && role == "user"
+                        && let Some((bi, _)) = blocks
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, (_, is_eph))| !*is_eph)
+                    {
+                        marked_anchors.push((prev_idx, bi));
+                        break;
                     }
                 }
             }
-            for idx in marked_indices {
-                if let Some((_, blocks)) = api_messages.get_mut(idx)
-                    && let Some(last_block) = blocks.last_mut()
-                    && let Some(obj) = last_block.as_object_mut()
+            for (mi, bi) in marked_anchors {
+                if let Some((_, blocks)) = api_messages.get_mut(mi)
+                    && let Some((block, _)) = blocks.get_mut(bi)
+                    && let Some(obj) = block.as_object_mut()
                 {
                     obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
                 }
@@ -1563,14 +1857,15 @@ impl AnthropicProvider {
         let api_messages_json: Vec<Value> = api_messages
             .into_iter()
             .map(|(role, blocks)| {
-                if blocks.len() == 1
-                    && blocks[0]["type"] == "text"
-                    && blocks[0].get("cache_control").is_none()
-                    && let Some(text) = blocks[0]["text"].as_str()
+                let raw_blocks: Vec<Value> = blocks.into_iter().map(|(b, _)| b).collect();
+                if raw_blocks.len() == 1
+                    && raw_blocks[0]["type"] == "text"
+                    && raw_blocks[0].get("cache_control").is_none()
+                    && let Some(text) = raw_blocks[0]["text"].as_str()
                 {
                     json!({"role": role, "content": text})
                 } else {
-                    json!({"role": role, "content": blocks})
+                    json!({"role": role, "content": raw_blocks})
                 }
             })
             .collect();
@@ -1627,7 +1922,7 @@ impl AnthropicProvider {
         if stream {
             body["stream"] = Value::Bool(true);
         }
-        body
+        (body, persistent_anchor_msg_idx)
     }
 
     fn parse_non_streaming_payload(&self, payload: &Value) -> Result<ModelResponse> {
@@ -1691,22 +1986,14 @@ impl AnthropicProvider {
                         false,
                     )
                 })
-                .unwrap_or_else(|| {
-                    TokenUsage::estimate_cost(
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        3.0,
-                        15.0,
-                    )
-                });
+                .unwrap_or(0.0);
             TokenUsage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
                 estimated_cost_usd,
+                input_includes_cached: false,
             }
         } else {
             TokenUsage::default()
@@ -1753,7 +2040,8 @@ impl LlmProvider for AnthropicProvider {
         };
         let endpoint = format!("{base}/messages");
         let want_stream = on_event.is_some();
-        let body = self.build_request_body(messages, tools, want_stream);
+        let (body, persistent_anchor_idx) =
+            self.build_request_body_with_anchor(messages, tools, want_stream);
 
         let mut resp =
             send_raw_with_backoff(self.max_retries, self.retry_base_ms, &mut abort, || {
@@ -1775,6 +2063,19 @@ impl LlmProvider for AnthropicProvider {
             return Err(ArahError::Runtime(format!(
                 "Anthropic provider returned HTTP {status}: {err_text}"
             )));
+        }
+
+        // Only update rolling cache-anchor history AFTER HTTP 2xx success so rejected/retried
+        // requests never pollute `recent_request_ends`!
+        if self.config.enable_prompt_cache
+            && let Some(anchor_idx) = persistent_anchor_idx
+            && let Ok(mut ends) = self.recent_request_ends.lock()
+            && ends.back().copied() != Some(anchor_idx)
+        {
+            ends.push_back(anchor_idx);
+            while ends.len() > 3 {
+                ends.pop_front();
+            }
         }
 
         let is_sse = resp
@@ -1964,12 +2265,24 @@ impl LlmProvider for AnthropicProvider {
                         }
                         let u = &ev["usage"];
                         if u.is_object() {
-                            // Merge output_tokens into message_start's input/cache counts!
+                            // Merge output_tokens and any non-zero input/cache counts into message_start usage!
                             if let Some(out_toks) = u["output_tokens"].as_u64() {
                                 usage.output_tokens = out_toks;
                             }
-                            if let Some(in_toks) = u["input_tokens"].as_u64() {
+                            if let Some(in_toks) = u["input_tokens"].as_u64()
+                                && in_toks > 0
+                            {
                                 usage.input_tokens = in_toks;
+                            }
+                            if let Some(cr) = u["cache_read_input_tokens"].as_u64()
+                                && cr > 0
+                            {
+                                usage.cache_read_tokens = cr;
+                            }
+                            if let Some(cw) = u["cache_creation_input_tokens"].as_u64()
+                                && cw > 0
+                            {
+                                usage.cache_write_tokens = cw;
                             }
                         }
                     }
@@ -2045,6 +2358,7 @@ impl LlmProvider for AnthropicProvider {
             )));
         }
 
+        usage.input_includes_cached = false;
         usage.estimated_cost_usd = lookup_model_pricing("anthropic", &self.config.model)
             .map(|p| {
                 TokenUsage::estimate_cost_with_pricing(
@@ -2056,16 +2370,7 @@ impl LlmProvider for AnthropicProvider {
                     false,
                 )
             })
-            .unwrap_or_else(|| {
-                TokenUsage::estimate_cost(
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cache_read_tokens,
-                    usage.cache_write_tokens,
-                    3.0,
-                    15.0,
-                )
-            });
+            .unwrap_or(0.0);
 
         let tool_calls: Vec<ToolCallRequest> = tool_blocks
             .into_values()

@@ -2609,14 +2609,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if matches!(arg.as_str(), "auto" | "frontier" | "guided") {
+            if matches!(
+                arg.as_str(),
+                "auto" | "frontier" | "freehand" | "guided" | "structured"
+            ) {
                 app.set_harness_tier(&arg);
+                let (_, norm_tier) = app.current_harness_tier();
                 dock.commit_above(
                     &mut stdout,
                     &format!(
                         "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
                         theme.ok("✓"),
-                        theme.accent(&arg)
+                        theme.accent(&norm_tier)
                     ),
                 )?;
             } else {
@@ -2641,53 +2645,28 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
         if line == "/compact" {
-            let hist = app
-                .session
-                .read()
-                .ok()
-                .and_then(|s| s.derive_model_messages(None).ok())
-                .unwrap_or_default();
-            let live_uids = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids())
-                .unwrap_or_default();
-            let cm = ContextManager::new(
-                "arah-agent compaction",
-                app.config.loop_cfg.context_token_budget,
-                app.config.loop_cfg.compaction_trigger_ratio,
-            );
-            let before = cm.build_context(&hist, None, &live_uids);
-            let compacted = cm.build_context_forced_compact(&hist, None, &live_uids);
-            let condensed_body = compacted
-                .messages
-                .iter()
-                .find(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"))
-                .map(|m| m.content.clone())
-                .unwrap_or_else(|| {
-                    format!(
-                        "[COMPACTION CHECKPOINT] Masked {} tool observations; reduced {} -> {} est tokens; preserved {} Tape UIDs.",
-                        compacted.masked_observations,
-                        before.estimated_tokens,
-                        compacted.estimated_tokens,
-                        compacted.preserved_tape_uids.len()
-                    )
-                });
-            if let Ok(mut s) = app.session.write() {
-                let _ =
-                    s.append_compaction_checkpoint(&condensed_body, &compacted.preserved_tape_uids);
+            let (before_tok, after_tok, masked, uid_cnt, saved) =
+                persist_safe_compaction_checkpoint(&app);
+            if !saved {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} Nothing to compact yet (empty session).",
+                        theme.muted("·")
+                    ),
+                )?;
+                continue;
             }
-            last_used_tokens = compacted.estimated_tokens;
+            last_used_tokens = after_tok;
             dock.commit_above(
                 &mut stdout,
                 &format!(
                     "  {} Compacted context: {} -> {} est tokens ({} observations masked · {} Tape UIDs preserved · checkpoint saved)",
                     theme.ok("✓"),
-                    before.estimated_tokens,
-                    compacted.estimated_tokens,
-                    compacted.masked_observations,
-                    compacted.preserved_tape_uids.len()
+                    before_tok,
+                    after_tok,
+                    masked,
+                    uid_cnt
                 ),
             )?;
             continue;
@@ -3466,24 +3445,34 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     dock.commit_above(&mut stdout, &rendered)?;
                 }
                 chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                if !out.tool_results.is_empty() || out.usage.input_tokens > 0 {
-                    last_used_tokens = out.usage.input_tokens as usize;
+                if !out.tool_results.is_empty()
+                    || out.usage.input_tokens > 0
+                    || out.final_context_tokens > 0
+                {
+                    last_used_tokens = if out.final_context_tokens > 0 {
+                        out.final_context_tokens
+                    } else {
+                        out.usage.input_tokens as usize
+                    };
+                    let cost_str = if out.usage.estimated_cost_usd > 0.0 {
+                        format!(" · ${:.4}", out.usage.estimated_cost_usd)
+                    } else {
+                        String::new()
+                    };
                     last_tokens_label = format!(
-                        "{}in/{}out · ${:.4}",
-                        out.usage.input_tokens,
-                        out.usage.output_tokens,
-                        out.usage.estimated_cost_usd
+                        "{}in/{}out{cost_str}",
+                        out.usage.input_tokens, out.usage.output_tokens,
                     );
                     let meta = format!(
                         "  {}\n",
                         theme.dim(&format!(
-                            "{} tool(s) · {} turn(s) · in:{} out:{} cache:{} · ${:.4}",
+                            "{} tool(s) · {} turn(s) · ctx:{} · in:{} out:{} cache:{}{cost_str}",
                             out.tool_results.len(),
                             out.turns_executed,
+                            last_used_tokens,
                             out.usage.input_tokens,
                             out.usage.output_tokens,
                             out.usage.cache_read_tokens,
-                            out.usage.estimated_cost_usd
                         ))
                     );
                     dock.commit_above(&mut stdout, &meta)?;
@@ -4109,9 +4098,13 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if matches!(arg.as_str(), "auto" | "frontier" | "guided") {
+            if matches!(
+                arg.as_str(),
+                "auto" | "frontier" | "freehand" | "guided" | "structured"
+            ) {
                 app.set_harness_tier(&arg);
-                writeln!(writer, "Harness tier set to '{arg}'.")?;
+                let (_, norm_tier) = app.current_harness_tier();
+                writeln!(writer, "Harness tier set to '{norm_tier}'.")?;
             } else {
                 let (mode, tier_cfg) = app.current_harness_tier();
                 let eff = arah_config::resolve_harness_tier(
@@ -4128,34 +4121,17 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
         if line == "/compact" {
-            let hist = app
-                .session
-                .read()
-                .ok()
-                .and_then(|s| s.derive_model_messages(None).ok())
-                .unwrap_or_default();
-            let live_uids = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids())
-                .unwrap_or_default();
-            let cm = ContextManager::new(
-                "arah-agent compact check",
-                app.config.loop_cfg.context_token_budget,
-                app.config.loop_cfg.compaction_trigger_ratio,
-            );
-            let built = cm.build_context(&hist, None, &live_uids);
+            let (before_tok, after_tok, masked, uid_cnt, saved) =
+                persist_safe_compaction_checkpoint(&app);
             writeln!(
                 writer,
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "history_messages": hist.len(),
-                    "assembled_messages": built.messages.len(),
-                    "estimated_tokens": built.estimated_tokens,
-                    "masked_observations": built.masked_observations,
-                    "compacted": built.compacted,
-                    "preserved_tape_uids": built.preserved_tape_uids,
+                    "before_tokens": before_tok,
+                    "after_tokens": after_tok,
+                    "masked_observations": masked,
+                    "compacted": saved,
+                    "preserved_tape_uids": uid_cnt,
                 }))?
             )?;
             continue;
@@ -4426,6 +4402,95 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         d.stop().await;
     }
     Ok(())
+}
+
+/// Safely persists a non-destructive compaction checkpoint into `SessionStore` that summarizes
+/// older turns, carries forward summaries of the most recent turns (never wiping them!), and
+/// pins every live non-Markov Tape UID verbatim. Returns `(before_tokens, after_tokens,
+/// masked_observations, preserved_uid_count, saved)`.
+fn persist_safe_compaction_checkpoint(app: &ArahAgentApp) -> (usize, usize, usize, usize, bool) {
+    let hist = app
+        .session
+        .read()
+        .ok()
+        .and_then(|s| s.derive_model_messages(None).ok())
+        .unwrap_or_default();
+    if hist.is_empty() {
+        return (0, 0, 0, 0, false);
+    }
+    let live_uids = app
+        .services
+        .tape
+        .read()
+        .map(|t| t.live_drop_uids())
+        .unwrap_or_default();
+    let cm = ContextManager::new(
+        "arah-agent compaction",
+        app.config.loop_cfg.context_token_budget,
+        app.config.loop_cfg.compaction_trigger_ratio,
+    );
+    let before = cm.build_context(&hist, None, &live_uids);
+    let compacted = cm.build_context_forced_compact(&hist, None, &live_uids);
+
+    // Build a complete checkpoint carrying BOTH older summaries AND the most recent turns so
+    // stopping `derive_model_messages()` at this checkpoint NEVER loses the last 6 messages!
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(older_sum) = compacted
+        .messages
+        .iter()
+        .find(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"))
+    {
+        sections.push(older_sum.content.clone());
+    } else {
+        sections.push(format!(
+            "[NON-DESTRUCTIVE COMPACTION SUMMARY - {} session messages condensed]",
+            hist.len()
+        ));
+    }
+    let recent_tail_start = hist.len().saturating_sub(6);
+    let mut recent_lines = Vec::new();
+    for m in &hist[recent_tail_start..] {
+        let role_label = if let Some(tn) = &m.tool_name {
+            format!("tool:{tn}")
+        } else {
+            m.role.clone()
+        };
+        let snippet: String = m.content.replace('\n', " ").chars().take(240).collect();
+        if !snippet.trim().is_empty() {
+            recent_lines.push(format!("- [{role_label}] {snippet}"));
+        }
+    }
+    if !recent_lines.is_empty() {
+        sections.push(format!(
+            "Recent context preserved:\n{}",
+            recent_lines.join("\n")
+        ));
+    }
+    if !live_uids.is_empty() {
+        let uid_vec: Vec<String> = live_uids.iter().cloned().collect();
+        let combined_so_far = sections.join("\n");
+        let missing: Vec<&str> = uid_vec
+            .iter()
+            .filter(|u| !combined_so_far.contains(u.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            sections.push(format!("Live non-Markov tape UIDs: {}", missing.join(", ")));
+        }
+    }
+    let checkpoint_body = sections.join("\n\n");
+    let after_tokens = ContextManager::estimate_tokens(&checkpoint_body) + 8;
+    let uid_list: Vec<String> = live_uids.into_iter().collect();
+    if let Ok(mut s) = app.session.write() {
+        let _ = s.append_compaction_checkpoint(&checkpoint_body, &uid_list);
+    }
+    (
+        before.estimated_tokens,
+        after_tokens,
+        compacted.masked_observations,
+        uid_list.len(),
+        true,
+    )
 }
 
 /// Builds a live LLM provider, resolving API keys from shell env OR saved `credentials.env`.

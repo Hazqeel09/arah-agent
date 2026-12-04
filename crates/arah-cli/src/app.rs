@@ -22,7 +22,7 @@ use arah_plugins::{
     ArahPlugin, CoreBuiltinsPlugin, CoreServices, DemoticPlugin, SynergyPlugin,
     discover_external_plugins,
 };
-use arah_remote::{EventStreamRing, RpcHandler, RunningDaemon, start_daemon};
+use arah_remote::{DaemonSecurityPolicy, EventStreamRing, RpcHandler, RunningDaemon, start_daemon};
 use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
 use arah_tape::{
     LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
@@ -476,26 +476,52 @@ impl ArahAgentApp {
             // FreeHand-inspired (~180 words) lean, zero-micromanagement frontier environment prompt:
             // Freedom for the Author, ironclad cryptographic/sandbox verification outside the prompt!
             let plugins = self.config.profile.plugins.join(", ");
-            format!(
+            let mut body = format!(
                 "You are arah-agent running profile '{}' (plugins: {plugins}) in workspace '{}'.\n\
-                You run inside a high-efficiency verified loop. How you plan, explore, and solve the task is yours to decide; work directly and efficiently.\n\
-                Core tools are attached directly (`shell_run`, `hashline_read`/`edit`, `write_file`, `grep_search`, `glob_find`, `vfs_read`, `python_repl`, `context_manage`). \
-                Specialized domain tools (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) are loaded on demand via `tool_search` and executed via `tool_invoke` so your prompt cache stays compact.\n\
-                Manage context proactively with `context_manage` (or edit your session's `working_context.json`); live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. \
-                After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. \
-                Reply without tool calls when finished and cite verified receipts/paths.",
+                You run inside a high-efficiency verified loop. How you plan, explore, and solve the task is yours to decide; work directly and efficiently.\n",
                 self.config.profile.name,
                 self.workspace.display()
-            )
+            );
+            if loop_cfg.loop_cfg.progressive_tool_disclosure {
+                body.push_str(
+                    "Core tools are attached directly (`shell_run`, `hashline_read`/`edit`, `write_file`, `grep_search`, `glob_find`, `vfs_read`, `python_repl`, `context_manage`). \
+                    Specialized domain tools (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) are loaded on demand via `tool_search` and executed via `tool_invoke` so your prompt cache stays compact.\n",
+                );
+            }
+            if loop_cfg.loop_cfg.enable_self_editable_context {
+                body.push_str(
+                    "Manage context proactively with `context_manage` (or edit your session's `working_context.json`); live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
+                );
+            } else {
+                body.push_str(
+                    "Live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. ",
+                );
+            }
+            if loop_cfg.loop_cfg.emit_resource_meter {
+                body.push_str(
+                    "After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. ",
+                );
+            }
+            body.push_str(
+                "Reply without tool calls when finished and cite verified receipts/paths.",
+            );
+            body
         } else {
             format!(
                 "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts, stale-anchor Hashline edits, and monotonic guards. Use `tool_search`/`tool_invoke` or registered domain tools for Arah/Demotic verification before reporting claims.",
                 self.config.profile.name, self.config.profile.description
             )
         };
+        let effective_budget = if self.config.loop_cfg.context_token_budget == 128_000 {
+            arah_core::lookup_model_pricing(&loop_cfg.provider.name, &loop_cfg.provider.model)
+                .map(|p| p.context_window)
+                .unwrap_or(self.config.loop_cfg.context_token_budget)
+        } else {
+            self.config.loop_cfg.context_token_budget
+        };
         let mut ctx_mgr = ContextManager::new(
             prefix,
-            self.config.loop_cfg.context_token_budget,
+            effective_budget,
             self.config.loop_cfg.compaction_trigger_ratio,
         )
         .with_auto_compact(!is_frontier || loop_cfg.loop_cfg.auto_compact_in_frontier);
@@ -899,12 +925,29 @@ impl ArahAgentApp {
             active_turn_abort: Arc::new(Mutex::new(None)),
             active_turn_queues: Arc::new(Mutex::new(None)),
         });
-        start_daemon(
-            self.config.remote.clone(),
-            self.config.profile.name.clone(),
-            handler,
-        )
-        .await
+        let mut remote_cfg = self.config.remote.clone();
+        if !remote_cfg.unix_socket.is_empty() && remote_cfg.unix_socket.len() > 100 {
+            let hash = arah_tape::sha256_hex(self.workspace.to_string_lossy().as_bytes());
+            let short = &hash[..12];
+            let base = std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            remote_cfg.unix_socket = base
+                .join(format!("arah-{short}.sock"))
+                .display()
+                .to_string();
+        }
+        let daemon = start_daemon(remote_cfg, self.config.profile.name.clone(), handler).await?;
+        daemon.state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: self.config.security.allow_shell_tool,
+            blocked_shell_patterns: self.config.security.blocked_shell_patterns.clone(),
+            workspace_root: Some(self.workspace.clone()),
+            allow_remote_custom_cmd: false,
+        });
+        daemon.state.attach_dag(Arc::clone(&self.services.dag));
+        Ok(daemon)
     }
 
     pub async fn shutdown(&self) -> Result<()> {

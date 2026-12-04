@@ -16,7 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder};
@@ -41,6 +43,30 @@ pub const HYSTERESIS_WINDOW_MS: u64 = 700;
 const REGEX_SIZE_LIMIT_BYTES: usize = 1 << 20;
 const MAX_SCAN_WINDOW_BYTES: usize = 64 * 1024;
 const MAX_EXCERPT_CHARS: usize = 240;
+const MAX_MANIFEST_FILE_BYTES: u64 = 256 * 1024;
+const HYSTERESIS_MIN_STEP_MS: u64 = 120;
+
+static BUILTINS: OnceLock<HarnessManifestRegistry> = OnceLock::new();
+
+fn cached_builtins() -> &'static HarnessManifestRegistry {
+    BUILTINS.get_or_init(|| {
+        let mut reg = HarnessManifestRegistry {
+            manifests: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            override_dir: None,
+            load_errors: Vec::new(),
+        };
+        for (name, raw) in BUILTIN_HARNESS_MANIFESTS {
+            match CompiledHarnessManifest::from_toml(raw) {
+                Ok(compiled) => reg.insert_compiled(compiled),
+                Err(err) => {
+                    panic!("built-in harness manifest '{name}' must compile cleanly: {err}");
+                }
+            }
+        }
+        reg
+    })
+}
 
 /// 5-state lifecycle enum for supervised coding/research harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -541,20 +567,8 @@ impl HarnessManifestRegistry {
 
     /// Creates a registry containing ONLY the 9 compiled-in harness manifests.
     pub fn with_builtins() -> Self {
-        let mut reg = Self {
-            manifests: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            override_dir: Self::default_override_dir(),
-            load_errors: Vec::new(),
-        };
-        for (name, raw) in BUILTIN_HARNESS_MANIFESTS {
-            match CompiledHarnessManifest::from_toml(raw) {
-                Ok(compiled) => reg.insert_compiled(compiled),
-                Err(err) => {
-                    panic!("built-in harness manifest '{name}' must compile cleanly: {err}");
-                }
-            }
-        }
+        let mut reg = cached_builtins().clone();
+        reg.override_dir = Self::default_override_dir();
         reg
     }
 
@@ -662,7 +676,7 @@ impl HarnessManifestRegistry {
         paths.sort();
 
         for path in paths {
-            match std::fs::read_to_string(&path) {
+            match read_bounded_manifest_file(&path) {
                 Ok(raw) => match self.register_toml(&raw) {
                     Ok(id) => loaded_overrides.push(id),
                     Err(err) => errors.push(format!("{}: {err}", path.display())),
@@ -719,8 +733,31 @@ impl HarnessManifestRegistry {
 /// Layer 1: Runtime argv unwrapping (`node`/`bun`/`python`/`sh`/`bash`/`zsh` -> canonical harness id)
 /// using the compiled-in default harness manifest registry.
 pub fn identify_harness_from_argv(argv: &[String]) -> Option<String> {
-    let reg = HarnessManifestRegistry::with_builtins();
-    identify_harness_from_argv_with_registry(argv, &reg)
+    identify_harness_from_argv_with_registry(argv, cached_builtins())
+}
+
+fn read_bounded_manifest_file(path: &Path) -> std::result::Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_MANIFEST_FILE_BYTES {
+        return Err(format!(
+            "manifest exceeds {MAX_MANIFEST_FILE_BYTES}-byte limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_MANIFEST_FILE_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_MANIFEST_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+        return Err(format!(
+            "manifest exceeds {MAX_MANIFEST_FILE_BYTES}-byte limit"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8: {e}"))
 }
 
 /// Layer 1: Runtime argv unwrapping against a caller-supplied [`HarnessManifestRegistry`].
@@ -777,7 +814,7 @@ fn unwrap_argv_recursive(
                 if (matches!(tok.as_str(), "-u" | "-C" | "-i" | "-o" | "-e" | "-s") && bin != "env")
                     || (bin == "env" && tok == "-u")
                 {
-                    next += 2;
+                    next = (next + 2).min(argv.len());
                 } else {
                     next += 1;
                 }
@@ -789,7 +826,7 @@ fn unwrap_argv_recursive(
             }
             break;
         }
-        return unwrap_argv_recursive(&argv[next..], registry, depth + 1);
+        return unwrap_argv_recursive(argv.get(next..).unwrap_or(&[]), registry, depth + 1);
     }
 
     // Shells: sh / bash / zsh / dash / fish (`-c`, `-lc`, `-ic`, etc.)
@@ -846,13 +883,13 @@ fn unwrap_argv_recursive(
                 {
                     return Some(id);
                 }
-                i += 2;
+                i = (i + 2).min(argv.len());
                 continue;
             }
             if tok.starts_with('-') {
                 // Flags that take a following argument (e.g. -r preload, --loader foo)
                 if matches!(tok.as_str(), "-r" | "--require" | "--import" | "-c" | "-e") {
-                    i += 2;
+                    i = (i + 2).min(argv.len());
                 } else {
                     i += 1;
                 }
@@ -865,15 +902,24 @@ fn unwrap_argv_recursive(
         }
     }
 
-    // Fallback scan over remaining argv entries for known harness package/script paths
-    for tok in &argv[idx + 1..] {
-        if !tok.starts_with('-')
-            && let Some(id) = match_token_or_path(tok, registry)
-        {
-            return Some(id);
+    // Fallback scan restricted strictly to wrapper/runtime binaries (never arbitrary tools like cat/grep)
+    if is_script_runtime(&bin) || is_runtime_wrapper(&bin) {
+        for tok in argv.get(idx + 1..).unwrap_or(&[]) {
+            if !tok.starts_with('-')
+                && let Some(id) = match_token_or_path(tok, registry)
+            {
+                return Some(id);
+            }
         }
     }
     None
+}
+
+fn is_runtime_wrapper(bin: &str) -> bool {
+    matches!(
+        bin,
+        "tsx" | "ts-node" | "npm" | "pnpm" | "yarn" | "pipx" | "poetry" | "direnv"
+    )
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -1145,10 +1191,14 @@ impl HarnessLifecycleArbiter {
     }
 
     /// Updates the compiled manifest after a hot-reload of [`HarnessManifestRegistry`].
+    /// Clears any stale compiled manifest if its custom override was deleted.
     pub fn refresh_manifest(&mut self, registry: &HarnessManifestRegistry) {
         if let Some(m) = registry.get(&self.harness_id) {
             self.full_lifecycle_hooks = m.full_lifecycle_hooks;
             self.manifest = Some(m.clone());
+        } else {
+            self.full_lifecycle_hooks = false;
+            self.manifest = None;
         }
     }
 
@@ -1268,8 +1318,7 @@ impl HarnessLifecycleArbiter {
     /// (falling back to compiled-in manifests for Layer 1 argv identification when needed).
     pub fn evaluate(&mut self, input: &DetectionInput) -> ArbiterDecision {
         if self.manifest.is_none() && !input.argv.is_empty() {
-            let builtins = HarnessManifestRegistry::with_builtins();
-            self.evaluate_with_registry(input, &builtins)
+            self.evaluate_with_registry(input, cached_builtins())
         } else {
             self.evaluate_inner(input, None)
         }
@@ -1342,24 +1391,46 @@ impl HarnessLifecycleArbiter {
             };
         }
 
-        let cleaned = strip_ansi_escapes(&input.screen_text);
+        let stripped = strip_ansi_escapes(&input.screen_text);
+        let cleaned = normalize_screen_lines(&stripped);
         let scan_text = tail_str_bounded(&cleaned, MAX_SCAN_WINDOW_BYTES);
         let winner = self.manifest.as_ref().and_then(|m| {
-            m.rules
-                .iter()
-                .find(|r| {
-                    let region_text = extract_region(r.region, scan_text, input, &m.prompt_markers);
-                    r.matches(&region_text)
-                })
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        r.state,
-                        r.skip_state_update,
-                        r.visible_blocker,
-                        r.visible_idle,
-                    )
-                })
+            let first_match = m.rules.iter().find(|r| {
+                let region_text = extract_region(r.region, scan_text, input, &m.prompt_markers);
+                r.matches(&region_text)
+            })?;
+
+            // If only a stale OSC working rule matched (title/progress), allow an explicit
+            // `visible_idle` screen prompt to supersede it when no screen working/blocker rule matches.
+            let chosen = if !first_match.skip_state_update
+                && !first_match.visible_blocker
+                && first_match.state == AgentLifecycleState::Working
+                && matches!(
+                    first_match.region,
+                    ScreenRegion::OscTitle | ScreenRegion::OscProgress
+                ) {
+                let non_osc_match = m.rules.iter().find(|r| {
+                    !matches!(r.region, ScreenRegion::OscTitle | ScreenRegion::OscProgress) && {
+                        let region_text =
+                            extract_region(r.region, scan_text, input, &m.prompt_markers);
+                        r.matches(&region_text)
+                    }
+                });
+                match non_osc_match {
+                    Some(r) if r.visible_idle && r.state == AgentLifecycleState::Idle => r,
+                    _ => first_match,
+                }
+            } else {
+                first_match
+            };
+
+            Some((
+                chosen.id.clone(),
+                chosen.state,
+                chosen.skip_state_update,
+                chosen.visible_blocker,
+                chosen.visible_idle,
+            ))
         });
 
         // Overlay freeze rule (`skip_state_update = true`) freezes state & hysteresis.
@@ -1522,12 +1593,15 @@ impl HarnessLifecycleArbiter {
                         );
                     }
                 } else if self.state == AgentLifecycleState::Working {
-                    // Layer 4: PendingIdleConfirmation anti-flicker hysteresis!
+                    // Layer 4: PendingIdleConfirmation anti-flicker hysteresis (rate-limited so
+                    // rapid output chunks within <120ms never falsely trigger Working -> Done)!
                     let confirmed = match &mut self.pending_idle {
                         Some(pending) => {
-                            pending.consecutive_checks =
-                                pending.consecutive_checks.saturating_add(1);
-                            pending.last_seen_ms = now;
+                            if now.saturating_sub(pending.last_seen_ms) >= HYSTERESIS_MIN_STEP_MS {
+                                pending.consecutive_checks =
+                                    pending.consecutive_checks.saturating_add(1);
+                                pending.last_seen_ms = now;
+                            }
                             let elapsed = now.saturating_sub(pending.first_seen_ms);
                             pending.consecutive_checks >= HYSTERESIS_CONFIRM_CHECKS
                                 || (pending.consecutive_checks >= 2
@@ -1578,8 +1652,7 @@ impl HarnessLifecycleArbiter {
         if input.argv.is_empty() && self.manifest.is_some() {
             self.explain_inner(input, None)
         } else {
-            let builtins = HarnessManifestRegistry::with_builtins();
-            self.explain_inner(input, Some(&builtins))
+            self.explain_inner(input, Some(cached_builtins()))
         }
     }
 
@@ -1608,7 +1681,8 @@ impl HarnessLifecycleArbiter {
         let mut sim = self.clone();
         let decision = sim.evaluate_inner(input, registry);
 
-        let cleaned = strip_ansi_escapes(&input.screen_text);
+        let stripped = strip_ansi_escapes(&input.screen_text);
+        let cleaned = normalize_screen_lines(&stripped);
         let scan_text = tail_str_bounded(&cleaned, MAX_SCAN_WINDOW_BYTES);
         let manifest_ref = sim.manifest.as_ref().or(self.manifest.as_ref());
 
@@ -1659,6 +1733,8 @@ impl HarnessLifecycleArbiter {
 }
 
 /// Extracts OSC 0/2 terminal title and OSC 9;4 progress payloads from a raw terminal chunk.
+/// Requires an explicit BEL (`0x07`) or ST (`ESC \`) terminator so incomplete split chunks
+/// are never misinterpreted as truncated payloads.
 pub fn extract_osc_from_chunk(raw: &str) -> (Option<String>, Option<String>) {
     let mut title = None;
     let mut progress = None;
@@ -1669,30 +1745,36 @@ pub fn extract_osc_from_chunk(raw: &str) -> (Option<String>, Option<String>) {
         if bytes[i] == 0x1b && bytes[i + 1] == b']' {
             let start = i + 2;
             let mut end = start;
+            let mut terminated = false;
             let mut next_i = bytes.len();
             while end < bytes.len() {
                 if bytes[end] == 0x07 {
+                    terminated = true;
                     next_i = end + 1;
                     break;
                 }
                 if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
+                    terminated = true;
                     next_i = end + 2;
                     break;
                 }
                 end += 1;
             }
-            if let Ok(payload) = std::str::from_utf8(&bytes[start..end]) {
-                if let Some(rest) = payload
-                    .strip_prefix("0;")
-                    .or_else(|| payload.strip_prefix("2;"))
-                {
-                    title = Some(rest.to_string());
-                } else if let Some(rest) = payload.strip_prefix("9;4;") {
-                    progress = Some(rest.to_string());
+            if terminated {
+                if let Ok(payload) = std::str::from_utf8(&bytes[start..end]) {
+                    if let Some(rest) = payload
+                        .strip_prefix("0;")
+                        .or_else(|| payload.strip_prefix("2;"))
+                    {
+                        title = Some(rest.to_string());
+                    } else if let Some(rest) = payload.strip_prefix("9;4;") {
+                        progress = Some(rest.to_string());
+                    }
                 }
+                i = next_i;
+                continue;
             }
-            i = next_i;
-            continue;
+            break;
         }
         i += 1;
     }
@@ -1700,10 +1782,11 @@ pub fn extract_osc_from_chunk(raw: &str) -> (Option<String>, Option<String>) {
     (title, progress)
 }
 
-/// Strips ANSI CSI, OSC, and simple escape sequences from terminal output while preserving UTF-8.
+/// Strips ANSI CSI, OSC, DCS/APC/PM/SOS, ISO-2022 charset switches, and simple escape sequences
+/// from terminal output while strictly preserving valid UTF-8 boundaries and `\r`/`\n` semantics.
 pub fn strip_ansi_escapes(raw: &str) -> String {
     if !raw.as_bytes().contains(&0x1b) {
-        return raw.replace('\r', "");
+        return raw.to_string();
     }
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -1715,7 +1798,7 @@ pub fn strip_ansi_escapes(raw: &str) -> String {
             if text_start < i
                 && let Ok(seg) = std::str::from_utf8(&bytes[text_start..i])
             {
-                out.push_str(&seg.replace('\r', ""));
+                out.push_str(seg);
             }
             if i + 1 >= bytes.len() {
                 i += 1;
@@ -1724,12 +1807,12 @@ pub fn strip_ansi_escapes(raw: &str) -> String {
             }
             match bytes[i + 1] {
                 b'[' => {
-                    // CSI sequence: ESC [ ... final byte 0x40..=0x7e
+                    // CSI sequence: ESC [ (0x20..=0x3f)* (0x40..=0x7e)
                     i += 2;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
                         i += 1;
                     }
-                    if i < bytes.len() {
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
                         i += 1;
                     }
                 }
@@ -1748,8 +1831,31 @@ pub fn strip_ansi_escapes(raw: &str) -> String {
                         i += 1;
                     }
                 }
-                _ => {
+                b'P' | b'_' | b'^' | b'X' => {
+                    // ST-terminated DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X)
                     i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
+                    // 3-byte ISO-2022 charset switches (e.g. ESC ( B)
+                    if i + 2 < bytes.len() && bytes[i + 2] < 0x80 {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                }
+                b if b < 0x80 => {
+                    i += 2;
+                }
+                _ => {
+                    // Non-ASCII lead byte after ESC: advance only 1 byte so UTF-8 boundary is preserved.
+                    i += 1;
                 }
             }
             text_start = i;
@@ -1761,8 +1867,35 @@ pub fn strip_ansi_escapes(raw: &str) -> String {
     if text_start < bytes.len()
         && let Ok(seg) = std::str::from_utf8(&bytes[text_start..])
     {
-        out.push_str(&seg.replace('\r', ""));
+        out.push_str(seg);
     }
+    out
+}
+
+fn normalize_screen_lines(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cur_line = String::new();
+    let mut pending_cr = false;
+    for ch in text.chars() {
+        if ch == '\r' {
+            pending_cr = true;
+        } else if ch == '\n' {
+            pending_cr = false;
+            out.push_str(&cur_line);
+            out.push('\n');
+            cur_line.clear();
+        } else {
+            if pending_cr {
+                cur_line.clear();
+                pending_cr = false;
+            }
+            cur_line.push(ch);
+        }
+    }
+    out.push_str(&cur_line);
     out
 }
 
@@ -1984,7 +2117,7 @@ region = "osc_progress"
 state = "blocked"
 priority = 95
 visible_blocker = true
-any = [{ regex = "^2;" }]
+any = [{ regex = "^[24](?:;|$)" }]
 
 [[rules]]
 id = "arah_osc_progress_working"
@@ -1992,7 +2125,7 @@ description = "OSC 9;4 active or indeterminate progress indicator"
 region = "osc_progress"
 state = "working"
 priority = 90
-any = [{ regex = "^[13];" }]
+any = [{ regex = "^[13](?:;|$)" }]
 
 [[rules]]
 id = "arah_working_spinner"
@@ -2010,7 +2143,7 @@ any = [
 [[rules]]
 id = "arah_visible_idle_prompt"
 description = "Explicit arah-agent prompt ready for input"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2036,7 +2169,8 @@ state = "unknown"
 priority = 200
 skip_state_update = true
 any = [
-  { contains = "Transcript" },
+  { contains = "Showing detailed transcript" },
+  { contains = "Transcript Viewer" },
   { contains = "Select model" },
   { contains = "Resume session" },
 ]
@@ -2088,7 +2222,7 @@ any = [{ line_regex = "^\\s*[❯>]\\s*$" }]
 [[rules]]
 id = "claude_bottom_idle"
 description = "Idle prompt marker at bottom of screen"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2112,7 +2246,7 @@ priority = 200
 skip_state_update = true
 any = [
   { contains = "Select Model and Reasoning" },
-  { contains = "Transcript" },
+  { contains = "Transcript Viewer" },
 ]
 
 [[rules]]
@@ -2130,12 +2264,21 @@ any = [
 ]
 
 [[rules]]
+id = "codex_osc_progress_blocked"
+description = "OSC 9;4 error/paused progress indicator"
+region = "osc_progress"
+state = "blocked"
+priority = 95
+visible_blocker = true
+any = [{ regex = "^[24](?:;|$)" }]
+
+[[rules]]
 id = "codex_osc_progress_working"
 description = "OSC 9;4 progress active"
 region = "osc_progress"
 state = "working"
 priority = 90
-any = [{ regex = "^[13];" }]
+any = [{ regex = "^[13](?:;|$)" }]
 
 [[rules]]
 id = "codex_working_status"
@@ -2152,7 +2295,7 @@ any = [
 [[rules]]
 id = "codex_idle_prompt"
 description = "Codex prompt ready after divider"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2166,7 +2309,7 @@ const MANIFEST_ANTIGRAVITY: &str = r#"
 id = "antigravity"
 display_name = "Antigravity CLI"
 aliases = ["agy", "antigravity-cli"]
-argv_patterns = ["antigravity", "agy"]
+argv_patterns = ["antigravity"]
 prompt_markers = ["agy>", "❯", ">"]
 full_lifecycle_hooks = false
 
@@ -2196,12 +2339,21 @@ any = [
 ]
 
 [[rules]]
+id = "agy_osc_progress_blocked"
+description = "OSC 9;4 error/paused progress indicator"
+region = "osc_progress"
+state = "blocked"
+priority = 95
+visible_blocker = true
+any = [{ regex = "^[24](?:;|$)" }]
+
+[[rules]]
 id = "agy_osc_progress_working"
 description = "OSC 9;4 active progress"
 region = "osc_progress"
 state = "working"
 priority = 90
-any = [{ regex = "^[13];" }]
+any = [{ regex = "^[13](?:;|$)" }]
 
 [[rules]]
 id = "agy_working_spinner"
@@ -2211,15 +2363,15 @@ state = "working"
 priority = 60
 any = [
   { regex = "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]" },
-  { contains = "Thinking" },
-  { contains = "Generating" },
+  { contains = "Thinking..." },
+  { contains = "Generating..." },
   { contains = "Esc to cancel" },
 ]
 
 [[rules]]
 id = "agy_idle_prompt"
 description = "Antigravity ready prompt"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2276,7 +2428,7 @@ any = [
 [[rules]]
 id = "kimi_idle_prompt"
 description = "Kimi interactive prompt ready"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2289,7 +2441,7 @@ const MANIFEST_PI: &str = r#"
 id = "pi"
 display_name = "Pi Coding Agent"
 aliases = ["omp", "oh-my-pi", "pi-coding-agent"]
-argv_patterns = ["oh-my-pi", "pi-coding-agent", "omp"]
+argv_patterns = ["oh-my-pi", "pi-coding-agent"]
 prompt_markers = ["❯", ">"]
 full_lifecycle_hooks = true
 
@@ -2334,7 +2486,7 @@ any = [
 [[rules]]
 id = "pi_idle_prompt"
 description = "Pi ready prompt"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2391,7 +2543,7 @@ any = [
 [[rules]]
 id = "opencode_idle_prompt"
 description = "OpenCode prompt box ready"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2418,7 +2570,8 @@ priority = 200
 skip_state_update = true
 any = [
   { contains = "Select Theme" },
-  { contains = "Settings" },
+  { contains = "Gemini Settings" },
+  { contains = "Settings (Esc to close)" },
 ]
 
 [[rules]]
@@ -2450,7 +2603,7 @@ any = [
 [[rules]]
 id = "gemini_idle_prompt"
 description = "Gemini CLI prompt ready"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2477,7 +2630,7 @@ priority = 200
 skip_state_update = true
 any = [
   { contains = "Select Model" },
-  { contains = "Transcript" },
+  { contains = "Transcript Viewer" },
 ]
 
 [[rules]]
@@ -2489,7 +2642,8 @@ priority = 110
 visible_blocker = true
 any = [
   { contains = "Run command?" },
-  { contains = "Approve" },
+  { contains = "Approve command?" },
+  { contains = "Approve and run" },
   { contains = "Allow once" },
 ]
 
@@ -2508,7 +2662,7 @@ any = [
 [[rules]]
 id = "cursor_idle_prompt"
 description = "Cursor Agent prompt ready"
-region = { bottom_non_empty_lines = 2 }
+region = { bottom_non_empty_lines = 6 }
 state = "idle"
 priority = 40
 visible_idle = true
@@ -2863,5 +3017,129 @@ all = [{ contains = "NEED_HUMAN" }]
         let rep = reg.reload();
         assert!(rep.loaded_overrides.contains(&"custom-harness".to_string()));
         assert!(rep.errors.is_empty());
+
+        // Deleting override clears compiled manifest on refresh_manifest
+        let mut custom_arb = HarnessLifecycleArbiter::new("custom-harness", &reg);
+        let blk = custom_arb.evaluate(&DetectionInput {
+            screen_text: "NEED_HUMAN".into(),
+            ..Default::default()
+        });
+        assert_eq!(blk.state, AgentLifecycleState::Blocked);
+
+        std::fs::remove_file(tmp.path().join("custom.toml")).unwrap();
+        let rep2 = reg.reload();
+        assert!(rep2.loaded_overrides.is_empty());
+        custom_arb.refresh_manifest(&reg);
+        let after_del = custom_arb.evaluate(&DetectionInput {
+            screen_text: "NEED_HUMAN".into(),
+            ..Default::default()
+        });
+        assert!(after_del.winning_rule_id.is_none());
+
+        // Oversized (>256 KiB) manifest file is rejected without loading
+        std::fs::write(
+            tmp.path().join("huge.toml"),
+            "a".repeat((MAX_MANIFEST_FILE_BYTES as usize) + 64),
+        )
+        .unwrap();
+        let rep3 = reg.reload();
+        assert!(rep3.errors.iter().any(|e| e.contains("limit")));
+    }
+
+    #[test]
+    fn iter2_argv_safety_ansi_utf8_hysteresis_rate_limit_and_osc_precision() {
+        // P0-1: ["env", "-u"] must NEVER panic
+        assert_eq!(
+            identify_harness_from_argv(&["env".into(), "-u".into()]),
+            None
+        );
+        assert_eq!(
+            identify_harness_from_argv(&["sudo".into(), "-u".into()]),
+            None
+        );
+
+        // P1-4: non-wrapper binaries and substrings ("omp"/"agy") do not false-positive
+        assert_eq!(
+            identify_harness_from_argv(&["cat".into(), "/tmp/claude-code.log".into()]),
+            None
+        );
+        assert_eq!(
+            identify_harness_from_argv(&["gcc".into(), "compile.c".into()]),
+            None
+        );
+        assert_eq!(
+            identify_harness_from_argv(&["echo".into(), "strategy".into()]),
+            None
+        );
+        assert_eq!(
+            identify_harness_from_argv(&["omp".into(), "-p".into(), "hi".into()]),
+            Some("pi".into())
+        );
+        assert_eq!(
+            identify_harness_from_argv(&["agy".into(), "run".into()]),
+            Some("antigravity".into())
+        );
+
+        // P1-3: unterminated OSC is ignored; terminated 9;4;0 and 9;4;4;50 extract cleanly
+        assert_eq!(
+            extract_osc_from_chunk("\x1b]0;truncated title"),
+            (None, None)
+        );
+        assert_eq!(
+            extract_osc_from_chunk("\x1b]9;4;0\x07"),
+            (None, Some("0".into()))
+        );
+        assert_eq!(
+            extract_osc_from_chunk("\x1b]9;4;4;50\x1b\\"),
+            (None, Some("4;50".into()))
+        );
+
+        // P1-3: ISO-2022, DCS/APC/PM/SOS, and ESC before UTF-8 never drop characters
+        let complex = "\x1b(Bhello \x1bPignored dcs\x1b\\\x1b_ignored apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\x1b⠋ world\r\n";
+        assert_eq!(strip_ansi_escapes(complex), "hello ⠋ world\r\n");
+
+        // P1-2: 3 rapid chunks within <120ms do NOT falsely trigger Working -> Done
+        let reg = HarnessManifestRegistry::with_builtins();
+        let mut arb = HarnessLifecycleArbiter::new("codex", &reg);
+        let _ = arb.evaluate(&DetectionInput {
+            screen_text: "Working (1s) esc to interrupt".into(),
+            now_ms: Some(1_000),
+            ..Default::default()
+        });
+        assert_eq!(arb.state(), AgentLifecycleState::Working);
+        for t in [1_001, 1_002, 1_003] {
+            let d = arb.evaluate(&DetectionInput {
+                screen_text: "plain chunk".into(),
+                now_ms: Some(t),
+                ..Default::default()
+            });
+            assert_eq!(d.state, AgentLifecycleState::Working);
+        }
+
+        // P1-4: OSC 9;4;4 paused triggers Blocked; explicit visible_idle supersedes stale OSC working
+        let paused = arb.evaluate(&DetectionInput {
+            screen_text: "paused".into(),
+            osc_progress: Some("4;50".into()),
+            now_ms: Some(2_000),
+            ..Default::default()
+        });
+        assert_eq!(paused.state, AgentLifecycleState::Blocked);
+
+        let mut claude_arb = HarnessLifecycleArbiter::new("claude", &reg);
+        let _ = claude_arb.evaluate(&DetectionInput {
+            screen_text: "streaming...".into(),
+            osc_title: Some("⠋ Working".into()),
+            now_ms: Some(3_000),
+            ..Default::default()
+        });
+        assert_eq!(claude_arb.state(), AgentLifecycleState::Working);
+        let settled = claude_arb.evaluate(&DetectionInput {
+            screen_text: "Done.\n❯ \nstatus bar line 1\nstatus bar line 2\nstatus bar line 3"
+                .into(),
+            osc_title: Some("⠋ Working".into()),
+            now_ms: Some(3_100),
+            ..Default::default()
+        });
+        assert_eq!(settled.state, AgentLifecycleState::Done);
     }
 }

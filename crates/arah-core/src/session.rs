@@ -14,7 +14,11 @@ use arah_tape::sha256_hex;
 use arah_types::{ArahError, Result, ToolCallRequest};
 
 pub const HEADER_SLOT_BYTES: usize = 256;
-pub const DEFAULT_BLOB_SPILL_BYTES: usize = 32 * 1024;
+pub const DEFAULT_BLOB_SPILL_BYTES: usize = 128 * 1024;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {
@@ -57,6 +61,10 @@ pub struct ChatMessage {
     /// Optional cryptographic thinking signature (Anthropic extended thinking).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<String>,
+    /// Marks transient per-turn harness injections (`[harness]` resource meter, dynamic digest)
+    /// that must sit AFTER prompt-cache breakpoints so persistent prefixes stay 100% KV-cached.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
 }
 
 impl ChatMessage {
@@ -70,7 +78,14 @@ impl ChatMessage {
             tool_name: None,
             reasoning_content: None,
             thinking_signature: None,
+            ephemeral: false,
         }
+    }
+
+    pub fn ephemeral_user(content: impl Into<String>) -> Self {
+        let mut msg = Self::simple("user", content);
+        msg.ephemeral = true;
+        msg
     }
 }
 
@@ -602,6 +617,7 @@ impl SessionStore {
                     tool_name,
                     reasoning_content,
                     thinking_signature,
+                    ephemeral: false,
                 });
                 // In budgeted model projections (`!hydrate_blobs`), stop walking older ancestors
                 // at a persisted compaction checkpoint so `/compact` and model-initiated compactions
@@ -620,6 +636,30 @@ impl SessionStore {
             cur = entry.parent_id.clone();
         }
         chain.reverse();
+        if !hydrate_blobs {
+            // Defense-in-depth: strip any orphaned `role == "tool"` messages lacking a matching
+            // preceding `assistant(tool_calls)` in the projected window (e.g., if a legacy or
+            // crash-interrupted session persisted a compaction checkpoint mid-turn).
+            let mut seen_call_ids = std::collections::HashSet::new();
+            let mut sanitized = Vec::with_capacity(chain.len());
+            for m in chain {
+                if m.role == "assistant" {
+                    for tc in &m.tool_calls {
+                        seen_call_ids.insert(tc.call_id.clone());
+                    }
+                    sanitized.push(m);
+                } else if m.role == "tool" {
+                    if let Some(cid) = &m.tool_call_id
+                        && seen_call_ids.contains(cid)
+                    {
+                        sanitized.push(m);
+                    }
+                } else {
+                    sanitized.push(m);
+                }
+            }
+            return Ok(sanitized);
+        }
         Ok(chain)
     }
 }

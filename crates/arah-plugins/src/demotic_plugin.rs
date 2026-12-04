@@ -13,6 +13,7 @@
 //!   expanded 20-symbol anti-duplication scanner (`demotic_adoption_audit`)
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use arah_config::Config;
 use arah_core::{GuardVerdict, ToolSpec, TtsrRuleSpec, TtsrSeverity};
@@ -204,7 +206,7 @@ elif isinstance(_cfg.get("candidates"), dict):
     for _ck, _cv in _cfg["candidates"].items():
         if isinstance(_cv, str):
             try:
-                _existing_cands[str(_ck)] = _dm_tb.workspace.get(_cv)
+                _existing_cands[str(_ck)] = _dm_resolve_pose_ref(_cv)
             except KeyError:
                 _existing_cands[str(_ck)] = _cv
         else:
@@ -227,7 +229,11 @@ _bundle = dm_oracles.run_domain_oracle(
 if _inp.get("_cache_bundle_key"):
     if "_dm_pce_oracles" not in globals():
         _dm_pce_oracles = {}
-    _dm_pce_oracles[str(_inp["_cache_bundle_key"])] = _bundle
+    _ckey = str(_inp["_cache_bundle_key"])
+    _dm_pce_oracles.pop(_ckey, None)
+    _dm_pce_oracles[_ckey] = _bundle
+    while len(_dm_pce_oracles) > 16:
+        _dm_pce_oracles.pop(next(iter(_dm_pce_oracles)))
 
 _out = sanitize_json_value({
     "oracle_id": _oid,
@@ -390,6 +396,11 @@ elif _mode == "screen_combinations":
         str(org): encode_cell_sentence(expr, cell_type=f"healthy_{org}", tissue=str(org))
         for org, expr in _params["healthy_vital_expression_tpm"].items()
     }
+    _top_ppi = _params.get("ppi_neighbors")
+    def _norm_ppi(raw):
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): tuple(str(x) for x in (v or ())) for k, v in raw.items()}
     _specs = [
         PerturbationSpec(
             name=str(p["name"]),
@@ -399,6 +410,9 @@ elif _mode == "screen_combinations":
             edit_mode=str(p.get("edit_mode", "inhibition")),
             dose_uM=float(p["dose_uM"]) if p.get("dose_uM") is not None else None,
             duration_h=float(p.get("duration_h", 24.0)),
+            ppi_neighbors=_norm_ppi(
+                p.get("ppi_neighbors") if p.get("ppi_neighbors") is not None else _top_ppi
+            ),
         )
         for p in (_params.get("candidate_perturbations") or [])
     ]
@@ -826,15 +840,19 @@ impl Plugin for DemoticPlugin {
         )
         .unwrap_or_else(default_python_executable);
 
-        let worker = svc
-            .workers
-            .get_or_spawn("demotic", Some(&dm_py), BTreeMap::new())
-            .await?;
+        let mut dm_env = BTreeMap::new();
+        dm_env.insert("ARAH_ACTOR_ROLE".to_string(), "demotic".to_string());
+        let worker = Arc::new(WorkerKernel::new(
+            "demotic_private",
+            &dm_py,
+            &svc.workspace,
+            dm_env,
+        )?);
         let preflight_completed = Arc::new(AtomicBool::new(false));
         let minted_figure_verified = Arc::new(AtomicBool::new(false));
         let handle = Arc::new(DemoticServiceHandle {
             python_executable: dm_py,
-            worker,
+            worker: Arc::clone(&worker),
             preflight_completed: Arc::clone(&preflight_completed),
             minted_figure_verified,
         });
@@ -1235,6 +1253,8 @@ sanitize_json_value({
                             ));
                         }
 
+                        let batch_nonce = Uuid::new_v4().simple().to_string();
+                        let short_nonce = &batch_nonce[..12];
                         let mut nodes = Vec::new();
                         let mut slots = Vec::new();
                         let mut specs: BTreeMap<String, Value> = BTreeMap::new();
@@ -1246,7 +1266,7 @@ sanitize_json_value({
                                     ArahError::Runtime("oracle entry missing 'oracle_id'".into())
                                 })?;
                             let nid = format!("oracle_{idx}_{oid}");
-                            let sid = format!("slot_{idx}_{oid}");
+                            let sid = format!("slot_{idx}_{oid}_{short_nonce}");
                             specs.insert(nid.clone(), item.clone());
                             slots.push(TapeSlot {
                                 slot_id: sid.clone(),
@@ -1270,7 +1290,7 @@ sanitize_json_value({
                         }
 
                         let ir = TapeGraphIR {
-                            graph_id: format!("demotic_batch_{}", nodes.len()),
+                            graph_id: format!("demotic_batch_{}_{short_nonce}", nodes.len()),
                             chains: vec![ChainSpec {
                                 chain_id: "demotic.oracle".into(),
                                 variance: Variance::Contravariant,
@@ -1287,6 +1307,7 @@ sanitize_json_value({
                         struct BatchOracleRunner {
                             h: Arc<DemoticServiceHandle>,
                             specs: BTreeMap<String, Value>,
+                            batch_nonce: String,
                         }
                         #[async_trait]
                         impl TapeNodeRunner for BatchOracleRunner {
@@ -1316,9 +1337,35 @@ sanitize_json_value({
                                 }
                                 Ok(out)
                             }
+
+                            fn node_cache_salt(&self, node: &NodeSpec) -> Option<Value> {
+                                let spec = self.specs.get(&node.node_id)?;
+                                let pose_file_digest = spec
+                                    .get("pose_path")
+                                    .and_then(Value::as_str)
+                                    .and_then(|pp| fs::read(pp).ok())
+                                    .map(|bytes| json!(arah_tape::sha256_hex(&bytes)))
+                                    .unwrap_or(Value::Null);
+                                Some(json!({
+                                    "oracle_id": spec.get("oracle_id").cloned().unwrap_or(Value::Null),
+                                    "config": spec.get("config").cloned().unwrap_or(Value::Null),
+                                    "pose_id": spec.get("pose_id").cloned().unwrap_or(Value::Null),
+                                    "pose_path": spec.get("pose_path").cloned().unwrap_or(Value::Null),
+                                    "pose_file_digest": pose_file_digest,
+                                    "candidate_pose_ids": spec.get("candidate_pose_ids").cloned().unwrap_or(Value::Null),
+                                    "sealed_holdout": spec.get("sealed_holdout").cloned().unwrap_or(Value::Null),
+                                    "seed": spec.get("seed").cloned().unwrap_or(Value::Null),
+                                    "budget_limit": spec.get("budget_limit").cloned().unwrap_or(Value::Null),
+                                    "batch_nonce": self.batch_nonce,
+                                }))
+                            }
                         }
 
-                        let runner = Arc::new(BatchOracleRunner { h, specs });
+                        let runner = Arc::new(BatchOracleRunner {
+                            h,
+                            specs,
+                            batch_nonce,
+                        });
                         let report = executor.execute(&ir, runner, None).await?;
                         Ok(serde_json::to_value(report)?)
                     })
@@ -1670,6 +1717,7 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                             "top_k": { "type": "integer" },
                             "candidate_perturbations": { "type": "array", "items": { "type": "object" } },
                             "include_pairwise_combinations": { "type": "boolean" },
+                            "ppi_neighbors": { "type": "object" },
                             "model_id": { "type": "string" }
                         }
                     }),
@@ -1684,7 +1732,8 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                             .get("mode")
                             .and_then(Value::as_str)
                             .unwrap_or("codesign")
-                            .to_string();
+                            .trim()
+                            .to_ascii_lowercase();
                         let payload = serde_json::to_string(&args)?;
                         let code = format!(
                             "import json\n_inp = json.loads({payload:?})\n{PY_VIRTUAL_CELL_CODESIGN}"
@@ -1958,19 +2007,22 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                     let tape = Arc::clone(&tape);
                     let ws = ws.clone();
                     Box::pin(async move {
-                        let inferred_mode = args.get("mode").and_then(Value::as_str).unwrap_or_else(
-                            || {
+                        let inferred_mode = args
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
                                 if args.get("sidecar_path").is_some() && args.get("data").is_none()
                                 {
-                                    "verify"
+                                    "verify".to_string()
                                 } else {
-                                    "mint"
+                                    "mint".to_string()
                                 }
-                            },
-                        );
+                            });
                         let mut enriched = args.clone();
                         if let Some(obj) = enriched.as_object_mut() {
-                            obj.insert("mode".into(), json!(inferred_mode));
+                            obj.insert("mode".into(), json!(inferred_mode.as_str()));
                             if inferred_mode == "mint" {
                                 let raw_out = obj
                                     .get("output_dir")
@@ -2118,6 +2170,7 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                 Arc::new(move |req| {
                     let is_done = done.load(Ordering::SeqCst);
                     let is_dm_call = req.name == "demotic_call";
+                    let is_rerank = req.name == "demotic_rerank_multimodel";
                     let target = req
                         .arguments
                         .get("tool_name")
@@ -2126,11 +2179,17 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                         .to_string();
                     Box::pin(async move {
                         if !is_done
-                            && is_dm_call
-                            && EXPENSIVE_DEMOTIC_TOOLS.contains(&target.as_str())
+                            && (is_rerank
+                                || (is_dm_call
+                                    && EXPENSIVE_DEMOTIC_TOOLS.contains(&target.as_str())))
                         {
+                            let blocked_name = if is_rerank {
+                                "demotic_rerank_multimodel"
+                            } else {
+                                target.as_str()
+                            };
                             return Ok(GuardVerdict::Block(format!(
-                                "Demotic preflight gate: run `demotic_openbox_brief` (`openbox_autopilot_brief`), `proof_carrying_audit`, or `plan_design_campaign` before expensive compute tool '{target}'."
+                                "Demotic preflight gate: run `demotic_openbox_brief` (`openbox_autopilot_brief`), `proof_carrying_audit`, or `plan_design_campaign` before expensive compute tool '{blocked_name}'."
                             )));
                         }
                         Ok(GuardVerdict::Allow)
@@ -2269,10 +2328,12 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
 
         ctx.provide("demotic.service", handle)?;
 
+        let worker_clean = Arc::clone(&worker);
         let pipe_clean = Arc::clone(&svc.pipeline);
         let vfs_clean = Arc::clone(&svc.vfs);
         let ttsr_clean = Arc::clone(&svc.ttsr);
         ctx.on_dispose(Arc::new(move || {
+            let worker_clean = Arc::clone(&worker_clean);
             let pipe_clean = Arc::clone(&pipe_clean);
             let vfs_clean = Arc::clone(&vfs_clean);
             let ttsr_clean = Arc::clone(&ttsr_clean);
@@ -2282,6 +2343,7 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                 if let Ok(mut t) = ttsr_clean.write() {
                     t.unregister_owner("demotic");
                 }
+                worker_clean.shutdown().await?;
                 Ok(())
             })
         }))?;
@@ -2343,28 +2405,73 @@ pub(crate) fn resolve_workspace_output_path(workspace: &Path, raw: &str) -> Resu
     if trimmed.is_empty() {
         return Err(ArahError::Runtime("output path must be non-empty".into()));
     }
-    let p = Path::new(trimmed);
-    if p.is_absolute() {
-        return Ok(p.to_path_buf());
-    }
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut rel = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::Normal(seg) => rel.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !rel.pop() {
-                    return Err(ArahError::Security(format!(
-                        "relative path escape denied: '{trimmed}' escapes workspace '{}'",
-                        ws_canon.display()
-                    )));
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        let mut norm = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(pref) => norm.push(pref.as_os_str()),
+                Component::RootDir => norm.push(comp.as_os_str()),
+                Component::Normal(seg) => norm.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    norm.pop();
                 }
             }
-            Component::RootDir | Component::Prefix(_) => {}
+        }
+        norm
+    } else {
+        let mut rel = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => rel.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !rel.pop() {
+                        return Err(ArahError::Security(format!(
+                            "relative path escape denied: '{trimmed}' escapes workspace '{}'",
+                            ws_canon.display()
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        ws_canon.join(rel)
+    };
+
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
         }
     }
-    Ok(ws_canon.join(rel))
+    let canon_ancestor = fs::canonicalize(existing).map_err(|e| {
+        ArahError::Security(format!(
+            "output path '{trimmed}' ancestor '{}' could not be canonicalized: {e}",
+            existing.display()
+        ))
+    })?;
+    let mut resolved = canon_ancestor;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if !resolved.starts_with(&ws_canon) {
+        return Err(ArahError::Security(format!(
+            "workspace path escape denied: '{trimmed}' resolves to '{}' outside workspace '{}'",
+            resolved.display(),
+            ws_canon.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn format_demotic_worker_error(

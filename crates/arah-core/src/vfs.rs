@@ -19,6 +19,7 @@ pub struct InternalVFS {
     workspace_root: PathBuf,
     tape: Arc<RwLock<TapeStore>>,
     sessions: Arc<RwLock<BTreeMap<String, Arc<RwLock<SessionStore>>>>>,
+    active_session_id: RwLock<Option<String>>,
     plugin_schemes: Arc<RwLock<BTreeMap<String, SchemeHandler>>>,
 }
 
@@ -30,25 +31,33 @@ impl InternalVFS {
             workspace_root: canon,
             tape,
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
+            active_session_id: RwLock::new(None),
             plugin_schemes: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
     pub fn attach_session(&self, session: Arc<RwLock<SessionStore>>) {
         let maybe_sid = session.read().ok().map(|g| g.session_id().to_string());
-        if let Some(sid) = maybe_sid
-            && let Ok(mut map) = self.sessions.write()
-        {
-            map.insert(sid, session);
+        if let Some(sid) = maybe_sid {
+            if let Ok(mut map) = self.sessions.write() {
+                map.insert(sid.clone(), session);
+            }
+            if let Ok(mut active) = self.active_session_id.write() {
+                *active = Some(sid);
+            }
         }
     }
 
     /// Returns the most recently attached active `SessionStore`, if any.
     pub fn primary_session(&self) -> Option<Arc<RwLock<SessionStore>>> {
-        self.sessions
-            .read()
-            .ok()
-            .and_then(|m| m.values().last().cloned())
+        let active_id = self.active_session_id.read().ok().and_then(|g| g.clone());
+        let map = self.sessions.read().ok()?;
+        if let Some(id) = active_id
+            && let Some(sess) = map.get(&id)
+        {
+            return Some(Arc::clone(sess));
+        }
+        map.values().last().cloned()
     }
 
     /// Registers a dynamic plugin URI scheme (e.g. `arah://`, `demotic://`, `metrics://`).

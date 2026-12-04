@@ -9,7 +9,8 @@ pub mod web_ui;
 
 pub use client::RemoteClient;
 pub use daemon::{
-    DaemonState, EchoRpcHandler, RpcHandler, RunningDaemon, is_private_ip, start_daemon,
+    DaemonSecurityPolicy, DaemonState, EchoRpcHandler, RpcHandler, RpcOrigin, RunningDaemon,
+    is_private_ip, start_daemon,
 };
 pub use e2ee::{
     ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeReceiver, E2eeRole, E2eeSender,

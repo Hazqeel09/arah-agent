@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use arah_types::{ArahError, Result};
 
@@ -26,6 +26,14 @@ use crate::harness_detect::{
 pub const MAX_OUTPUT_LINES: usize = 2000;
 /// Maximum byte length of a single buffered output line.
 const MAX_SINGLE_LINE_BYTES: usize = 8192;
+/// Maximum number of stopped agent records retained in memory.
+const MAX_RETAINED_STOPPED_AGENTS: usize = 128;
+/// Maximum number of output lines retained after an agent is stopped.
+const STOPPED_OUTPUT_TAIL_LINES: usize = 100;
+/// Maximum trailing incomplete ANSI/OSC escape carryover bytes per stream.
+const MAX_ESC_CARRY_BYTES: usize = 512;
+/// Quiet-settle window when Phase 1 woke only on output without a lifecycle state change.
+const QUIET_SETTLE_MS: u64 = 250;
 /// Default Phase-1 activity/ack timeout for `prompt_agent(..., wait=true)` in milliseconds.
 pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 5_000;
 /// Default total wait timeout in milliseconds.
@@ -169,6 +177,14 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
             "invalid agent name '{name}': only [a-z0-9_-] allowed"
         )));
     }
+    if let Some(rest) = name.strip_prefix("ag_")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ArahError::Orchestration(format!(
+            "invalid agent name '{name}': names matching ^ag_[0-9]+$ are reserved for opaque agent IDs"
+        )));
+    }
     Ok(())
 }
 
@@ -238,6 +254,12 @@ struct AgentWatchSnapshot {
     stopped: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSource {
+    Stdout,
+    Stderr,
+}
+
 struct ManagedAgentRecord {
     order_seq: u64,
     id: String,
@@ -252,7 +274,10 @@ struct ManagedAgentRecord {
     stopped: bool,
     exit_code: Option<i32>,
     output_lines: VecDeque<String>,
-    partial_line: String,
+    stdout_partial: String,
+    stdout_pending_cr: bool,
+    stderr_partial: String,
+    stderr_pending_cr: bool,
     output_seq: u64,
     osc_title: Option<String>,
     osc_progress: Option<String>,
@@ -260,9 +285,10 @@ struct ManagedAgentRecord {
     created_ms: u64,
     updated_ms: u64,
     watch_tx: watch::Sender<AgentWatchSnapshot>,
+    prompt_lock: Arc<AsyncMutex<()>>,
     stdin: Option<Arc<AsyncMutex<ChildStdin>>>,
     child_handle: Option<Arc<AsyncMutex<Option<Child>>>>,
-    reader_tasks: Vec<JoinHandle<()>>,
+    reader_tasks: Vec<AbortHandle>,
 }
 
 impl ManagedAgentRecord {
@@ -302,7 +328,9 @@ impl ManagedAgentRecord {
     }
 
     fn notify_watch(&self) {
-        let _ = self.watch_tx.send(self.watch_snapshot());
+        // `send_replace` updates the stored snapshot even when zero receivers are currently subscribed,
+        // preventing late `agent.wait` callers from seeing a stale pre-transition state.
+        let _ = self.watch_tx.send_replace(self.watch_snapshot());
     }
 
     fn recent_lines(&self, limit: usize) -> Vec<String> {
@@ -310,18 +338,27 @@ impl ManagedAgentRecord {
         if cap == 0 {
             return Vec::new();
         }
-        let has_partial = !self.partial_line.is_empty();
-        let total = self.output_lines.len() + usize::from(has_partial);
+        let has_stdout = !self.stdout_partial.is_empty();
+        let has_stderr = !self.stderr_partial.is_empty();
+        let total = self.output_lines.len() + usize::from(has_stdout) + usize::from(has_stderr);
         let skip = total.saturating_sub(cap);
 
         let mut out = Vec::with_capacity(total.min(cap));
-        if skip < self.output_lines.len() {
-            for line in self.output_lines.iter().skip(skip) {
+        let mut idx = 0usize;
+        for line in &self.output_lines {
+            if idx >= skip && out.len() < cap {
                 out.push(line.clone());
             }
+            idx += 1;
         }
-        if has_partial && out.len() < cap {
-            out.push(self.partial_line.clone());
+        if has_stdout {
+            if idx >= skip && out.len() < cap {
+                out.push(self.stdout_partial.clone());
+            }
+            idx += 1;
+        }
+        if has_stderr && idx >= skip && out.len() < cap {
+            out.push(self.stderr_partial.clone());
         }
         out
     }
@@ -339,28 +376,99 @@ impl ManagedAgentRecord {
         }
     }
 
-    fn ingest_chunk(&mut self, raw_chunk: &str) {
+    fn ingest_chunk_for(&mut self, stream: StreamSource, raw_chunk: &str) {
         let (title, prog) = extract_osc_from_chunk(raw_chunk);
         if let Some(t) = title {
-            self.osc_title = Some(t);
+            self.osc_title = if t.is_empty() { None } else { Some(t) };
         }
         if let Some(p) = prog {
-            self.osc_progress = Some(p);
+            if p == "0" || p.starts_with("0;") {
+                self.osc_progress = None;
+            } else {
+                self.osc_progress = Some(p);
+            }
         }
         let cleaned = strip_ansi_escapes(raw_chunk);
+        let (partial, pending_cr) = match stream {
+            StreamSource::Stdout => (&mut self.stdout_partial, &mut self.stdout_pending_cr),
+            StreamSource::Stderr => (&mut self.stderr_partial, &mut self.stderr_pending_cr),
+        };
         for ch in cleaned.chars() {
-            if ch == '\n' {
-                let line = std::mem::take(&mut self.partial_line);
+            if ch == '\r' {
+                *pending_cr = true;
+            } else if ch == '\n' {
+                *pending_cr = false;
+                let line = std::mem::take(partial);
                 if self.output_lines.len() >= MAX_OUTPUT_LINES {
                     self.output_lines.pop_front();
                 }
                 self.output_lines.push_back(line);
-            } else if self.partial_line.len() < MAX_SINGLE_LINE_BYTES {
-                self.partial_line.push(ch);
+            } else {
+                if *pending_cr {
+                    partial.clear();
+                    *pending_cr = false;
+                }
+                if partial.len() + ch.len_utf8() <= MAX_SINGLE_LINE_BYTES {
+                    partial.push(ch);
+                }
             }
         }
         self.output_seq = self.output_seq.saturating_add(1);
         self.updated_ms = now_ms();
+    }
+
+    fn flush_partial(&mut self, stream: StreamSource) -> bool {
+        let (partial, pending_cr) = match stream {
+            StreamSource::Stdout => (&mut self.stdout_partial, &mut self.stdout_pending_cr),
+            StreamSource::Stderr => (&mut self.stderr_partial, &mut self.stderr_pending_cr),
+        };
+        *pending_cr = false;
+        if partial.is_empty() {
+            return false;
+        }
+        let line = std::mem::take(partial);
+        if self.output_lines.len() >= MAX_OUTPUT_LINES {
+            self.output_lines.pop_front();
+        }
+        self.output_lines.push_back(line);
+        self.output_seq = self.output_seq.saturating_add(1);
+        self.updated_ms = now_ms();
+        true
+    }
+
+    fn evaluate_and_transition(
+        &mut self,
+        reg: &HarnessManifestRegistry,
+        reason: &str,
+    ) -> Option<AgentStateTransition> {
+        let input = self.build_detection_input();
+        let dec = self.arbiter.evaluate_with_registry(&input, reg);
+        if dec.frozen_by_rule.is_none()
+            && dec.source == DetectionSource::ScreenManifest
+            && dec.winning_rule_id.is_some()
+            && matches!(
+                dec.state,
+                AgentLifecycleState::Idle | AgentLifecycleState::Done
+            )
+        {
+            self.osc_title = None;
+            self.osc_progress = None;
+        }
+        self.notify_watch();
+        if dec.changed {
+            Some(self.make_transition(dec.previous_state, reason))
+        } else {
+            None
+        }
+    }
+
+    fn compact_for_stopped(&mut self) {
+        let _ = self.flush_partial(StreamSource::Stdout);
+        let _ = self.flush_partial(StreamSource::Stderr);
+        while self.output_lines.len() > STOPPED_OUTPUT_TAIL_LINES {
+            self.output_lines.pop_front();
+        }
+        self.output_lines.shrink_to_fit();
     }
 
     fn make_transition(
@@ -387,12 +495,49 @@ impl ManagedAgentRecord {
 }
 
 struct SupervisorInner {
-    registry: HarnessManifestRegistry,
+    registry: Arc<HarnessManifestRegistry>,
     socket_path: Option<PathBuf>,
     agents: BTreeMap<String, ManagedAgentRecord>,
     /// Active (non-stopped) agent name -> opaque ID (`ag_N`).
     active_names: BTreeMap<String, String>,
     listener: Option<TransitionListener>,
+}
+
+impl SupervisorInner {
+    fn prune_stopped_agents(&mut self) {
+        let stopped_count = self.agents.values().filter(|r| r.stopped).count();
+        if stopped_count <= MAX_RETAINED_STOPPED_AGENTS {
+            return;
+        }
+        let excess = stopped_count - MAX_RETAINED_STOPPED_AGENTS;
+        let mut stopped_ids: Vec<(u64, String)> = self
+            .agents
+            .values()
+            .filter(|r| r.stopped)
+            .map(|r| (r.order_seq, r.id.clone()))
+            .collect();
+        stopped_ids.sort_by_key(|(seq, _)| *seq);
+        for (_, id) in stopped_ids.into_iter().take(excess) {
+            self.agents.remove(&id);
+        }
+    }
+}
+
+impl Drop for SupervisorInner {
+    fn drop(&mut self) {
+        for rec in self.agents.values_mut() {
+            for h in rec.reader_tasks.drain(..) {
+                h.abort();
+            }
+            rec.stdin.take();
+            if let Some(child_mu) = rec.child_handle.take()
+                && let Ok(mut child_guard) = child_mu.try_lock()
+                && let Some(mut child) = child_guard.take()
+            {
+                let _ = child.start_kill();
+            }
+        }
+    }
 }
 
 /// Thread-safe, async persistent multi-harness session supervisor.
@@ -418,7 +563,7 @@ impl ManagedAgentSupervisor {
         Self {
             next_id: AtomicU64::new(1),
             inner: Arc::new(StdMutex::new(SupervisorInner {
-                registry,
+                registry: Arc::new(registry),
                 socket_path: None,
                 agents: BTreeMap::new(),
                 active_names: BTreeMap::new(),
@@ -426,6 +571,18 @@ impl ManagedAgentSupervisor {
             })),
             transitions_tx,
         }
+    }
+
+    /// Returns the number of active (non-stopped and running) managed agents.
+    pub fn active_agent_count(&self) -> usize {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        guard
+            .agents
+            .values()
+            .filter(|r| !r.stopped && r.running)
+            .count()
     }
 
     /// Configures the daemon Unix socket path injected as `ARAH_SOCKET_PATH` into spawned agents.
@@ -450,20 +607,29 @@ impl ManagedAgentSupervisor {
     /// Hot-reloads TOML harness detection manifests (from `dir` or configured override dir)
     /// and updates every tracked managed agent's compiled manifest immediately.
     pub async fn reload_manifests(&self, dir: Option<&Path>) -> Result<ManifestReloadReport> {
+        let target_dir = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
+            match dir {
+                Some(d) => Some(d.to_path_buf()),
+                None => guard.registry.override_dir().map(Path::to_path_buf),
+            }
+        };
+
+        let mut fresh = HarnessManifestRegistry::with_builtins();
+        fresh.set_override_dir(target_dir);
+        let report = fresh.reload();
+        let fresh_arc = Arc::new(fresh);
+
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
-        let report = match dir {
-            Some(d) => {
-                guard.registry.set_override_dir(Some(d.to_path_buf()));
-                guard.registry.reload()
-            }
-            None => guard.registry.reload(),
-        };
-        let reg_snapshot = guard.registry.clone();
+        guard.registry = Arc::clone(&fresh_arc);
         for rec in guard.agents.values_mut() {
-            rec.arbiter.refresh_manifest(&reg_snapshot);
+            rec.arbiter.refresh_manifest(&fresh_arc);
         }
         Ok(report)
     }
@@ -528,8 +694,33 @@ impl ManagedAgentSupervisor {
             .filter(|s| !s.is_empty())
             .collect();
 
-        // Reserve active name + allocate monotonic ID + resolve manifest/socket under brief sync lock.
-        let (order_seq, id, canonical_kind, socket_path, arbiter) = {
+        // Clone registry Arc under brief lock and resolve harness kind + arbiter OUTSIDE the mutex.
+        let registry_arc = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
+            Arc::clone(&guard.registry)
+        };
+
+        let raw_kind = kind.into();
+        let canonical_kind = if (raw_kind.trim().is_empty()
+            || raw_kind.eq_ignore_ascii_case("auto"))
+            && !cmd_vec.is_empty()
+        {
+            identify_harness_from_argv_with_registry(&cmd_vec, &registry_arc)
+                .unwrap_or_else(|| "arah-agent".to_string())
+        } else if let Some(id_match) = registry_arc.resolve_id(&raw_kind) {
+            id_match.to_string()
+        } else if !raw_kind.trim().is_empty() {
+            raw_kind.trim().to_ascii_lowercase()
+        } else {
+            "arah-agent".to_string()
+        };
+        let mut arbiter = HarnessLifecycleArbiter::new(&canonical_kind, &registry_arc);
+
+        // Reserve active name + allocate monotonic ID under brief sync lock.
+        let (order_seq, id, socket_path) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -539,28 +730,15 @@ impl ManagedAgentSupervisor {
                     "agent_name_exists: active agent named '{name}' already exists"
                 )));
             }
+            if !Arc::ptr_eq(&guard.registry, &registry_arc) {
+                arbiter.refresh_manifest(&guard.registry);
+            }
             let order_seq = self.next_id.fetch_add(1, Ordering::Relaxed);
             let id = format!("ag_{order_seq}");
-            let raw_kind = kind.into();
-            let resolved_kind = if (raw_kind.trim().is_empty()
-                || raw_kind.eq_ignore_ascii_case("auto"))
-                && !cmd_vec.is_empty()
-            {
-                identify_harness_from_argv_with_registry(&cmd_vec, &guard.registry)
-                    .unwrap_or_else(|| "arah-agent".to_string())
-            } else if let Some(id_match) = guard.registry.resolve_id(&raw_kind) {
-                id_match.to_string()
-            } else if !raw_kind.trim().is_empty() {
-                raw_kind.trim().to_ascii_lowercase()
-            } else {
-                "arah-agent".to_string()
-            };
-
-            let arbiter = HarnessLifecycleArbiter::new(&resolved_kind, &guard.registry);
             let sock = guard.socket_path.clone();
             // Reserve name atomically before child spawn; rolled back on spawn error.
             guard.active_names.insert(name.clone(), id.clone());
-            (order_seq, id, resolved_kind, sock, arbiter)
+            (order_seq, id, sock)
         };
 
         // Build deterministic caller env injection map.
@@ -645,7 +823,10 @@ impl ManagedAgentSupervisor {
             stopped: false,
             exit_code: None,
             output_lines: VecDeque::new(),
-            partial_line: String::new(),
+            stdout_partial: String::new(),
+            stdout_pending_cr: false,
+            stderr_partial: String::new(),
+            stderr_pending_cr: false,
             output_seq: 0,
             osc_title: None,
             osc_progress: None,
@@ -653,6 +834,7 @@ impl ManagedAgentSupervisor {
             created_ms: now,
             updated_ms: now,
             watch_tx,
+            prompt_lock: Arc::new(AsyncMutex::new(())),
             stdin: stdin_arc,
             child_handle: child_arc.clone(),
             reader_tasks: Vec::new(),
@@ -670,30 +852,35 @@ impl ManagedAgentSupervisor {
             (info, tr, listener)
         };
 
-        // Spawn background stdout/stderr readers & exit reaper for live child processes.
+        // Spawn background stdout/stderr readers & exit reaper holding Weak<SupervisorInner>
+        // so dropping ManagedAgentSupervisor immediately breaks cycles and reaps child processes.
         if let Some(child_mu) = child_arc {
-            let mut tasks = Vec::new();
+            let mut abort_handles = Vec::with_capacity(3);
             let mut out_join: Option<JoinHandle<()>> = None;
             let mut err_join: Option<JoinHandle<()>> = None;
 
             if let Some(stdout) = stdout_pipe {
-                let inner_c = Arc::clone(&self.inner);
+                let inner_w = Arc::downgrade(&self.inner);
                 let tx_c = self.transitions_tx.clone();
                 let id_c = id.clone();
-                out_join = Some(tokio::spawn(async move {
-                    pump_stream(stdout, inner_c, tx_c, id_c).await;
-                }));
+                let handle = tokio::spawn(async move {
+                    pump_stream(stdout, StreamSource::Stdout, inner_w, tx_c, id_c).await;
+                });
+                abort_handles.push(handle.abort_handle());
+                out_join = Some(handle);
             }
             if let Some(stderr) = stderr_pipe {
-                let inner_c = Arc::clone(&self.inner);
+                let inner_w = Arc::downgrade(&self.inner);
                 let tx_c = self.transitions_tx.clone();
                 let id_c = id.clone();
-                err_join = Some(tokio::spawn(async move {
-                    pump_stream(stderr, inner_c, tx_c, id_c).await;
-                }));
+                let handle = tokio::spawn(async move {
+                    pump_stream(stderr, StreamSource::Stderr, inner_w, tx_c, id_c).await;
+                });
+                abort_handles.push(handle.abort_handle());
+                err_join = Some(handle);
             }
 
-            let inner_exit = Arc::clone(&self.inner);
+            let inner_exit = Arc::downgrade(&self.inner);
             let tx_exit = self.transitions_tx.clone();
             let id_exit = id.clone();
             let monitor = tokio::spawn(async move {
@@ -703,6 +890,14 @@ impl ManagedAgentSupervisor {
                 if let Some(h) = err_join {
                     let _ = h.await;
                 }
+                if inner_exit.strong_count() == 0 {
+                    if let Ok(mut child_guard) = child_mu.try_lock()
+                        && let Some(mut child) = child_guard.take()
+                    {
+                        let _ = child.start_kill();
+                    }
+                    return;
+                }
                 let exit_code = {
                     let mut child_guard = child_mu.lock().await;
                     if let Some(mut child) = child_guard.take() {
@@ -711,25 +906,32 @@ impl ManagedAgentSupervisor {
                         return;
                     }
                 };
+                let Some(inner_strong) = inner_exit.upgrade() else {
+                    return;
+                };
                 let (listener_opt, transition_opt) = {
-                    let Ok(mut guard) = inner_exit.lock() else {
+                    let Ok(mut guard) = inner_strong.lock() else {
                         return;
                     };
-                    let reg = guard.registry.clone();
+                    let reg = Arc::clone(&guard.registry);
                     let listener_opt = guard.listener.clone();
                     let tr = if let Some(rec) = guard.agents.get_mut(&id_exit) {
-                        rec.running = false;
-                        rec.exit_code = exit_code;
-                        rec.updated_ms = now_ms();
-                        let mut input = rec.build_detection_input();
-                        input.process_exited = true;
-                        input.exit_code = exit_code;
-                        let dec = rec.arbiter.evaluate_with_registry(&input, &reg);
-                        rec.notify_watch();
-                        if dec.changed {
-                            Some(rec.make_transition(dec.previous_state, "process_exited"))
-                        } else {
+                        if rec.stopped {
                             None
+                        } else {
+                            rec.running = false;
+                            rec.exit_code = exit_code;
+                            rec.updated_ms = now_ms();
+                            let mut input = rec.build_detection_input();
+                            input.process_exited = true;
+                            input.exit_code = exit_code;
+                            let dec = rec.arbiter.evaluate_with_registry(&input, &reg);
+                            rec.notify_watch();
+                            if dec.changed {
+                                Some(rec.make_transition(dec.previous_state, "process_exited"))
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None
@@ -743,12 +945,22 @@ impl ManagedAgentSupervisor {
                     let _ = tx_exit.send(ev);
                 }
             });
-            tasks.push(monitor);
+            abort_handles.push(monitor.abort_handle());
 
             if let Ok(mut guard) = self.inner.lock()
                 && let Some(rec) = guard.agents.get_mut(&id)
             {
-                rec.reader_tasks = tasks;
+                if rec.stopped {
+                    for h in abort_handles {
+                        h.abort();
+                    }
+                } else {
+                    rec.reader_tasks = abort_handles;
+                }
+            } else {
+                for h in abort_handles {
+                    h.abort();
+                }
             }
         }
 
@@ -802,6 +1014,12 @@ impl ManagedAgentSupervisor {
                 .agents
                 .get_mut(&id)
                 .ok_or_else(|| ArahError::Orchestration(format!("agent_not_found: '{id}'")))?;
+            if rec.stopped {
+                return Err(ArahError::Orchestration(format!(
+                    "agent_stopped: agent '{}' ({}) is stopped",
+                    rec.name, rec.id
+                )));
+            }
             let prev = rec.arbiter.state();
             let prev_seq = rec.arbiter.state_change_seq();
             let accepted = rec.arbiter.report_hook_state(seq, state, session_ref);
@@ -870,17 +1088,23 @@ impl ManagedAgentSupervisor {
 
     /// Runs a side-effect-free rule evaluation trace (`explain --json`) on `target`.
     pub async fn explain_agent(&self, target: &str) -> Result<HarnessExplainReport> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
-        let id = Self::resolve_id_locked(&guard, target)?;
-        let rec = guard
-            .agents
-            .get(&id)
-            .ok_or_else(|| ArahError::Orchestration(format!("agent_not_found: '{id}'")))?;
-        let input = rec.build_detection_input();
-        Ok(rec.arbiter.explain_with_registry(&input, &guard.registry))
+        let (arbiter, input, reg) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
+            let id = Self::resolve_id_locked(&guard, target)?;
+            let rec = guard
+                .agents
+                .get(&id)
+                .ok_or_else(|| ArahError::Orchestration(format!("agent_not_found: '{id}'")))?;
+            (
+                rec.arbiter.clone(),
+                rec.build_detection_input(),
+                Arc::clone(&guard.registry),
+            )
+        };
+        Ok(arbiter.explain_with_registry(&input, &reg))
     }
 
     /// Feeds a chunk of screen/terminal output directly into `target` and runs the arbiter.
@@ -891,21 +1115,20 @@ impl ManagedAgentSupervisor {
                 .lock()
                 .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
             let id = Self::resolve_id_locked(&guard, target)?;
-            let reg = guard.registry.clone();
+            let reg = Arc::clone(&guard.registry);
             let listener = guard.listener.clone();
             let rec = guard
                 .agents
                 .get_mut(&id)
                 .ok_or_else(|| ArahError::Orchestration(format!("agent_not_found: '{id}'")))?;
-            rec.ingest_chunk(chunk);
-            let input = rec.build_detection_input();
-            let dec = rec.arbiter.evaluate_with_registry(&input, &reg);
-            rec.notify_watch();
-            let tr = if dec.changed {
-                Some(rec.make_transition(dec.previous_state, "screen_output"))
-            } else {
-                None
-            };
+            if rec.stopped {
+                return Err(ArahError::Orchestration(format!(
+                    "agent_stopped: agent '{}' ({}) is stopped",
+                    rec.name, rec.id
+                )));
+            }
+            rec.ingest_chunk_for(StreamSource::Stdout, chunk);
+            let tr = rec.evaluate_and_transition(&reg, "screen_output");
             (rec.snapshot_info(), listener, tr)
         };
         if let Some(ev) = transition {
@@ -936,7 +1159,8 @@ impl ManagedAgentSupervisor {
         timeout_ms: Option<u64>,
         stall_timeout_ms: Option<u64>,
     ) -> Result<PromptAgentResult> {
-        let (agent_id, agent_name, pre_seq, pre_output_seq, mut watch_rx, stdin_opt) = {
+        // Acquire per-agent prompt lock first so concurrent prompts never interleave.
+        let (agent_id, prompt_lock) = {
             let guard = self
                 .inner
                 .lock()
@@ -946,6 +1170,27 @@ impl ManagedAgentSupervisor {
                 .agents
                 .get(&id)
                 .ok_or_else(|| ArahError::Orchestration(format!("agent_not_found: '{id}'")))?;
+            (rec.id.clone(), Arc::clone(&rec.prompt_lock))
+        };
+        let _prompt_guard = prompt_lock.lock().await;
+
+        let (
+            agent_name,
+            pre_seq,
+            pre_output_seq,
+            mut watch_rx,
+            stdin_opt,
+            cleared_listener,
+            cleared_tr,
+        ) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
+            let listener = guard.listener.clone();
+            let rec = guard.agents.get_mut(&agent_id).ok_or_else(|| {
+                ArahError::Orchestration(format!("agent_not_found: '{agent_id}'"))
+            })?;
 
             // Pre-flight guard: reject immediately BEFORE writing a single byte to stdin!
             if rec.arbiter.state() == AgentLifecycleState::Blocked {
@@ -960,15 +1205,31 @@ impl ManagedAgentSupervisor {
                     rec.name, rec.id
                 )));
             }
+
+            // Clear stale unseen `Done` before sending a fresh prompt so Phase 2 never settles on it.
+            let cleared_tr =
+                if rec.arbiter.state() == AgentLifecycleState::Done && rec.arbiter.mark_seen() {
+                    rec.updated_ms = now_ms();
+                    rec.notify_watch();
+                    Some(rec.make_transition(AgentLifecycleState::Done, "prompt_clear_done"))
+                } else {
+                    None
+                };
+
             (
-                rec.id.clone(),
                 rec.name.clone(),
                 rec.arbiter.state_change_seq(),
                 rec.output_seq,
                 rec.watch_tx.subscribe(),
                 rec.stdin.clone(),
+                listener,
+                cleared_tr,
             )
         };
+
+        if let Some(ev) = cleared_tr {
+            self.emit_transition(cleared_listener, ev);
+        }
 
         // Write prompt line to child stdin (newline-delimited) without holding supervisor mutex.
         if let Some(stdin_mu) = stdin_opt {
@@ -1047,15 +1308,34 @@ impl ManagedAgentSupervisor {
         }
 
         // Phase 2: await settled `Idle | Done | Blocked` (or process stop/exit) up to `deadline`.
+        // Guard against premature settle when Phase 1 woke only on `output_seq > pre_output_seq`
+        // with unchanged `Idle` state: require either a real state transition (`state_change_seq > pre_seq`
+        // entering Working/Blocked/Done) OR a short quiet-settle window after output stops.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let phase2 = tokio::time::timeout(remaining, async {
             loop {
                 let snap = *watch_rx.borrow();
-                if snap.state.is_settled() || snap.stopped || !snap.running {
+                if snap.stopped || !snap.running {
                     return;
                 }
-                if watch_rx.changed().await.is_err() {
-                    return;
+                if snap.state_change_seq > pre_seq {
+                    if snap.state.is_settled() {
+                        return;
+                    }
+                    if watch_rx.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+
+                // State has not transitioned yet (`state_change_seq == pre_seq`); wait through
+                // a quiet window after output stops so early echo lines before `Working` never
+                // prematurely satisfy Phase 2.
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let quiet = Duration::from_millis(QUIET_SETTLE_MS).min(rem);
+                match tokio::time::timeout(quiet, watch_rx.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return,
                 }
             }
         })
@@ -1167,6 +1447,7 @@ impl ManagedAgentSupervisor {
                     rec.arbiter
                         .force_state(AgentLifecycleState::Idle, DetectionSource::ProcessProbe);
                 }
+                rec.compact_for_stopped();
                 rec.notify_watch();
                 let tr = if was_active {
                     Some(rec.make_transition(prev, "stopped"))
@@ -1184,6 +1465,7 @@ impl ManagedAgentSupervisor {
             if guard.active_names.get(&name_to_release).map(String::as_str) == Some(id.as_str()) {
                 guard.active_names.remove(&name_to_release);
             }
+            guard.prune_stopped_agents();
             (
                 id,
                 child_handle,
@@ -1240,35 +1522,175 @@ impl ManagedAgentSupervisor {
     }
 }
 
+fn decode_utf8_with_carryover(carry: &mut Vec<u8>, incoming: &[u8]) -> String {
+    let mut combined = std::mem::take(carry);
+    combined.extend_from_slice(incoming);
+    let mut out = String::with_capacity(combined.len());
+    let mut pos = 0usize;
+
+    while pos < combined.len() {
+        match std::str::from_utf8(&combined[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pos = combined.len();
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0
+                    && let Ok(valid) = std::str::from_utf8(&combined[pos..pos + valid_len])
+                {
+                    out.push_str(valid);
+                }
+                pos += valid_len;
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pos += bad_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 tail (1..=3 bytes) carried to next chunk.
+                        let rem = &combined[pos..];
+                        if rem.len() <= 3 {
+                            carry.extend_from_slice(rem);
+                        } else {
+                            out.push_str(&String::from_utf8_lossy(rem));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_incomplete_escape_tail(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let seq_start = i;
+        if i + 1 >= bytes.len() {
+            return Some(seq_start);
+        }
+        match bytes[i + 1] {
+            b'[' => {
+                i += 2;
+                while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return (bytes.len() - seq_start <= MAX_ESC_CARRY_BYTES).then_some(seq_start);
+                }
+                if (0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+            }
+            b']' => {
+                i += 2;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return (bytes.len() - seq_start <= MAX_ESC_CARRY_BYTES).then_some(seq_start);
+                }
+            }
+            b'P' | b'_' | b'^' | b'X' => {
+                i += 2;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return (bytes.len() - seq_start <= MAX_ESC_CARRY_BYTES).then_some(seq_start);
+                }
+            }
+            b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
+                if i + 2 >= bytes.len() {
+                    return Some(seq_start);
+                }
+                if bytes[i + 2] < 0x80 {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+            }
+            b if b < 0x80 => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn split_trailing_incomplete_escape(esc_carry: &mut String, text: &str) -> String {
+    let mut combined = std::mem::take(esc_carry);
+    combined.push_str(text);
+    if let Some(split_at) = find_incomplete_escape_tail(&combined) {
+        esc_carry.push_str(&combined[split_at..]);
+        combined.truncate(split_at);
+    }
+    combined
+}
+
 async fn pump_stream<R: AsyncRead + Unpin>(
     mut reader: R,
-    inner: Arc<StdMutex<SupervisorInner>>,
+    stream: StreamSource,
+    inner: Weak<StdMutex<SupervisorInner>>,
     transitions_tx: broadcast::Sender<AgentStateTransition>,
     agent_id: String,
 ) {
     let mut buf = [0u8; 4096];
+    let mut utf8_carry: Vec<u8> = Vec::with_capacity(4);
+    let mut esc_carry = String::new();
+
     loop {
         let n = match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let decoded = decode_utf8_with_carryover(&mut utf8_carry, &buf[..n]);
+        let chunk = split_trailing_incomplete_escape(&mut esc_carry, &decoded);
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some(inner_strong) = inner.upgrade() else {
+            return;
+        };
         let (listener, transition) = {
-            let Ok(mut guard) = inner.lock() else {
+            let Ok(mut guard) = inner_strong.lock() else {
                 break;
             };
-            let reg = guard.registry.clone();
+            let reg = Arc::clone(&guard.registry);
             let listener = guard.listener.clone();
             let tr = if let Some(rec) = guard.agents.get_mut(&agent_id) {
-                rec.ingest_chunk(&chunk);
-                let input = rec.build_detection_input();
-                let dec = rec.arbiter.evaluate_with_registry(&input, &reg);
-                rec.notify_watch();
-                if dec.changed {
-                    Some(rec.make_transition(dec.previous_state, "screen_output"))
-                } else {
-                    None
+                if rec.stopped {
+                    break;
                 }
+                rec.ingest_chunk_for(stream, &chunk);
+                rec.evaluate_and_transition(&reg, "screen_output")
             } else {
                 break;
             };
@@ -1280,6 +1702,50 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             }
             let _ = transitions_tx.send(ev);
         }
+    }
+
+    // Flush any remaining UTF-8 / escape carryover and partial line on EOF.
+    let Some(inner_strong) = inner.upgrade() else {
+        return;
+    };
+    let mut trailing = std::mem::take(&mut esc_carry);
+    if !utf8_carry.is_empty() {
+        trailing.push_str(&String::from_utf8_lossy(&utf8_carry));
+    }
+    let (listener, transition) = {
+        let Ok(mut guard) = inner_strong.lock() else {
+            return;
+        };
+        let reg = Arc::clone(&guard.registry);
+        let listener = guard.listener.clone();
+        let tr = if let Some(rec) = guard.agents.get_mut(&agent_id) {
+            if rec.stopped {
+                None
+            } else {
+                let mut touched = false;
+                if !trailing.is_empty() {
+                    rec.ingest_chunk_for(stream, &trailing);
+                    touched = true;
+                }
+                if rec.flush_partial(stream) {
+                    touched = true;
+                }
+                if touched {
+                    rec.evaluate_and_transition(&reg, "screen_eof")
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        (listener, tr)
+    };
+    if let Some(ev) = transition {
+        if let Some(cb) = listener {
+            cb(ev.clone());
+        }
+        let _ = transitions_tx.send(ev);
     }
 }
 
@@ -1321,6 +1787,10 @@ mod tests {
         assert!(validate_agent_name("1worker").is_err());
         assert!(validate_agent_name("BadCase").is_err());
         assert!(validate_agent_name("a".repeat(33).as_str()).is_err());
+        // Reserved opaque ID namespace rejected
+        assert!(validate_agent_name("ag_1").is_err());
+        assert!(validate_agent_name("ag_42").is_err());
+        assert!(validate_agent_name("ag_worker").is_ok());
     }
 
     #[tokio::test]
@@ -1480,6 +1950,113 @@ mod tests {
             .await
             .unwrap_err();
         assert!(stall_err.to_string().contains("agent_prompt_stalled"));
+
+        sup.stop_all().await;
+    }
+
+    #[test]
+    fn iter2_utf8_and_osc_carryover_and_cr_reset_helpers_work() {
+        // 3-byte spinner `⠋` (E2 A0 8B) split across reads
+        let mut utf8_carry = Vec::new();
+        let p1 = decode_utf8_with_carryover(&mut utf8_carry, &[b'a', 0xE2, 0xA0]);
+        assert_eq!(p1, "a");
+        assert_eq!(utf8_carry, vec![0xE2, 0xA0]);
+        let p2 = decode_utf8_with_carryover(&mut utf8_carry, &[0x8B, b'b']);
+        assert_eq!(p2, "⠋b");
+        assert!(utf8_carry.is_empty());
+
+        // Split ST-terminated OSC sequence across chunks
+        let mut esc_carry = String::new();
+        let e1 = split_trailing_incomplete_escape(&mut esc_carry, "hi\x1b]0;build\x1b");
+        assert_eq!(e1, "hi");
+        assert_eq!(esc_carry, "\x1b]0;build\x1b");
+        let e2 = split_trailing_incomplete_escape(&mut esc_carry, "\\done");
+        assert_eq!(e2, "\x1b]0;build\x1b\\done");
+        assert!(esc_carry.is_empty());
+        assert_eq!(extract_osc_from_chunk(&e2), (Some("build".into()), None));
+    }
+
+    #[tokio::test]
+    async fn iter2_stopped_guards_compaction_retention_cap_and_weak_drop() {
+        let tmp = TempDir::new().unwrap();
+        let sup = ManagedAgentSupervisor::new();
+
+        let a = sup
+            .start_agent("compact_test", "codex", tmp.path(), None, None)
+            .await
+            .unwrap();
+        // Push 150 lines with `\r` spinner reset and `\r\n` endings
+        let mut bulk = String::new();
+        for i in 0..150 {
+            bulk.push_str(&format!("⠋ spinner\rline_{i}\r\n"));
+        }
+        sup.push_output_chunk(&a.id, &bulk).await.unwrap();
+        let stopped = sup.stop_agent(&a.id).await.unwrap();
+        assert!(stopped.stopped);
+
+        // Stopped agent output compacted to last 100 lines with `\r` spinner cleared
+        let tail = sup.read_output(&a.id, Some(200)).await.unwrap();
+        assert_eq!(tail.len(), STOPPED_OUTPUT_TAIL_LINES);
+        assert_eq!(tail[0], "line_50");
+        assert_eq!(tail[99], "line_149");
+
+        // Stopped agent rejects report_agent_state and push_output_chunk
+        assert!(
+            sup.report_agent_state(&a.id, 1, AgentLifecycleState::Working, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("agent_stopped")
+        );
+        assert!(
+            sup.push_output_chunk(&a.id, "late chunk")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("agent_stopped")
+        );
+
+        // Weak cycle regression check: dropping supervisor frees SupervisorInner immediately
+        let weak_inner = Arc::downgrade(&sup.inner);
+        drop(sup);
+        assert_eq!(weak_inner.strong_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn iter2_prompt_clears_stale_done_and_waits_past_initial_echo_before_working() {
+        let tmp = TempDir::new().unwrap();
+        let sup = ManagedAgentSupervisor::new();
+
+        // Child echoes first (unchanged Idle), sleeps 60ms, then prints Working, sleeps 120ms, then Done prompt
+        let script = r#"while IFS= read -r line; do echo "ACK:$line"; sleep 0.06; echo "Working (1s) esc to interrupt"; sleep 0.12; echo "FINAL:$line"; echo "› "; done"#;
+        let ag = sup
+            .start_agent(
+                "echo_then_work",
+                "codex",
+                tmp.path(),
+                Some(vec!["sh".into(), "-c".into(), script.into()]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(ag.pid.is_some());
+
+        let r1 = sup
+            .prompt_agent("echo_then_work", "first", true, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r1.agent.state, AgentLifecycleState::Done);
+        assert!(r1.agent.unseen_done);
+        assert!(r1.output_tail.iter().any(|l| l.contains("FINAL:first")));
+
+        // Second prompt while agent is still in stale Done clears unseen_done and waits for FINAL:second
+        let r2 = sup
+            .prompt_agent("echo_then_work", "second", true, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.agent.state, AgentLifecycleState::Done);
+        assert!(r2.output_tail.iter().any(|l| l.contains("FINAL:second")));
 
         sup.stop_all().await;
     }

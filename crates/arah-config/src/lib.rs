@@ -200,6 +200,15 @@ impl Default for LoopConfig {
     }
 }
 
+/// Returns true when `leaf` equals `family` or starts with `family` followed by a token delimiter
+/// (so `"o3"`, `"o3-pro"`, `"o4-preview"` match, while `"pro3"` or `"neo4"` do NOT).
+fn matches_model_family_prefix(leaf: &str, family: &str) -> bool {
+    leaf == family
+        || leaf
+            .strip_prefix(family)
+            .is_some_and(|rest| rest.starts_with(['-', '_', '.', ':']))
+}
+
 /// Resolves effective harness tier (`"frontier"` or `"guided"`) from `loop.mode`,
 /// `loop.harness_tier`, provider name, and model identifier.
 pub fn resolve_harness_tier(
@@ -219,13 +228,27 @@ pub fn resolve_harness_tier(
         _ => {}
     }
     let p = provider.trim().to_ascii_lowercase();
-    if p.starts_with("sub:") {
+    if p.starts_with("sub:")
+        || matches!(
+            p.as_str(),
+            "antigravity"
+                | "agy"
+                | "codex"
+                | "codex-sub"
+                | "kimi-sub"
+                | "kimi-code"
+                | "claude-sub"
+                | "claude-cli"
+                | "acp"
+        )
+    {
         return "frontier";
     }
     if p == "ollama" || p == "mock" {
         return "guided";
     }
     let m = model.trim().to_ascii_lowercase();
+    let leaf = m.rsplit(['/', ':']).next().unwrap_or(&m);
     if m.contains("haiku")
         || m.contains("mini")
         || m.contains("nano")
@@ -241,10 +264,12 @@ pub fn resolve_harness_tier(
     if m.contains("opus")
         || m.contains("sonnet-4")
         || m.contains("sonnet-5")
+        || m.contains("4-sonnet")
+        || m.contains("5-sonnet")
         || m.contains("gpt-5")
         || m.contains("gpt-6")
-        || m.contains("o3")
-        || m.contains("o4")
+        || matches_model_family_prefix(leaf, "o3")
+        || matches_model_family_prefix(leaf, "o4")
         || m.contains("gemini-2.5-pro")
         || m.contains("gemini-3")
         || m.contains("gemini-4")
@@ -990,11 +1015,11 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
             "<validate>",
         ));
     }
-    if cfg.loop_cfg.max_cost_usd < 0.0 || cfg.loop_cfg.max_cost_usd.is_nan() {
+    if !cfg.loop_cfg.max_cost_usd.is_finite() || cfg.loop_cfg.max_cost_usd < 0.0 {
         diags.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "loop.max_cost_usd",
-            "must be >= 0",
+            "must be finite and >= 0",
             "<validate>",
         ));
     }
@@ -1039,19 +1064,19 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
             "<validate>",
         ));
     }
-    if cfg.watchdog.poll_interval_s <= 0.0 {
+    if !cfg.watchdog.poll_interval_s.is_finite() || cfg.watchdog.poll_interval_s <= 0.0 {
         diags.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "watchdog.poll_interval_s",
-            "must be > 0",
+            "must be finite and > 0",
             "<validate>",
         ));
     }
-    if cfg.compute.runpod_max_usd_budget < 0.0 {
+    if !cfg.compute.runpod_max_usd_budget.is_finite() || cfg.compute.runpod_max_usd_budget < 0.0 {
         diags.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "compute.runpod_max_usd_budget",
-            "must be >= 0",
+            "must be finite and >= 0",
             "<validate>",
         ));
     }

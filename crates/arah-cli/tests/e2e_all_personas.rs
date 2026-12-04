@@ -1536,11 +1536,32 @@ async fn iter2_live_sse_streaming_reasoning_content_3_breakpoint_anthropic_and_4
                         tools.last().unwrap()["cache_control"]["type"],
                         json!("ephemeral")
                     );
-                    // Breakpoint 3: rolling last user content block
+                    // Breakpoint 3: rolling last NON-ephemeral user/tool content block (ephemeral `[harness]`
+                    // tail meter blocks must stay uncached so per-turn telemetry never busts KV cache!)
                     let msgs = body["messages"].as_array().unwrap();
                     let last_user = msgs.iter().rev().find(|m| m["role"] == json!("user")).unwrap();
-                    let last_block = last_user["content"].as_array().unwrap().last().unwrap();
-                    assert_eq!(last_block["cache_control"]["type"], json!("ephemeral"));
+                    let user_blocks = last_user["content"].as_array().unwrap();
+                    let last_persistent = user_blocks
+                        .iter()
+                        .rev()
+                        .find(|b| {
+                            !b.get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|t| t.starts_with("[harness]"))
+                        })
+                        .expect("expected at least one non-ephemeral user/tool block");
+                    assert_eq!(last_persistent["cache_control"]["type"], json!("ephemeral"));
+                    for b in user_blocks {
+                        if b.get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|t| t.starts_with("[harness]"))
+                        {
+                            assert!(
+                                b.get("cache_control").is_none(),
+                                "ephemeral [harness] tail meter must not carry cache_control"
+                            );
+                        }
+                    }
 
                     let n = turns.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {

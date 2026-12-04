@@ -17,6 +17,12 @@ use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 pub type ToolHandler = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
+const MAX_TOOL_RECURSION_DEPTH: usize = 4;
+
+tokio::task_local! {
+    static CURRENT_TOOL_DEPTH: usize;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardVerdict {
     Allow,
@@ -341,6 +347,41 @@ impl ToolExecutionPipeline {
     pub async fn execute_one(
         &self,
         snapshot: &ToolStepSnapshot,
+        req: ToolCallRequest,
+    ) -> ToolExecutionResult {
+        self.execute_one_boxed(snapshot, req).await
+    }
+
+    fn execute_one_boxed<'a>(
+        &'a self,
+        snapshot: &'a ToolStepSnapshot,
+        req: ToolCallRequest,
+    ) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let depth = CURRENT_TOOL_DEPTH.try_with(|d| *d).unwrap_or(0);
+            if depth >= MAX_TOOL_RECURSION_DEPTH {
+                return ToolExecutionResult {
+                    call_id: req.call_id,
+                    name: req.name,
+                    ok: false,
+                    output: Value::Null,
+                    error: Some(format!(
+                        "tool recursion depth limit ({MAX_TOOL_RECURSION_DEPTH}) exceeded"
+                    )),
+                    blocked_by: Some("pipeline.recursion_depth".to_string()),
+                    conclude_turn: false,
+                    elapsed_ms: 0,
+                };
+            }
+            CURRENT_TOOL_DEPTH
+                .scope(depth + 1, self.execute_one_inner(snapshot, req))
+                .await
+        })
+    }
+
+    async fn execute_one_inner(
+        &self,
+        snapshot: &ToolStepSnapshot,
         mut req: ToolCallRequest,
     ) -> ToolExecutionResult {
         let t0 = std::time::Instant::now();
@@ -431,7 +472,8 @@ impl ToolExecutionPipeline {
             }
         }
 
-        // 4. Execute pinned handler
+        // 4. Execute pinned handler (with native step-pinned `tool_invoke` dispatch preserving
+        //    `blocked_by`, `conclude_turn`, and `output` with 100% fidelity!)
         let Some(tool) = snapshot.tools.get(&req.name) else {
             return ToolExecutionResult {
                 call_id: req.call_id,
@@ -444,6 +486,69 @@ impl ToolExecutionPipeline {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
             };
         };
+
+        if req.name == "tool_invoke" {
+            let Some(target_name) = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return ToolExecutionResult {
+                    call_id: req.call_id,
+                    name: req.name,
+                    ok: false,
+                    output: Value::Null,
+                    error: Some("tool_invoke requires string 'name'".into()),
+                    blocked_by: None,
+                    conclude_turn: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                };
+            };
+            if target_name == "tool_invoke" {
+                return ToolExecutionResult {
+                    call_id: req.call_id,
+                    name: req.name,
+                    ok: false,
+                    output: Value::Null,
+                    error: Some("recursive tool_invoke is disallowed".into()),
+                    blocked_by: Some("pipeline.recursion_depth".to_string()),
+                    conclude_turn: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            if !snapshot.has_tool(&target_name) {
+                return ToolExecutionResult {
+                    call_id: req.call_id,
+                    name: req.name,
+                    ok: false,
+                    output: Value::Null,
+                    error: Some(format!(
+                        "unknown tool '{target_name}'; call tool_search to discover registered tools"
+                    )),
+                    blocked_by: None,
+                    conclude_turn: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            let inner_args = req
+                .arguments
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let inner_req = ToolCallRequest {
+                call_id: req.call_id.clone(),
+                name: target_name,
+                arguments: inner_args,
+            };
+            let mut inner_res = self.execute_one_boxed(snapshot, inner_req).await;
+            inner_res.call_id = req.call_id;
+            inner_res.name = req.name;
+            inner_res.elapsed_ms = t0.elapsed().as_millis() as u64;
+            return inner_res;
+        }
 
         let mut outcome = match (tool.handler)(req.arguments.clone()).await {
             Ok(output) => ToolExecutionResult {

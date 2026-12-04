@@ -54,6 +54,77 @@ pub const FORBIDDEN_AUTHOR_KEYS: &[&str] = &[
     "marginal_gain_over_mechanical",
 ];
 
+/// Secret, holdout, and raw per-item/delta keys that are ALWAYS blocked in text scans
+/// regardless of path (never exempted by diagnostic protocol-certificate messages).
+const ALWAYS_BLOCKED_SECRET_KEYS: &[&str] = &[
+    "sealing_token",
+    "_secret_token",
+    "holdout_logits",
+    "holdout_predictions",
+    "holdout_labels",
+    "holdout_scores",
+    "holdout_score",
+    "holdout_split",
+    "raw_holdout",
+    "raw_gate_scores",
+    "edit_gate_scores",
+    "baseline_gate_scores",
+    "per_item_gate_scores",
+    "per_item_gate_deltas",
+    "raw_gate_deltas",
+    "gate_deltas",
+    "control_mean_gains",
+    "marginal_gain_over_inference_only",
+    "marginal_gain_over_mechanical",
+];
+
+fn is_invisible_or_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strips invisible Unicode format/control/bidi characters and lowercases ASCII.
+fn strip_invisible_lowercase(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if !is_invisible_or_control(ch) {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Normalizes identifier separators (`-`, `.`, `/`, `_`) into `_` while stripping invisible
+/// Unicode chars and preserving whitespace, so exact/hyphenated/dotted identifiers match
+/// without turning normal space-separated English prose into underscore keys.
+fn normalize_ident_only(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if is_invisible_or_control(ch) {
+            continue;
+        }
+        let lc = ch.to_ascii_lowercase();
+        if matches!(lc, '-' | '.' | '/' | '_') {
+            if !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            out.push(lc);
+            prev_sep = false;
+        }
+    }
+    out
+}
+
 /// Normalizes text/keys by stripping invisible Unicode format/control/bidi characters and
 /// collapsing `-`, `.`, `/`, whitespace into `_` so separator-obfuscation or zero-width
 /// injection (`raw-gate-scores`, `raw\u{200b}gate\u{200b}scores`, `raw gate scores`) cannot bypass.
@@ -61,17 +132,7 @@ fn normalize_for_leak_scan(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_sep = false;
     for ch in raw.chars() {
-        // Strip zero-width, bidi override/isolate, soft hyphen, and ASCII/C1 control chars
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{00AD}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FEFF}'
-            )
-        {
+        if is_invisible_or_control(ch) {
             continue;
         }
         let lc = ch.to_ascii_lowercase();
@@ -88,6 +149,67 @@ fn normalize_for_leak_scan(raw: &str) -> String {
     out
 }
 
+/// Returns true for diagnostic protocol-certificate violation paths produced by
+/// `arah_protocol_certify` (`$.violations[i].code` / `.channel` / `.message`) and
+/// `synergy_proof_carrying_run` (`$.violations[i]`).
+fn is_diagnostic_protocol_violation_path(location: &str) -> bool {
+    let Some(rest) = location.strip_prefix("$.violations[") else {
+        return false;
+    };
+    let Some(bracket_end) = rest.find(']') else {
+        return false;
+    };
+    let idx_part = &rest[..bracket_end];
+    if idx_part.is_empty() || !idx_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let tail = &rest[bracket_end + 1..];
+    matches!(tail, "" | ".code" | ".channel" | ".message")
+}
+
+/// Returns true if `text` contains array/map payload syntax or numeric assignment syntax
+/// (`=[`, `: [`, `=0.`, `: 0.`, `{`, `[`, etc.) that could carry actual leaked values.
+fn has_numeric_or_container_leak_syntax(text: &str) -> bool {
+    if text.contains('[') || text.contains('{') {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' || b == b':' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() {
+                let next = bytes[j];
+                if next.is_ascii_digit()
+                    || (matches!(next, b'-' | b'+' | b'.')
+                        && j + 1 < bytes.len()
+                        && (bytes[j + 1].is_ascii_digit() || bytes[j + 1] == b'.'))
+                {
+                    return true;
+                }
+                let rem = text[j..].to_ascii_lowercase();
+                let is_nonfinite_token = |tok: &str| {
+                    rem.strip_prefix(tok).is_some_and(|rest| {
+                        rest.as_bytes()
+                            .first()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric())
+                    })
+                };
+                if is_nonfinite_token("nan")
+                    || is_nonfinite_token("inf")
+                    || is_nonfinite_token("-inf")
+                    || is_nonfinite_token("+inf")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Recursively verifies that no forbidden Verifier-only or raw holdout key exists anywhere
 /// in a JSON payload before it crosses to the Author actor.
 pub fn assert_leak_free_for_author(value: &Value) -> Result<()> {
@@ -101,11 +223,15 @@ fn scan_value(value: &Value, path: &str) -> Result<()> {
                 let lower = k.to_ascii_lowercase();
                 let norm = normalize_for_leak_scan(k);
                 for forbidden in FORBIDDEN_AUTHOR_KEYS {
-                    if lower == *forbidden
-                        || lower.contains(forbidden)
-                        || norm == *forbidden
-                        || norm.contains(forbidden)
-                    {
+                    let matched = if *forbidden == "_seal" {
+                        lower == "_seal" || norm == "_seal"
+                    } else {
+                        lower == *forbidden
+                            || lower.contains(forbidden)
+                            || norm == *forbidden
+                            || norm.contains(forbidden)
+                    };
+                    if matched {
                         return Err(ArahError::Security(format!(
                             "ActorSandbox leak blocked: forbidden key '{k}' at '{path}.{k}' cannot cross from Verifier to Author"
                         )));
@@ -133,26 +259,47 @@ pub fn scan_text_for_leaks(text: &str, location: &str) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    let lower = text.to_ascii_lowercase();
-    let norm = normalize_for_leak_scan(text);
+    let clean_lower = strip_invisible_lowercase(text);
+    let ident_norm = normalize_ident_only(text);
+    let space_norm = normalize_for_leak_scan(text);
+    let has_structured_syntax =
+        text.contains('=') || text.contains(':') || text.contains('[') || text.contains('{');
+    let diag_protocol_ok = is_diagnostic_protocol_violation_path(location)
+        && !has_numeric_or_container_leak_syntax(text);
+
     for forbidden in FORBIDDEN_AUTHOR_KEYS {
-        // Avoid false-positives on normal English prose containing "is_sealed" while catching
-        // dict reprs / JSON / attribute leaks like "'_seal'", "._seal", "holdout_scores", etc.
         if *forbidden == "_seal" {
-            if lower.contains("'_seal'")
-                || lower.contains("\"_seal\"")
-                || lower.contains("._seal")
-                || lower.contains("_seal=")
+            if clean_lower.contains("'_seal'")
+                || clean_lower.contains("\"_seal\"")
+                || clean_lower.contains("._seal")
+                || clean_lower.contains("_seal=")
             {
                 return Err(ArahError::Security(format!(
                     "ActorSandbox leak blocked: forbidden marker '_seal' in {location}"
                 )));
             }
-        } else if lower.contains(forbidden) || norm.contains(forbidden) {
+            continue;
+        }
+
+        let ident_hit = ident_norm.contains(forbidden);
+        let space_hit = has_structured_syntax && space_norm.contains(forbidden);
+        if !ident_hit && !space_hit {
+            continue;
+        }
+
+        if ALWAYS_BLOCKED_SECRET_KEYS.contains(forbidden) {
             return Err(ArahError::Security(format!(
                 "ActorSandbox leak blocked: forbidden marker '{forbidden}' in {location}"
             )));
         }
+
+        if diag_protocol_ok && matches!(*forbidden, "gate_raw" | "raw_gate") {
+            continue;
+        }
+
+        return Err(ArahError::Security(format!(
+            "ActorSandbox leak blocked: forbidden marker '{forbidden}' in {location}"
+        )));
     }
     Ok(())
 }

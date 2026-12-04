@@ -83,7 +83,7 @@ impl Plugin for CoreBuiltinsPlugin {
         let svc = ctx.require::<CoreServices>("core.services", true)?;
         let pipe = Arc::clone(&svc.pipeline);
 
-        // 1. vfs_read (supports line/byte slicing so spilled >32 KiB blobs NEVER re-spill!)
+        // 1. vfs_read (supports line/byte slicing capped strictly below 128 KiB spill threshold!)
         {
             let vfs = Arc::clone(&svc.vfs);
             pipe.register_tool(
@@ -97,7 +97,7 @@ impl Plugin for CoreBuiltinsPlugin {
                             "start_line": { "type": "integer", "description": "Optional 1-based start line" },
                             "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line" },
                             "offset_bytes": { "type": "integer", "description": "Optional 0-based byte offset for large blobs" },
-                            "max_bytes": { "type": "integer", "description": "Maximum bytes to return (default 24000, max 120000)" }
+                            "max_bytes": { "type": "integer", "description": "Maximum bytes to return (default 20000, max 48000)" }
                         },
                         "required": ["uri"]
                     }),
@@ -107,6 +107,8 @@ impl Plugin for CoreBuiltinsPlugin {
                 Arc::new(move |args| {
                     let vfs = Arc::clone(&vfs);
                     Box::pin(async move {
+                        const DEFAULT_VFS_READ_BYTES: usize = 20_000;
+                        const MAX_VFS_READ_BYTES: usize = 48_000;
                         let uri = args
                             .get("uri")
                             .and_then(Value::as_str)
@@ -129,47 +131,73 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("max_bytes")
                             .and_then(Value::as_u64)
                             .and_then(|v| usize::try_from(v).ok())
-                            .map(|n| n.clamp(256, 120_000));
+                            .map(|n| n.clamp(256, MAX_VFS_READ_BYTES));
 
                         if start_line.is_some() || end_line.is_some() {
                             let lines: Vec<&str> = full.lines().collect();
                             let total_lines = lines.len();
                             let s = start_line.unwrap_or(1).max(1);
-                            let e = end_line.unwrap_or(total_lines).min(total_lines);
-                            let mut slice = if s <= e && s <= total_lines {
-                                lines[(s - 1)..e].join("\n")
-                            } else {
-                                String::new()
-                            };
-                            let cap = max_bytes.unwrap_or(24_000);
-                            let mut truncated = e < total_lines;
-                            if slice.len() > cap {
-                                let mut cut = cap;
-                                while cut > 0 && !slice.is_char_boundary(cut) {
-                                    cut -= 1;
+                            let requested_end = end_line.unwrap_or(total_lines).min(total_lines);
+                            let cap = max_bytes.unwrap_or(DEFAULT_VFS_READ_BYTES);
+                            let mut slice = String::new();
+                            let mut actual_end_line = 0usize;
+                            let mut hit_cap = false;
+
+                            if s <= requested_end && s <= total_lines {
+                                for (offset, line) in lines[(s - 1)..requested_end].iter().enumerate() {
+                                    let lineno = s + offset;
+                                    let sep_len = usize::from(!slice.is_empty());
+                                    if !slice.is_empty() && slice.len() + sep_len + line.len() > cap {
+                                        hit_cap = true;
+                                        break;
+                                    }
+                                    if slice.is_empty() && line.len() > cap {
+                                        let mut cut = cap;
+                                        while cut > 0 && !line.is_char_boundary(cut) {
+                                            cut -= 1;
+                                        }
+                                        slice.push_str(&line[..cut]);
+                                        actual_end_line = lineno;
+                                        hit_cap = true;
+                                        break;
+                                    }
+                                    if !slice.is_empty() {
+                                        slice.push('\n');
+                                    }
+                                    slice.push_str(line);
+                                    actual_end_line = lineno;
                                 }
-                                slice.truncate(cut);
-                                truncated = true;
                             }
+                            let has_more_lines =
+                                s <= total_lines && actual_end_line > 0 && actual_end_line < total_lines;
+                            let truncated = hit_cap || has_more_lines;
+                            let next_start_line = if has_more_lines {
+                                Some(actual_end_line + 1)
+                            } else {
+                                None
+                            };
                             return Ok(json!({
                                 "uri": uri,
                                 "content": slice,
                                 "start_line": s,
-                                "end_line": e,
+                                "end_line": actual_end_line,
                                 "total_lines": total_lines,
                                 "total_bytes": total_bytes,
                                 "truncated": truncated,
-                                "next_start_line": if e < total_lines { Some(e + 1) } else { None },
+                                "next_start_line": next_start_line,
                             }));
                         }
 
-                        if offset_bytes.is_some() || max_bytes.is_some() || total_bytes > 24_000 {
+                        if offset_bytes.is_some()
+                            || max_bytes.is_some()
+                            || total_bytes > DEFAULT_VFS_READ_BYTES
+                        {
                             let off = offset_bytes.unwrap_or(0).min(total_bytes);
                             let mut start = off;
                             while start < total_bytes && !full.is_char_boundary(start) {
                                 start += 1;
                             }
-                            let cap = max_bytes.unwrap_or(24_000);
+                            let cap = max_bytes.unwrap_or(DEFAULT_VFS_READ_BYTES);
                             let mut end = start.saturating_add(cap).min(total_bytes);
                             while end > start && !full.is_char_boundary(end) {
                                 end -= 1;
@@ -612,10 +640,23 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("code")
                             .and_then(Value::as_str)
                             .ok_or_else(|| ArahError::Runtime("python_repl requires 'code'".into()))?;
-                        let name = args
+                        let raw_name = args
                             .get("kernel")
                             .and_then(Value::as_str)
-                            .unwrap_or("default");
+                            .unwrap_or("default")
+                            .trim();
+                        let name = if raw_name.is_empty() {
+                            "default"
+                        } else {
+                            raw_name
+                        };
+                        if name.eq_ignore_ascii_case("demotic")
+                            || name.to_ascii_lowercase().starts_with("demotic_")
+                        {
+                            return Err(ArahError::Security(format!(
+                                "kernel '{name}' is reserved for DemoticPlugin; use demotic_* tools instead of python_repl"
+                            )));
+                        }
                         let timeout_s = args
                             .get("timeout_s")
                             .and_then(Value::as_f64)
@@ -676,17 +717,20 @@ impl Plugin for CoreBuiltinsPlugin {
                             .clamp(1.0, 86_400.0);
                         let mut out = LocalComputeDriver.run_command(cmd, &ws, timeout_s).await?;
                         let mut saved_output_path: Option<String> = None;
-                        const MAX_SHELL_CHARS: usize = 40_000;
+                        const MAX_SHELL_COMBINED_CHARS: usize = 32_000;
                         let stdout_chars = out.stdout.chars().count();
                         let stderr_chars = out.stderr.chars().count();
-                        if stdout_chars > MAX_SHELL_CHARS || stderr_chars > MAX_SHELL_CHARS {
+                        if stdout_chars.saturating_add(stderr_chars) > MAX_SHELL_COMBINED_CHARS {
                             let out_dir = ws.join(".arah-agent").join("outputs");
                             if fs::create_dir_all(&out_dir).is_ok() {
                                 let ts = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0);
-                                let log_path = out_dir.join(format!("shell_{ts}.log"));
+                                let log_path = out_dir.join(format!(
+                                    "shell_{ts}_{}.log",
+                                    uuid::Uuid::new_v4().simple()
+                                ));
                                 let combined = format!(
                                     "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
                                     out.stdout, out.stderr
@@ -698,13 +742,27 @@ impl Plugin for CoreBuiltinsPlugin {
                             let hint = saved_output_path
                                 .as_deref()
                                 .unwrap_or("(output truncated)");
-                            if stdout_chars > MAX_SHELL_CHARS {
+                            let half = MAX_SHELL_COMBINED_CHARS / 2;
+                            let (stdout_budget, stderr_budget) = if stdout_chars <= half {
+                                (
+                                    stdout_chars,
+                                    MAX_SHELL_COMBINED_CHARS.saturating_sub(stdout_chars),
+                                )
+                            } else if stderr_chars <= half {
+                                (
+                                    MAX_SHELL_COMBINED_CHARS.saturating_sub(stderr_chars),
+                                    stderr_chars,
+                                )
+                            } else {
+                                (half, MAX_SHELL_COMBINED_CHARS - half)
+                            };
+                            if stdout_chars > stdout_budget {
                                 out.stdout =
-                                    middle_truncate_text(&out.stdout, MAX_SHELL_CHARS, hint);
+                                    middle_truncate_text(&out.stdout, stdout_budget, hint);
                             }
-                            if stderr_chars > MAX_SHELL_CHARS {
+                            if stderr_chars > stderr_budget {
                                 out.stderr =
-                                    middle_truncate_text(&out.stderr, MAX_SHELL_CHARS, hint);
+                                    middle_truncate_text(&out.stderr, stderr_budget, hint);
                             }
                         }
                         let mut val = serde_json::to_value(&out)?;
@@ -883,7 +941,11 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("action")
                             .and_then(Value::as_str)
                             .unwrap_or("status");
-                        let Some(sess_arc) = vfs.primary_session() else {
+                        let Some(sess_arc) = arah_core::loop_engine::CURRENT_SESSION
+                            .try_with(Arc::clone)
+                            .ok()
+                            .or_else(|| vfs.primary_session())
+                        else {
                             return Ok(json!({ "ok": false, "note": "no active session attached" }));
                         };
                         let live_uids: Vec<String> = tape
@@ -946,8 +1008,8 @@ impl Plugin for CoreBuiltinsPlugin {
                                 }))
                             }
                             "compact_now" => {
-                                let mut s = sess_arc
-                                    .write()
+                                let s = sess_arc
+                                    .read()
                                     .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                                 let before = s.derive_model_messages(None)?;
                                 let before_tokens: usize = before
@@ -974,16 +1036,17 @@ impl Plugin for CoreBuiltinsPlugin {
                                         live_uids.join(", ")
                                     ));
                                 }
-                                let entry = s.append_compaction_checkpoint(summary, &live_uids)?;
-                                let after = s.derive_model_messages(None)?;
-                                let after_tokens: usize = after
-                                    .iter()
-                                    .map(arah_core::ContextManager::estimate_message_tokens)
-                                    .sum();
+                                // Never append a compaction checkpoint mid-turn inside an in-flight
+                                // tool handler (would orphan the closing `role == "tool"` messages).
+                                // Return deferred payload so `AgentLoop` appends it cleanly right
+                                // after all `role == "tool"` results of this batch are persisted!
+                                let after_tokens =
+                                    arah_core::ContextManager::estimate_tokens(&summary) + 4;
                                 Ok(json!({
-                                    "checkpoint_entry_id": entry.id,
+                                    "deferred_compaction": true,
+                                    "summary": summary,
                                     "before_messages": before.len(),
-                                    "after_messages": after.len(),
+                                    "after_messages": 1,
                                     "before_tokens": before_tokens,
                                     "after_tokens": after_tokens,
                                     "preserved_tape_uids": live_uids,
@@ -1555,7 +1618,9 @@ fn middle_truncate_text(s: &str, max_chars: usize, saved_hint: &str) -> String {
     if total <= max_chars {
         return s.to_string();
     }
-    let half = max_chars / 2;
+    let marker_overhead = saved_hint.chars().count().saturating_add(56);
+    let keep = max_chars.saturating_sub(marker_overhead);
+    let half = keep / 2;
     let head: String = s.chars().take(half).collect();
     let tail: String = s.chars().skip(total.saturating_sub(half)).collect();
     let omitted = total.saturating_sub(half * 2);

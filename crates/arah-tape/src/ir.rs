@@ -155,18 +155,26 @@ impl TapeGraphIR {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut producer_of: BTreeMap<String, String> = BTreeMap::new();
-        for s in &self.slots {
-            producer_of.insert(s.slot_id.clone(), s.producer_node.clone());
-        }
         let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut consumers_of_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut node_outputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut node_inputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut node_outputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut node_inputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for s in &self.slots {
+            producer_of.insert(s.slot_id.clone(), s.producer_node.clone());
+            node_outputs
+                .entry(s.producer_node.clone())
+                .or_default()
+                .insert(s.slot_id.clone());
+        }
         for n in &self.nodes {
             deps.entry(n.node_id.clone()).or_default();
-            node_outputs.insert(n.node_id.clone(), n.outputs.clone());
-            node_inputs.insert(n.node_id.clone(), n.inputs.clone());
+            let outs = node_outputs.entry(n.node_id.clone()).or_default();
+            for o in &n.outputs {
+                outs.insert(o.clone());
+            }
+            let ins = node_inputs.entry(n.node_id.clone()).or_default();
             for inp in &n.inputs {
+                ins.insert(inp.clone());
                 consumers_of_slot
                     .entry(inp.clone())
                     .or_default()
@@ -181,6 +189,10 @@ impl TapeGraphIR {
             }
         }
         for g in &self.grabs {
+            node_inputs
+                .entry(g.consumer_node.clone())
+                .or_default()
+                .insert(g.slot_id.clone());
             consumers_of_slot
                 .entry(g.slot_id.clone())
                 .or_default()
@@ -195,6 +207,10 @@ impl TapeGraphIR {
         }
         for mg in &self.multi_grabs {
             for c in &mg.consumers {
+                node_inputs
+                    .entry(c.clone())
+                    .or_default()
+                    .insert(mg.slot_id.clone());
                 consumers_of_slot
                     .entry(mg.slot_id.clone())
                     .or_default()
@@ -275,6 +291,17 @@ impl TapeGraphIR {
                 .sum();
             peak_live_slots = peak_live_slots.max(live_slots.len());
             peak_live_bytes = peak_live_bytes.max(cur_bytes);
+
+            // Evict produced outputs with zero consumers (NEVER release non-Markov drops!)
+            if let Some(outs) = node_outputs.get(&pick) {
+                for s in outs {
+                    if !non_markov_slots.contains(s)
+                        && remaining_consumers.get(s).copied().unwrap_or(0) == 0
+                    {
+                        live_slots.remove(s);
+                    }
+                }
+            }
 
             // Release slots whose final consumer just executed (NEVER release non-Markov drops!)
             if let Some(ins) = node_inputs.get(&pick) {

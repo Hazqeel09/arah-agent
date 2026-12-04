@@ -3,11 +3,14 @@
 //! and FreeHand-inspired cryptographically guarded self-editable `WorkingContextBridge`.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use arah_types::{ArahError, Result};
 
@@ -159,11 +162,9 @@ impl ContextManager {
                 "[IMMUTABLE DIRECTIVES - DO NOT DROP]\n{}",
                 self.immutable_directives.join("\n")
             );
-            if self.cache_stable_tail_injection {
-                tail_notes.push(block);
-            } else {
-                prefix_msgs.push(ChatMessage::simple("system", block));
-            }
+            // Always keep constant `immutable_directives` (e.g. ACTIVE GOAL) in the stable
+            // leading slot so KV-cache breakpoints cover it cleanly across turns!
+            prefix_msgs.push(ChatMessage::simple("system", block));
         }
         if let Some(digest) = harness_digest.filter(|s| !s.trim().is_empty()) {
             if self.cache_stable_tail_injection {
@@ -205,14 +206,25 @@ impl ContextManager {
                 .iter()
                 .enumerate()
                 .map(|(idx, m)| {
-                    let touches_live_uid = live_drop_uids.iter().any(|u| m.content.contains(u));
-                    if idx < recent_start
-                        && m.role == "tool"
-                        && !touches_live_uid
-                        && m.content.chars().count() > 1200
-                    {
+                    let matched_uids: Vec<&str> = live_drop_uids
+                        .iter()
+                        .filter(|u| m.content.contains(u.as_str()))
+                        .map(String::as_str)
+                        .collect();
+                    let touches_live_uid = !matched_uids.is_empty();
+                    let total_chars = m.content.chars().count();
+                    let mask_eligible = if force_compact {
+                        // Under HTTP 413 recovery (`force_compact`), mask bulky tool outputs even
+                        // inside the recent window (and keep any live UIDs pinned in the header!).
+                        m.role == "tool" && total_chars > 1200
+                    } else {
+                        idx < recent_start
+                            && m.role == "tool"
+                            && !touches_live_uid
+                            && total_chars > 1200
+                    };
+                    if mask_eligible {
                         masked_observations += 1;
-                        let total_chars = m.content.chars().count();
                         let head: String = m.content.chars().take(360).collect();
                         let tail: String = m
                             .content
@@ -220,8 +232,13 @@ impl ContextManager {
                             .skip(total_chars.saturating_sub(180))
                             .collect();
                         let mut masked = m.clone();
+                        let uid_banner = if touches_live_uid {
+                            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
+                        } else {
+                            String::new()
+                        };
                         masked.content = format!(
-                            "[Observation masked ({} -> ~540 chars; saved {} chars)]\n{head}\n[...]\n{tail}",
+                            "[Observation masked ({} -> ~540 chars; saved {} chars)]{uid_banner}\n{head}\n[...]\n{tail}",
                             total_chars,
                             total_chars.saturating_sub(540)
                         );
@@ -247,11 +264,12 @@ impl ContextManager {
                 .sum::<usize>();
 
         let allow_compact = force_compact || (self.auto_compact && total_tokens > trigger);
-        if !allow_compact || working_history.len() <= self.keep_recent_messages {
+        if !allow_compact || (!force_compact && working_history.len() <= self.keep_recent_messages)
+        {
             let mut messages = prefix_msgs;
             messages.extend(working_history);
             if !tail_notes.is_empty() {
-                messages.push(ChatMessage::simple("user", tail_notes.join("\n")));
+                messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
             }
             return ContextBuildResult {
                 messages,
@@ -262,15 +280,57 @@ impl ContextManager {
             };
         }
 
-        // Phase 2: Non-Destructive Tape-safe compaction never splitting assistant(tool_calls)->tool
-        let mut split_idx = working_history
-            .len()
-            .saturating_sub(self.keep_recent_messages);
+        // Phase 2: Non-Destructive Tape-safe compaction never splitting assistant(tool_calls)->tool.
+        // Under `force_compact` (HTTP 413 recovery), still compact even short histories (`<= 6` msgs)
+        // by narrowing the kept tail and middle-truncating any remaining oversized payloads.
+        let keep_window = if force_compact && working_history.len() <= self.keep_recent_messages {
+            working_history.len().min(2)
+        } else {
+            self.keep_recent_messages
+        };
+        let mut split_idx = working_history.len().saturating_sub(keep_window);
         while split_idx > 0 && working_history[split_idx].role == "tool" {
             split_idx -= 1;
         }
         let older = &working_history[..split_idx];
-        let recent = &working_history[split_idx..];
+        let recent_slice = &working_history[split_idx..];
+
+        let recent: Vec<ChatMessage> = if force_compact {
+            recent_slice
+                .iter()
+                .map(|m| {
+                    let char_count = m.content.chars().count();
+                    if char_count > 2400 {
+                        let matched_uids: Vec<&str> = live_drop_uids
+                            .iter()
+                            .filter(|u| m.content.contains(u.as_str()))
+                            .map(String::as_str)
+                            .collect();
+                        let head: String = m.content.chars().take(800).collect();
+                        let tail: String = m
+                            .content
+                            .chars()
+                            .skip(char_count.saturating_sub(400))
+                            .collect();
+                        let uid_note = if matched_uids.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
+                        };
+                        let mut shrunk = m.clone();
+                        shrunk.content = format!(
+                            "[Overflow-compacted message ({} -> ~1200 chars)]{uid_note}\n{head}\n[...]\n{tail}",
+                            char_count
+                        );
+                        shrunk
+                    } else {
+                        m.clone()
+                    }
+                })
+                .collect()
+        } else {
+            recent_slice.to_vec()
+        };
 
         let mut preserved_uid_msgs = Vec::new();
         let mut summary_bullets = Vec::new();
@@ -290,28 +350,29 @@ impl ContextManager {
             }
         }
 
-        let mut summary_text = format!(
-            "[NON-DESTRUCTIVE COMPACTION SUMMARY - {} older messages condensed]",
-            older.len().saturating_sub(preserved_uid_msgs.len())
-        );
-        if !live_drop_uids.is_empty() {
-            let uid_list: Vec<&str> = live_drop_uids.iter().map(String::as_str).collect();
-            summary_text.push_str(&format!(
-                "\nLive non-Markov tape UIDs: {}",
-                uid_list.join(", ")
-            ));
-        }
-        if !summary_bullets.is_empty() {
-            summary_text.push('\n');
-            summary_text.push_str(&summary_bullets.join("\n"));
-        }
-
         let mut messages = prefix_msgs;
-        messages.push(ChatMessage::simple("system", summary_text));
-        messages.extend(preserved_uid_msgs);
-        messages.extend(recent.iter().cloned());
+        if !older.is_empty() {
+            let mut summary_text = format!(
+                "[NON-DESTRUCTIVE COMPACTION SUMMARY - {} older messages condensed]",
+                older.len().saturating_sub(preserved_uid_msgs.len())
+            );
+            if !live_drop_uids.is_empty() {
+                let uid_list: Vec<&str> = live_drop_uids.iter().map(String::as_str).collect();
+                summary_text.push_str(&format!(
+                    "\nLive non-Markov tape UIDs: {}",
+                    uid_list.join(", ")
+                ));
+            }
+            if !summary_bullets.is_empty() {
+                summary_text.push('\n');
+                summary_text.push_str(&summary_bullets.join("\n"));
+            }
+            messages.push(ChatMessage::simple("user", summary_text));
+            messages.extend(preserved_uid_msgs);
+        }
+        messages.extend(recent);
         if !tail_notes.is_empty() {
-            messages.push(ChatMessage::simple("user", tail_notes.join("\n")));
+            messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
         }
 
         let final_tokens = tool_schema_tokens
@@ -332,15 +393,18 @@ impl ContextManager {
 
 /// Cryptographically guarded self-editable working context projection (surpassing FreeHand's
 /// `transcript.json` by enforcing 4 hard invariants on every model edit):
-/// 1. `StablePrefix` and `ImmutableDirectiveSlot` live OUTSIDE the editable file.
+/// 1. `StablePrefix` and `ImmutableDirectiveSlot` live OUTSIDE the editable file; roles are
+///    strictly whitelisted to `user | assistant | tool`.
 /// 2. Every live UID in `TapeStore::live_drop_uids()` is re-pinned if pruned (`Drop != Discard`).
-/// 3. Forbidden Verifier/holdout keys are stripped before re-injection.
-/// 4. Orphaned `tool` / `tool_calls` pairs are repaired, with `.state/working_context.last_good.json`
-///    rollback if the upstream provider rejects a model-edited transcript with HTTP 400/422.
+/// 3. Full 33-key Verifier/raw-gate holdout markers are scrubbed across all fields & JSON args.
+/// 4. Strict adjacent `assistant(tool_calls) <-> tool` pairing is repaired, with out-of-band
+///    `~/.arah-agent/working_context_state/*.last_good.json` + in-memory rollback if the upstream
+///    provider rejects a model-edited transcript with HTTP 400/422.
 #[derive(Debug, Clone)]
 pub struct WorkingContextBridge {
     path: PathBuf,
     last_good_path: PathBuf,
+    last_good_items: Option<Vec<ChatMessage>>,
     last_written_sha: Option<String>,
     saved_len: usize,
     edited_pending: bool,
@@ -363,17 +427,215 @@ pub enum ContextEditOutcome {
     Malformed(String),
 }
 
+/// Complete 33-key Verifier secret, holdout & Arah v1.2.0 raw-gate leak list (parity with `actor_sandbox.rs`).
 const FORBIDDEN_CONTEXT_LEAKS: &[&str] = &[
+    // Verifier secret & holdout keys
     "sealing_token",
     "_seal",
     "_secret_token",
+    "holdout_score",
+    "holdout_scores",
     "holdout_logits",
     "holdout_predictions",
     "holdout_labels",
+    "holdout_split",
     "raw_holdout",
+    // Arah v1.2.0 `_FORBIDDEN_RAW_GATE_KEYS`
+    "gate_raw",
+    "raw_gate",
+    "raw_gate_score",
     "raw_gate_scores",
+    "raw_gate_delta",
+    "raw_gate_deltas",
+    "raw_gate_mean",
+    "raw_score",
+    "gate_score",
+    "gate_scores",
+    "gate_delta",
+    "gate_deltas",
+    "mean_gate_score",
+    "edit_gate_scores",
+    "baseline_gate_scores",
+    "item_scores",
+    "per_item_scores",
     "per_item_gate_scores",
+    "per_item_gate_deltas",
+    "control_mean_gains",
+    "mean_gain_over_baseline",
+    "marginal_gain_over_inference_only",
+    "marginal_gain_over_mechanical",
 ];
+
+fn is_invisible_or_control(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+fn find_char_subslice_ranges(
+    haystack: &[char],
+    spans: &[(usize, usize)],
+    needle: &[char],
+    out_ranges: &mut Vec<(usize, usize)>,
+) {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return;
+    }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack[i..i + needle.len()] == *needle {
+            let start_b = spans[i].0;
+            let end_b = spans[i + needle.len() - 1].1;
+            out_ranges.push((start_b, end_b));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Scrubs all 33 Verifier/holdout/raw-gate markers using case-insensitive + invisible-Unicode +
+/// separator/compact normalization while preserving benign prose like `"is_sealed"`.
+fn scrub_forbidden_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut clean_chars: Vec<char> = Vec::with_capacity(raw.len());
+    let mut clean_spans: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    let mut norm_chars: Vec<char> = Vec::with_capacity(raw.len());
+    let mut norm_spans: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    let mut compact_chars: Vec<char> = Vec::with_capacity(raw.len());
+    let mut compact_spans: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    let mut prev_sep = false;
+
+    for (byte_idx, ch) in raw.char_indices() {
+        let char_end = byte_idx + ch.len_utf8();
+        if is_invisible_or_control(ch) {
+            continue;
+        }
+        let lc = ch.to_ascii_lowercase();
+        clean_chars.push(lc);
+        clean_spans.push((byte_idx, char_end));
+
+        if lc.is_whitespace() || matches!(lc, '-' | '.' | '/' | '_') {
+            if !prev_sep {
+                norm_chars.push('_');
+                norm_spans.push((byte_idx, char_end));
+                prev_sep = true;
+            } else if lc == '_'
+                && let Some(last) = norm_spans.last_mut()
+            {
+                *last = (byte_idx, char_end);
+            }
+        } else {
+            norm_chars.push(lc);
+            norm_spans.push((byte_idx, char_end));
+            compact_chars.push(lc);
+            compact_spans.push((byte_idx, char_end));
+            prev_sep = false;
+        }
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    // Special boundary-checked `_seal` match (preserves `"is_sealed"`, `"unsealed"`, etc.)
+    let seal_needle: [char; 5] = ['_', 's', 'e', 'a', 'l'];
+    if clean_chars.len() >= seal_needle.len() {
+        let mut i = 0;
+        while i + seal_needle.len() <= clean_chars.len() {
+            if clean_chars[i..i + seal_needle.len()] == seal_needle {
+                let prev_alnum = i > 0 && clean_chars[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + seal_needle.len() < clean_chars.len()
+                    && clean_chars[i + seal_needle.len()].is_ascii_alphanumeric();
+                if !prev_alnum && !next_alnum {
+                    ranges.push((clean_spans[i].0, clean_spans[i + seal_needle.len() - 1].1));
+                    i += seal_needle.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    for &key in FORBIDDEN_CONTEXT_LEAKS {
+        if key == "_seal" {
+            continue;
+        }
+        let key_chars: Vec<char> = key.chars().collect();
+        find_char_subslice_ranges(&norm_chars, &norm_spans, &key_chars, &mut ranges);
+        let compact_key: Vec<char> = key.chars().filter(|&c| c != '_').collect();
+        find_char_subslice_ranges(&compact_chars, &compact_spans, &compact_key, &mut ranges);
+    }
+
+    if ranges.is_empty() {
+        return raw.to_string();
+    }
+
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            out.push_str(&raw[cursor..s]);
+        }
+        out.push_str("[REDACTED_VERIFIER_KEY]");
+        cursor = e;
+    }
+    if cursor < raw.len() {
+        out.push_str(&raw[cursor..]);
+    }
+    out
+}
+
+fn is_forbidden_json_key(key: &str) -> bool {
+    let scrubbed = scrub_forbidden_text(key);
+    scrubbed.contains("[REDACTED_VERIFIER_KEY]")
+}
+
+fn scrub_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                if is_forbidden_json_key(&k) {
+                    map.insert(
+                        "[REDACTED_VERIFIER_KEY]".to_string(),
+                        Value::String("[REDACTED_VERIFIER_VALUE]".to_string()),
+                    );
+                } else {
+                    scrub_json_value(&mut v);
+                    map.insert(k, v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_value(item);
+            }
+        }
+        Value::String(s) => {
+            *s = scrub_forbidden_text(s);
+        }
+        _ => {}
+    }
+}
 
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -381,9 +643,64 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+fn out_of_band_working_context_state_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".arah-agent")
+            .join("working_context_state");
+    }
+    std::env::temp_dir().join("arah-agent-working-context-state")
+}
+
+fn atomic_write_bytes(dest: &Path, bytes: &[u8], private_0600: bool) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if private_0600 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("context");
+    let tmp = dest.with_file_name(format!(".{fname}.{}.tmp", Uuid::new_v4().simple()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    if private_0600 {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_data()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if private_0600 {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 impl WorkingContextBridge {
     pub fn new(session_dir: impl AsRef<Path>, session_id: &str) -> Self {
-        let base = session_dir.as_ref().join("working_context");
+        let session_dir = session_dir.as_ref();
+        let base = session_dir.join("working_context");
         let safe_id: String = session_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -394,12 +711,13 @@ impl WorkingContextBridge {
             safe_id
         };
         let path = base.join(format!("{safe_id}.json"));
-        let last_good_path = base
-            .join(".state")
-            .join(format!("{safe_id}.last_good.json"));
+        let dir_hash = &sha256_hex_bytes(session_dir.to_string_lossy().as_bytes())[..12];
+        let last_good_path = out_of_band_working_context_state_dir()
+            .join(format!("{dir_hash}_{safe_id}.last_good.json"));
         Self {
             path,
             last_good_path,
+            last_good_items: None,
             last_written_sha: None,
             saved_len: 0,
             edited_pending: false,
@@ -419,29 +737,20 @@ impl WorkingContextBridge {
         self.save_snapshot(items, true)
     }
 
-    /// Atomically projects active history to `working_context.json` (and updates `.last_good.json`
-    /// only when `good == true && !self.edited_pending`).
+    /// Atomically projects active history to `working_context.json` (and updates out-of-band
+    /// `.last_good.json` + in-memory backup only when `good == true && !self.edited_pending`).
     pub fn save_snapshot(&mut self, items: &[ChatMessage], good: bool) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let doc = WorkingContextDoc {
             items: items.to_vec(),
         };
         let raw = serde_json::to_vec_pretty(&doc)?;
         let sha = sha256_hex_bytes(&raw);
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &raw)?;
-        fs::rename(&tmp, &self.path)?;
+        atomic_write_bytes(&self.path, &raw, false)?;
         self.last_written_sha = Some(sha);
         self.saved_len = items.len();
         if good && !self.edited_pending {
-            if let Some(parent) = self.last_good_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let tmp_g = self.last_good_path.with_extension("json.tmp");
-            fs::write(&tmp_g, &raw)?;
-            fs::rename(&tmp_g, &self.last_good_path)?;
+            self.last_good_items = Some(items.to_vec());
+            let _ = atomic_write_bytes(&self.last_good_path, &raw, true);
         }
         Ok(())
     }
@@ -498,84 +807,78 @@ impl WorkingContextBridge {
         )
     }
 
-    /// Rolls back to `.state/<id>.last_good.json` if an upstream API rejects a model-edited
-    /// transcript (HTTP 400 / 422 / unpaired tool call).
+    /// Rolls back to the in-memory / out-of-band `.last_good.json` snapshot if an upstream API
+    /// rejects a model-edited transcript (HTTP 400 / 422 / unpaired tool call).
     pub fn rollback_to_last_good(&mut self) -> Result<Option<Vec<ChatMessage>>> {
         self.edited_pending = false;
-        if !self.last_good_path.is_file() {
+        let items = if let Some(mem) = self.last_good_items.clone() {
+            mem
+        } else if self.last_good_path.is_file() {
+            let raw = fs::read(&self.last_good_path)?;
+            let doc: WorkingContextDoc = serde_json::from_slice(&raw)
+                .map_err(|e| ArahError::Runtime(format!("corrupt last_good snapshot: {e}")))?;
+            self.last_good_items = Some(doc.items.clone());
+            doc.items
+        } else {
             return Ok(None);
-        }
-        let raw = fs::read(&self.last_good_path)?;
-        let doc: WorkingContextDoc = serde_json::from_slice(&raw)
-            .map_err(|e| ArahError::Runtime(format!("corrupt last_good snapshot: {e}")))?;
-        self.save_snapshot(&doc.items, false)?;
-        Ok(Some(doc.items))
+        };
+        self.save_snapshot(&items, false)?;
+        Ok(Some(items))
     }
 
-    /// Enforces invariants (2) Tape `live_drop_uids`, (3) forbidden Verifier key redaction,
-    /// and (4) valid `assistant(tool_calls) <-> tool` pairing.
+    /// Enforces invariants:
+    /// (1) Strict role whitelisting (`user | assistant | tool`), non-empty & valid starting role,
+    /// (2) Tape `live_drop_uids` re-pinning (`Drop != Discard`),
+    /// (3) Full 33-key Verifier/raw-gate leak scrubbing across all fields & JSON args,
+    /// (4) Strictly adjacent `assistant(tool_calls) <-> tool` pairing.
     pub fn validate_and_seal_edit(
         mut items: Vec<ChatMessage>,
         live_drop_uids: &BTreeSet<String>,
     ) -> (Vec<ChatMessage>, Vec<String>, usize) {
-        // Invariant 3: Scrub any forbidden Verifier/holdout keys accidentally written into context
-        for m in &mut items {
-            let lower = m.content.to_ascii_lowercase();
-            if FORBIDDEN_CONTEXT_LEAKS.iter().any(|k| lower.contains(k)) {
-                let mut scrubbed = m.content.clone();
-                for k in FORBIDDEN_CONTEXT_LEAKS {
-                    if scrubbed.to_ascii_lowercase().contains(k) {
-                        scrubbed = scrubbed.replace(k, "[REDACTED_VERIFIER_KEY]");
-                    }
-                }
-                m.content = scrubbed;
-            }
-        }
-
-        // Invariant 4: Drop orphaned `role == "tool"` messages lacking a matching preceding call_id
-        let mut seen_call_ids = BTreeSet::new();
-        let mut cleaned = Vec::with_capacity(items.len());
         let mut repaired_pairs = 0usize;
-        for m in items {
-            if m.role == "assistant" {
-                for tc in &m.tool_calls {
-                    seen_call_ids.insert(tc.call_id.clone());
-                }
-                cleaned.push(m);
-            } else if m.role == "tool" {
-                if let Some(cid) = &m.tool_call_id
-                    && seen_call_ids.contains(cid)
-                {
-                    cleaned.push(m);
-                } else {
-                    repaired_pairs += 1;
-                }
-            } else {
-                cleaned.push(m);
+
+        // Invariant 3 & Invariant 1: Scrub forbidden Verifier/raw-gate leaks across all fields
+        // and strictly whitelist roles to `user | assistant | tool`.
+        for m in &mut items {
+            m.content = scrub_forbidden_text(&m.content);
+            if let Some(rc) = &mut m.reasoning_content {
+                *rc = scrub_forbidden_text(rc);
+            }
+            if let Some(tn) = &mut m.tool_name {
+                *tn = scrub_forbidden_text(tn);
+            }
+            for tc in &mut m.tool_calls {
+                tc.name = scrub_forbidden_text(&tc.name);
+                scrub_json_value(&mut tc.arguments);
+            }
+            m.ephemeral = false;
+
+            if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
+                m.role = "user".to_string();
+                m.content = format!("[context-note] {}", m.content);
+                m.tool_calls.clear();
+                m.tool_call_id = None;
+                m.tool_name = None;
+                repaired_pairs += 1;
+            } else if m.role == "user" && (!m.tool_calls.is_empty() || m.tool_call_id.is_some()) {
+                m.tool_calls.clear();
+                m.tool_call_id = None;
+                m.tool_name = None;
+                repaired_pairs += 1;
             }
         }
 
-        // Close any assistant tool_calls that no longer have a matching tool response
-        let responded_ids: BTreeSet<String> = cleaned
-            .iter()
-            .filter(|m| m.role == "tool")
-            .filter_map(|m| m.tool_call_id.clone())
-            .collect();
-        let mut final_items = Vec::with_capacity(cleaned.len());
-        for m in cleaned {
-            let missing: Vec<(String, String)> = if m.role == "assistant" {
-                m.tool_calls
-                    .iter()
-                    .filter(|tc| !responded_ids.contains(&tc.call_id))
-                    .map(|tc| (tc.call_id.clone(), tc.name.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            final_items.push(m);
-            for (cid, name) in missing {
-                repaired_pairs += 1;
-                final_items.push(ChatMessage {
+        // Invariant 4: Enforce strictly adjacent `assistant(tool_calls) <-> tool` pairing,
+        // dropping orphaned/misplaced/duplicate `tool` replies and closing unclosed `tool_calls`.
+        let mut final_items = Vec::with_capacity(items.len());
+        let mut expected_tools: Vec<(String, String)> = Vec::new();
+
+        let flush_missing = |expected: &mut Vec<(String, String)>,
+                             out: &mut Vec<ChatMessage>,
+                             repairs: &mut usize| {
+            for (cid, name) in expected.drain(..) {
+                *repairs += 1;
+                out.push(ChatMessage {
                     role: "tool".into(),
                     content: "{\"ok\":false,\"note\":\"pruned_by_context_edit\"}".into(),
                     entry_id: None,
@@ -584,9 +887,34 @@ impl WorkingContextBridge {
                     tool_name: Some(name),
                     reasoning_content: None,
                     thinking_signature: None,
+                    ephemeral: false,
                 });
             }
+        };
+
+        for m in items {
+            if m.role == "tool" {
+                if let Some(cid) = &m.tool_call_id
+                    && let Some(pos) = expected_tools.iter().position(|(id, _)| id == cid)
+                {
+                    expected_tools.remove(pos);
+                    final_items.push(m);
+                } else {
+                    repaired_pairs += 1;
+                }
+            } else {
+                flush_missing(&mut expected_tools, &mut final_items, &mut repaired_pairs);
+                if m.role == "assistant" && !m.tool_calls.is_empty() {
+                    for tc in &m.tool_calls {
+                        if !expected_tools.iter().any(|(id, _)| id == &tc.call_id) {
+                            expected_tools.push((tc.call_id.clone(), tc.name.clone()));
+                        }
+                    }
+                }
+                final_items.push(m);
+            }
         }
+        flush_missing(&mut expected_tools, &mut final_items, &mut repaired_pairs);
 
         // Invariant 2: Re-pin any live non-Markov Tape UID deleted by the model (`Drop != Discard`)
         let mut repinned = Vec::new();
@@ -603,6 +931,25 @@ impl WorkingContextBridge {
                     repinned.join(", ")
                 ),
             ));
+        }
+
+        // Invariant 1 (cont.): Ensure `final_items` is non-empty and starts with `"user"`
+        // (never `"assistant"` or `"tool"`).
+        if final_items.is_empty() {
+            final_items.push(ChatMessage::simple(
+                "user",
+                "[context-note] Working context cleared by edit; continue from active goal and live tape state.",
+            ));
+            repaired_pairs += 1;
+        } else if final_items[0].role != "user" {
+            final_items.insert(
+                0,
+                ChatMessage::simple(
+                    "user",
+                    "[context-note] Continuing conversation from edited working context.",
+                ),
+            );
+            repaired_pairs += 1;
         }
 
         (final_items, repinned, repaired_pairs)

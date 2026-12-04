@@ -57,6 +57,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
       <div class="session-list" id="session-list" role="list"></div>
       <div class="rail-foot">
         <div class="rail-stat"><span>Peers</span><span class="mono" id="stat-peers">0</span></div>
+        <div class="rail-stat"><span>Agents</span><span class="mono" id="stat-agents">0</span></div>
         <div class="rail-stat"><span>Pending Gates</span><span class="mono" id="stat-gates">0</span></div>
         <div class="rail-stat"><span>Guards</span><span class="mono" id="stat-guards">0</span></div>
       </div>
@@ -120,6 +121,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
     <aside class="inspector" id="inspector-pane" tabindex="-1" aria-label="Inspector">
       <div class="tab-bar" role="tablist" aria-label="Inspector views">
         <button class="tab active" role="tab" aria-selected="true" tabindex="0" data-tab="gates" type="button">Gates <span class="tab-badge" id="gates-badge" hidden>0</span></button>
+        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="agents" type="button">Agents <span class="tab-badge" id="agents-badge" hidden>0</span></button>
         <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="diffs" type="button">Diffs</button>
         <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="proofs" type="button">Proofs</button>
         <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="byos" type="button">BYOS</button>
@@ -746,6 +748,8 @@ kbd {
 .tab-bar {
   flex: 0 0 auto;
   display: flex;
+  overflow-x: auto;
+  white-space: nowrap;
   border-bottom: 1px solid var(--border);
   padding: 0 6px;
   gap: 2px;
@@ -758,7 +762,7 @@ kbd {
   font-family: inherit;
   font-size: var(--text-sm);
   font-weight: 550;
-  padding: 9px 9px 7px;
+  padding: 9px 7px 7px;
   cursor: pointer;
 }
 .tab:hover { color: var(--fg); }
@@ -1272,6 +1276,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['/verify', 'Inspect proofs, guards, and Lean 4 status'],
     ['/diff', 'Refresh workspace git diff in right inspector'],
     ['/gates', 'Focus pending SQLite WAL Decision Gates'],
+    ['/agents', 'Inspect live managed multi-harness agents'],
     ['/new', 'Create and switch to a fresh JSONL session'],
     ['/byos', 'Inspect Antigravity, Codex, Kimi, Claude CLIs'],
     ['/doctor', 'Run full environment health check'],
@@ -1280,6 +1285,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   const RPCS = [
     ['doctor', '{}', 'Full environment, Lean 4 & venv health check'],
     ['status', '{}', 'Daemon status, profile & pending gates'],
+    ['agent.list', '{}', 'List managed multi-harness agent sessions'],
     ['list_sessions', '{}', 'List workspace JSONL sessions'],
     ['list_gates', '{}', 'List active & decided SQLite Decision Gates'],
     ['list_guards', '{}', 'Locked monotonic security & scientific guards'],
@@ -1306,6 +1312,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     activeSessionId: '',
     entries: [],
     gates: [],
+    agents: [],
+    agentInspect: null,
     guards: [],
     diffText: '',
     proofBundles: [],
@@ -1347,6 +1355,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function derivePendingGates(s) {
     return (s.gates || []).filter((g) => !g.winner);
   }
+  function deriveAttentionAgents(s) {
+    return (s.agents || []).filter((a) => !a.stopped && (a.state === 'blocked' || a.unseen_done));
+  }
+  function deriveBlockedAgents(s) {
+    return (s.agents || []).filter((a) => !a.stopped && a.state === 'blocked');
+  }
   function deriveFilteredSessions(s) {
     const q = s.sessionFilter.trim().toLowerCase();
     if (!q) return s.sessions;
@@ -1358,8 +1372,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function derivePaletteItems(s) {
     const base = [
       { id: 'act:new', name: 'New Session', desc: 'Create fresh JSONL thread', run: () => createNewSession() },
-      { id: 'act:sync', name: 'Sync Workspace', desc: 'Refresh sessions, gates, diffs & proofs', run: () => syncAllData() },
+      { id: 'act:sync', name: 'Sync Workspace', desc: 'Refresh sessions, gates, agents, diffs & proofs', run: () => syncAllData() },
       { id: 'act:gates', name: 'Open Gates Tab', desc: 'Approve or reject pending Decision Gates', run: () => selectTab('gates') },
+      { id: 'act:agents', name: 'Open Agents Tab', desc: 'Inspect live multi-harness agent sessions', run: () => selectTab('agents') },
       { id: 'act:diffs', name: 'Open Diffs Tab', desc: 'Inspect live workspace unified diff', run: () => selectTab('diffs') },
       { id: 'act:proofs', name: 'Open Proofs Tab', desc: 'Audit arah-pce-v1 bundles & monotonic guards', run: () => selectTab('proofs') },
       { id: 'act:byos', name: 'Open BYOS Subscriptions', desc: 'Antigravity, Codex, Kimi, Claude CLI status', run: () => selectTab('byos') },
@@ -1645,8 +1660,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
     // 3c. Left rail stats & session list (NEVER touches #session-filter input focus!)
     const pendingGates = derivePendingGates(s);
-    if (changed(s, prev, ['health', 'gates', 'guards', 'sessions', 'activeSessionId', 'sessionFilter', 'transport'])) {
+    const attentionAgents = deriveAttentionAgents(s);
+    const blockedAgents = deriveBlockedAgents(s);
+    if (changed(s, prev, ['health', 'gates', 'agents', 'guards', 'sessions', 'activeSessionId', 'sessionFilter', 'transport'])) {
       el('stat-peers').textContent = String((s.health && s.health.connected_peers) ?? 0);
+      const activeAgentsCount = (s.agents || []).filter((a) => !a.stopped).length;
+      el('stat-agents').textContent = String(activeAgentsCount);
       el('stat-gates').textContent = String(pendingGates.length);
       el('stat-guards').textContent = String(s.guards.length);
 
@@ -1710,8 +1729,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       scrollTimelineIfPinned();
     }
 
-    // 3e. Attached Priority Banner Stack (Notice / Lag + Pending Decision Gates)
-    if (changed(s, prev, ['gates', 'noticeBanner'])) {
+    // 3e. Attached Priority Banner Stack (Notice / Lag + Pending Decision Gates + Blocked Agents)
+    if (changed(s, prev, ['gates', 'agents', 'noticeBanner'])) {
       const bStack = el('banner-stack');
       clearNode(bStack);
       if (s.noticeBanner) {
@@ -1722,6 +1741,27 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         dis.addEventListener('click', () => store.update({ noticeBanner: '' }));
         nc.appendChild(dis);
         bStack.appendChild(nc);
+      }
+      for (const ag of blockedAgents.slice(0, 3)) {
+        const card = mk('div', 'banner-card warn');
+        const left = mk('div', '');
+        left.appendChild(mk('strong', 'mono', `${ag.name} (${ag.id}): `));
+        left.appendChild(document.createTextNode(`Managed agent [${ag.kind || 'harness'}] is blocked awaiting attention.`));
+        const acts = mk('div', 'banner-actions');
+        const inspBtn = mk('button', 'btn primary sm', 'Inspect');
+        inspBtn.type = 'button';
+        inspBtn.addEventListener('click', () => {
+          selectTab('agents');
+          inspectAgentOutput(ag.id);
+        });
+        const stopBtn = mk('button', 'btn danger sm', 'Stop');
+        stopBtn.type = 'button';
+        stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
+        acts.appendChild(inspBtn);
+        acts.appendChild(stopBtn);
+        card.appendChild(left);
+        card.appendChild(acts);
+        bStack.appendChild(card);
       }
       for (const g of pendingGates.slice(0, 3)) {
         const card = mk('div', 'banner-card warn');
@@ -1798,10 +1838,15 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
 
     // 3h. Inspector tabs & body (slice-guarded so typing NEVER clobbers RPC inputs!)
-    if (changed(s, prev, ['gates', 'activeTab'])) {
+    if (changed(s, prev, ['gates', 'agents', 'activeTab'])) {
       const gBadge = el('gates-badge');
       gBadge.hidden = pendingGates.length === 0;
       gBadge.textContent = String(pendingGates.length);
+      const aBadge = el('agents-badge');
+      if (aBadge) {
+        aBadge.hidden = attentionAgents.length === 0;
+        aBadge.textContent = String(attentionAgents.length);
+      }
       document.querySelectorAll('.tab').forEach((t) => {
         const act = t.dataset.tab === s.activeTab;
         t.classList.toggle('active', act);
@@ -1811,6 +1856,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
     const inspectorSliceKeys = {
       gates: ['activeTab', 'transport', 'gates'],
+      agents: ['activeTab', 'transport', 'agents', 'agentInspect'],
       diffs: ['activeTab', 'transport', 'diffText'],
       proofs: ['activeTab', 'transport', 'guards', 'proofBundles', 'proofVerifyResult'],
       byos: ['activeTab', 'transport', 'byosClis'],
@@ -1951,6 +1997,85 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         listSec.appendChild(row);
       }
       body.appendChild(listSec);
+      return;
+    }
+
+    if (s.activeTab === 'agents') {
+      const sec = mk('section', 'insp-section');
+      const head = mk('div', 'section-head');
+      head.appendChild(mk('span', '', 'Managed Multi-Harness Agents'));
+      const refBtn = mk('button', 'btn sm', 'Refresh');
+      refBtn.type = 'button';
+      refBtn.addEventListener('click', () => syncAgents());
+      head.appendChild(refBtn);
+      sec.appendChild(head);
+      sec.appendChild(mk('div', 'meta-text', 'Live lifecycle tracking across arah-agent, Claude, Codex, Antigravity, Kimi, Pi, OpenCode, Gemini, and Cursor.'));
+      body.appendChild(sec);
+
+      const listSec = mk('section', 'insp-section');
+      if (!s.agents.length) {
+        listSec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No managed agents running.' : 'Connect E2EE to inspect managed agents.'));
+      }
+      for (const ag of s.agents) {
+        const row = mk('div', 'insp-row');
+        const top = mk('div', 'section-head');
+        top.appendChild(mk('span', 'mono', `${ag.name} (${ag.id})`));
+        const badges = mk('div', 'banner-actions');
+        const stateText = ag.stopped ? 'stopped' : (ag.state || 'unknown');
+        const pillCls = ag.stopped ? 'pill err'
+          : ag.state === 'blocked' ? 'pill warn'
+          : (ag.state === 'working' || ag.state === 'done') ? 'pill ok'
+          : 'pill';
+        badges.appendChild(mk('span', pillCls, stateText));
+        if (ag.unseen_done) {
+          badges.appendChild(mk('span', 'pill warn', 'unseen done'));
+        }
+        top.appendChild(badges);
+        row.appendChild(top);
+
+        const metaParts = [ag.kind || 'unknown'];
+        if (ag.dag_node_id) metaParts.push('dag:' + ag.dag_node_id);
+        if (ag.source) metaParts.push(ag.source);
+        if (ag.pid) metaParts.push('pid:' + ag.pid);
+        row.appendChild(mk('div', 'mono meta-text', metaParts.join(' · ')));
+
+        const acts = mk('div', 'banner-actions');
+        acts.style.marginTop = '8px';
+        const readBtn = mk('button', 'btn sm', 'Read');
+        readBtn.type = 'button';
+        readBtn.addEventListener('click', () => inspectAgentOutput(ag.id));
+        const explainBtn = mk('button', 'btn sm', 'Explain');
+        explainBtn.type = 'button';
+        explainBtn.addEventListener('click', () => explainManagedAgent(ag.id));
+        const seenBtn = mk('button', 'btn ok sm', 'Mark Seen');
+        seenBtn.type = 'button';
+        seenBtn.disabled = !ag.unseen_done;
+        seenBtn.addEventListener('click', () => markAgentSeen(ag.id));
+        const stopBtn = mk('button', 'btn danger sm', 'Stop');
+        stopBtn.type = 'button';
+        stopBtn.disabled = Boolean(ag.stopped);
+        stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
+        acts.appendChild(readBtn);
+        acts.appendChild(explainBtn);
+        acts.appendChild(seenBtn);
+        acts.appendChild(stopBtn);
+        row.appendChild(acts);
+        listSec.appendChild(row);
+      }
+      body.appendChild(listSec);
+
+      if (s.agentInspect) {
+        const detSec = mk('section', 'insp-section');
+        const detHead = mk('div', 'section-head');
+        detHead.appendChild(mk('span', 'mono', `${s.agentInspect.mode}: ${s.agentInspect.target}`));
+        const clrBtn = mk('button', 'btn sm', 'Clear');
+        clrBtn.type = 'button';
+        clrBtn.addEventListener('click', () => store.update({ agentInspect: null }));
+        detHead.appendChild(clrBtn);
+        detSec.appendChild(detHead);
+        detSec.appendChild(mk('pre', 'code-pre', s.agentInspect.text || ''));
+        body.appendChild(detSec);
+      }
       return;
     }
 
@@ -2257,6 +2382,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       upsertStreamToolCard(found);
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
+    } else if (topic === 'agent.status_changed' || topic === 'agent.attention' || topic === 'agent.completed') {
+      if (topic === 'agent.attention' && p.name) {
+        store.update({ noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) requires attention (${p.state || 'blocked'}).` });
+      } else if (topic === 'agent.completed' && p.name) {
+        store.update({ noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) completed.` });
+      }
+      syncAgents();
     } else if (topic === 'peer.connected' || topic === 'peer.disconnected') {
       pollHealthOnce();
     } else if (topic === 'stream.lagged') {
@@ -2287,6 +2419,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       activeClient.call('byos_status', {}),
       activeClient.call('list_models', {}),
       activeClient.call('list_files', { limit: 120 }),
+      activeClient.call('agent.list', {}),
     ]);
     const val = (i) => (results[i] && results[i].status === 'fulfilled' ? results[i].value : null);
     const doc = val(0);
@@ -2298,6 +2431,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const byos = val(6);
     const modelsRes = val(7);
     const filesRes = val(8);
+    const agentsRes = val(9);
 
     const cur = store.getSnapshot();
     const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || cur.activeSessionId;
@@ -2324,7 +2458,57 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (Array.isArray(byos)) patch.byosClis = byos;
     if (modelsRes && Array.isArray(modelsRes.models)) patch.models = modelsRes.models;
     if (filesRes && Array.isArray(filesRes.files)) patch.workspaceFiles = filesRes.files;
+    if (agentsRes && Array.isArray(agentsRes.agents)) patch.agents = agentsRes.agents;
     store.update(patch);
+  }
+
+  async function syncAgents() {
+    if (!activeClient) return;
+    try {
+      const res = await activeClient.call('agent.list', {});
+      store.update({ agents: (res && Array.isArray(res.agents)) ? res.agents : [] });
+    } catch (_) {}
+  }
+
+  async function inspectAgentOutput(target) {
+    if (!activeClient) return;
+    try {
+      const res = await activeClient.call('agent.read', { target, lines: 80 });
+      const text = (res && typeof res.text === 'string' && res.text)
+        ? res.text
+        : (res && Array.isArray(res.lines) ? res.lines.join('\n') : '');
+      store.update({ agentInspect: { mode: 'Output', target, text: text || '(no output)' } });
+    } catch (err) {
+      store.update({ agentInspect: { mode: 'Output Error', target, text: String(err.message || err) } });
+    }
+  }
+
+  async function explainManagedAgent(target) {
+    if (!activeClient) return;
+    try {
+      const res = await activeClient.call('agent.explain', { target });
+      store.update({ agentInspect: { mode: 'Explain', target, text: JSON.stringify(res, null, 2) } });
+    } catch (err) {
+      store.update({ agentInspect: { mode: 'Explain Error', target, text: String(err.message || err) } });
+    }
+  }
+
+  async function markAgentSeen(target) {
+    if (!activeClient) return;
+    try {
+      await activeClient.call('agent.mark_seen', { target });
+      await syncAgents();
+    } catch (_) {}
+  }
+
+  async function stopManagedAgent(target) {
+    if (!activeClient) return;
+    try {
+      await activeClient.call('agent.stop', { target });
+      await syncAgents();
+    } catch (err) {
+      store.update({ noticeBanner: 'Failed to stop agent: ' + String(err.message || err) });
+    }
   }
 
   async function syncGates() {
@@ -2447,6 +2631,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
     if (text === '/diff') { inp.value = ''; resizeComposer(); selectTab('diffs'); await syncDiff(); return; }
     if (text === '/gates') { inp.value = ''; resizeComposer(); selectTab('gates'); await syncGates(); return; }
+    if (text === '/agents') { inp.value = ''; resizeComposer(); selectTab('agents'); await syncAgents(); return; }
     if (text === '/verify') { inp.value = ''; resizeComposer(); selectTab('proofs'); await syncProofs(); return; }
     if (text === '/byos') { inp.value = ''; resizeComposer(); selectTab('byos'); await syncByos(); return; }
     if (text === '/new') { inp.value = ''; resizeComposer(); await createNewSession(); return; }

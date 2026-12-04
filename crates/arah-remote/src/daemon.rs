@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -35,7 +35,10 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use arah_config::RemoteConfig;
-use arah_runtime::{AgentLifecycleState, AgentStateTransition, ManagedAgentSupervisor};
+use arah_runtime::{
+    AgentLifecycleState, AgentStateTransition, DispatchStatus, ManagedAgentSupervisor,
+    OrchestrationDAG,
+};
 use arah_types::{ArahError, Result};
 
 use crate::e2ee::{
@@ -105,6 +108,33 @@ fn is_private_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
 }
 
+/// Security policy enforced on daemon RPCs (especially remote WebSocket clients).
+#[derive(Debug, Clone)]
+pub struct DaemonSecurityPolicy {
+    pub allow_shell_tool: bool,
+    pub blocked_shell_patterns: Vec<String>,
+    pub workspace_root: Option<PathBuf>,
+    pub allow_remote_custom_cmd: bool,
+}
+
+impl Default for DaemonSecurityPolicy {
+    fn default() -> Self {
+        Self {
+            allow_shell_tool: true,
+            blocked_shell_patterns: Vec::new(),
+            workspace_root: None,
+            allow_remote_custom_cmd: false,
+        }
+    }
+}
+
+/// Transport origin of an incoming daemon RPC request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcOrigin {
+    LocalUnix,
+    RemoteWs,
+}
+
 struct TokenRecord {
     expires_at: Instant,
     revoked: bool,
@@ -118,6 +148,8 @@ pub struct DaemonState {
     pub rpc: Arc<dyn RpcHandler>,
     pub events: Arc<EventStreamRing>,
     pub managed_agents: Arc<ManagedAgentSupervisor>,
+    security_policy: std::sync::RwLock<DaemonSecurityPolicy>,
+    dag: Arc<std::sync::RwLock<Option<Arc<OrchestrationDAG>>>>,
     shutting_down: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     tokens: Mutex<HashMap<String, TokenRecord>>,
@@ -136,9 +168,15 @@ impl DaemonState {
             DEFAULT_EVENT_RING_CAPACITY,
         ));
         let managed_agents = Arc::new(ManagedAgentSupervisor::new());
+        let dag: Arc<std::sync::RwLock<Option<Arc<OrchestrationDAG>>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let dispatches_for_agents: Arc<std::sync::Mutex<HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let events_for_agents = Arc::clone(&events);
+        let dag_for_agents = Arc::clone(&dag);
         managed_agents.set_transition_listener(Arc::new(move |tr: AgentStateTransition| {
             emit_agent_lifecycle_events(&events_for_agents, &tr);
+            sync_agent_transition_to_dag(&dag_for_agents, &dispatches_for_agents, &tr);
         }));
         Self {
             config,
@@ -146,11 +184,36 @@ impl DaemonState {
             rpc,
             events,
             managed_agents,
+            security_policy: std::sync::RwLock::new(DaemonSecurityPolicy::default()),
+            dag,
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             tokens: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Configures the runtime security policy enforced on daemon RPCs.
+    pub fn set_security_policy(&self, policy: DaemonSecurityPolicy) {
+        if let Ok(mut guard) = self.security_policy.write() {
+            *guard = policy;
+        }
+    }
+
+    /// Returns a snapshot of the active daemon security policy.
+    pub fn security_policy(&self) -> DaemonSecurityPolicy {
+        self.security_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Attaches a SQLite WAL [`OrchestrationDAG`] so managed agents linked via `dag_node_id`
+    /// automatically start and settle DAG dispatches on lifecycle transitions.
+    pub fn attach_dag(&self, dag: Arc<OrchestrationDAG>) {
+        if let Ok(mut guard) = self.dag.write() {
+            *guard = Some(dag);
         }
     }
 
@@ -166,13 +229,17 @@ impl DaemonState {
         *self.last_activity.lock().await = Instant::now();
     }
 
-    /// Evaluates whether the daemon has exceeded `remote.idle_hibernation_minutes` with zero active peers.
+    /// Evaluates whether the daemon has exceeded `remote.idle_hibernation_minutes` with zero
+    /// active peers and zero active running managed agents.
     pub async fn idle_hibernation_ready(&self) -> bool {
         if self.config.idle_hibernation_minutes == 0 {
             return false;
         }
         let peer_count = self.peers.lock().await.len();
         if peer_count > 0 {
+            return false;
+        }
+        if self.managed_agents.active_agent_count() > 0 {
             return false;
         }
         let elapsed = self.last_activity.lock().await.elapsed();
@@ -307,7 +374,7 @@ impl DaemonState {
 
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -366,6 +433,16 @@ impl RunningDaemon {
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
+        self.state.begin_shutdown();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            jh.abort();
+        }
+        if let Some(uh) = self.unix_join_handle.take() {
+            uh.abort();
+        }
         if !self.socket_cleaned
             && let Some(ref path) = self.unix_socket_path
         {
@@ -391,8 +468,76 @@ fn emit_agent_lifecycle_events(events: &EventStreamRing, tr: &AgentStateTransiti
     if tr.state == AgentLifecycleState::Blocked {
         events.publish("agent.attention", payload.clone());
     }
-    if tr.previous_state == AgentLifecycleState::Working && tr.state == AgentLifecycleState::Done {
+    if tr.state == AgentLifecycleState::Done && tr.previous_state != AgentLifecycleState::Done {
         events.publish("agent.completed", payload);
+    }
+}
+
+fn sync_agent_transition_to_dag(
+    dag_slot: &std::sync::RwLock<Option<Arc<OrchestrationDAG>>>,
+    dispatches_slot: &std::sync::Mutex<HashMap<String, String>>,
+    tr: &AgentStateTransition,
+) {
+    let Some(node_id) = tr
+        .dag_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(dag) = dag_slot.read().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+
+    if tr.reason == "started" {
+        if let Ok(rec) = dag.start_dispatch(node_id, &tr.agent_id)
+            && let Ok(mut map) = dispatches_slot.lock()
+        {
+            map.insert(tr.agent_id.clone(), rec.dispatch_id);
+        }
+        return;
+    }
+
+    if tr.state == AgentLifecycleState::Done && tr.previous_state != AgentLifecycleState::Done {
+        let dispatch_id = dispatches_slot
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&tr.agent_id));
+        if let Some(did) = dispatch_id {
+            let note = format!(
+                "managed agent {} ({}) completed ({})",
+                tr.name, tr.agent_id, tr.reason
+            );
+            let _ = dag.settle_dispatch(&did, DispatchStatus::Settled, Some(0), Some(&note));
+        }
+        return;
+    }
+
+    if tr.reason == "stopped" {
+        let dispatch_id = dispatches_slot
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&tr.agent_id));
+        if let Some(did) = dispatch_id {
+            let note = format!("managed agent {} ({}) stopped", tr.name, tr.agent_id);
+            let _ = dag.settle_dispatch(&did, DispatchStatus::Destroyed, None, Some(&note));
+        }
+        return;
+    }
+
+    if tr.reason == "process_exited" && tr.state != AgentLifecycleState::Done {
+        let dispatch_id = dispatches_slot
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&tr.agent_id));
+        if let Some(did) = dispatch_id {
+            let note = format!(
+                "managed agent {} ({}) exited without completion",
+                tr.name, tr.agent_id
+            );
+            let _ = dag.settle_dispatch(&did, DispatchStatus::Ended, None, Some(&note));
+        }
     }
 }
 
@@ -409,10 +554,12 @@ fn cleanup_unix_socket(path: &Path) {
 fn cleanup_unix_socket(_path: &Path) {}
 
 #[cfg(unix)]
-fn bind_owner_only_unix_socket(path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+fn bind_owner_only_unix_socket(path: &Path) -> Result<(UnixListener, u32)> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
         std::fs::create_dir_all(parent).map_err(|e| {
             ArahError::Remote(format!(
                 "failed to create parent directory for unix socket '{}': {e}",
@@ -429,7 +576,7 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<UnixListener> {
                     path.display()
                 )));
             }
-            // Refuse to steal a socket actively bound by another daemon; remove only if stale.
+            // Refuse to steal an active or inaccessible socket; treat ONLY ConnectionRefused/NotFound as stale.
             match std::os::unix::net::UnixStream::connect(path) {
                 Ok(_) => {
                     return Err(ArahError::Remote(format!(
@@ -437,13 +584,20 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<UnixListener> {
                         path.display()
                     )));
                 }
-                Err(_) => {
-                    std::fs::remove_file(path).map_err(|e| {
-                        ArahError::Remote(format!(
-                            "failed to remove stale unix socket '{}': {e}",
-                            path.display()
-                        ))
-                    })?;
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    // Stale socket: atomic rename below will replace it without an unlinked gap.
+                }
+                Err(err) => {
+                    return Err(ArahError::Security(format!(
+                        "refusing to replace unix socket '{}' ({}): {err}",
+                        path.display(),
+                        err.kind()
+                    )));
                 }
             }
         }
@@ -456,22 +610,63 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<UnixListener> {
         }
     }
 
-    let listener = UnixListener::bind(path).map_err(|e| {
-        ArahError::Remote(format!(
-            "failed to bind unix socket '{}': {e}",
-            path.display()
-        ))
-    })?;
+    // Zero-TOCTOU bind: create 0o700 sibling staging dir, bind + chmod 0o600 inside it,
+    // atomically rename onto `path`, then remove the empty staging dir.
+    let stage_id = Uuid::new_v4().simple().to_string();
+    let stage_dir = parent.join(format!(".as_{}", &stage_id[..8]));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|e| {
+            ArahError::Security(format!(
+                "failed to create 0o700 staging directory '{}' for unix socket: {e}",
+                stage_dir.display()
+            ))
+        })?;
 
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        let _ = std::fs::remove_file(path);
+    let stage_sock = stage_dir.join("s");
+    let listener = match UnixListener::bind(&stage_sock) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(ArahError::Remote(format!(
+                "failed to bind staged unix socket '{}': {e}",
+                stage_sock.display()
+            )));
+        }
+    };
+
+    if let Err(err) = std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))
+    {
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(ArahError::Security(format!(
             "failed to set 0o600 permissions on unix socket '{}': {err}",
-            path.display()
+            stage_sock.display()
         )));
     }
 
-    Ok(listener)
+    if let Err(err) = std::fs::rename(&stage_sock, path) {
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(ArahError::Remote(format!(
+            "failed to atomically install unix socket '{}': {err}",
+            path.display()
+        )));
+    }
+    let _ = std::fs::remove_dir(&stage_dir);
+
+    let owner_uid = std::fs::symlink_metadata(path)
+        .map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            ArahError::Security(format!(
+                "failed to inspect owner uid on unix socket '{}': {e}",
+                path.display()
+            ))
+        })?
+        .uid();
+
+    Ok((listener, owner_uid))
 }
 
 /// Starts the Axum HTTP + WebSocket remote daemon (bind `port = 0` for OS-assigned test port),
@@ -506,8 +701,8 @@ pub async fn start_daemon(
     #[cfg(unix)]
     let (unix_socket_path, unix_listener) = if !unix_socket_cfg.is_empty() {
         let path = PathBuf::from(&unix_socket_cfg);
-        let ul = bind_owner_only_unix_socket(&path)?;
-        (Some(path), Some(ul))
+        let (ul, owner_uid) = bind_owner_only_unix_socket(&path)?;
+        (Some(path), Some((ul, owner_uid)))
     } else {
         (None, None)
     };
@@ -559,10 +754,10 @@ pub async fn start_daemon(
     });
 
     #[cfg(unix)]
-    let unix_join_handle = unix_listener.map(|ul| {
+    let unix_join_handle = unix_listener.map(|(ul, owner_uid)| {
         let unix_state = Arc::clone(&state);
         tokio::spawn(async move {
-            serve_unix_listener(ul, unix_state).await;
+            serve_unix_listener(ul, owner_uid, unix_state).await;
         })
     });
     #[cfg(not(unix))]
@@ -774,6 +969,34 @@ async fn handle_ws_upgrade(
         .on_upgrade(move |socket| serve_ws_session(socket, state, remote))
 }
 
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: SocketAddr) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -889,7 +1112,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         Close,
     }
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<OutFrame>(256);
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             match frame {
                 OutFrame::Encrypted(payload) => {
@@ -915,8 +1138,9 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
             }
         }
     });
+    let mut writer_guard = AbortOnDrop::new(writer_handle.abort_handle());
 
-    let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut push_tasks = JoinSet::new();
     let mut rpc_tasks = JoinSet::new();
     let rpc_sem = Arc::new(Semaphore::new(16));
     let mut shutdown_rx = state.subscribe_shutdown();
@@ -928,13 +1152,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
 
         let next_msg = tokio::select! {
             biased;
-            _ = async {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 let _ = out_tx.try_send(OutFrame::Close);
                 break;
             }
@@ -984,10 +1202,10 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if method == "subscribe_events" {
-            if push_task.is_none() {
+            if push_tasks.is_empty() {
                 let mut rx = state.events.subscribe();
                 let tx_ev = out_tx.clone();
-                push_task = Some(tokio::spawn(async move {
+                push_tasks.spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
@@ -1011,7 +1229,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                }));
+                });
             }
             let _ = out_tx
                 .send(OutFrame::Encrypted(json!({
@@ -1023,15 +1241,32 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
             continue;
         }
 
+        // Apply backpressure BEFORE spawning so a client cannot queue unbounded RPC tasks!
+        let permit = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = out_tx.try_send(OutFrame::Close);
+                break;
+            }
+            res = Arc::clone(&rpc_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+
         let state_c = Arc::clone(&state);
         let session_c = session_id.clone();
         let tx_c = out_tx.clone();
-        let sem_c = Arc::clone(&rpc_sem);
         rpc_tasks.spawn(async move {
-            let Ok(_permit) = sem_c.acquire_owned().await else {
-                return;
-            };
-            let rpc_res = dispatch_rpc(&state_c, &session_c, &method, params).await;
+            let _permit = permit;
+            let rpc_res = dispatch_rpc_with_origin(
+                &state_c,
+                &session_c,
+                RpcOrigin::RemoteWs,
+                &method,
+                params,
+            )
+            .await;
 
             let resp_payload = match rpc_res {
                 Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
@@ -1042,11 +1277,15 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
     }
 
     rpc_tasks.abort_all();
-    if let Some(pt) = push_task {
-        pt.abort();
-    }
+    push_tasks.abort_all();
     drop(out_tx);
-    let _ = writer_handle.await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+    }
+    writer_guard.disarm();
     state.unregister_peer(&session_id).await;
 }
 
@@ -1055,6 +1294,22 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
 pub async fn dispatch_rpc(
     state: &Arc<DaemonState>,
     peer_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let origin = if peer_id.starts_with("unix_") {
+        RpcOrigin::LocalUnix
+    } else {
+        RpcOrigin::RemoteWs
+    };
+    dispatch_rpc_with_origin(state, peer_id, origin, method, params).await
+}
+
+/// Origin-aware unified RPC dispatcher enforcing [`DaemonSecurityPolicy`] on remote clients.
+pub async fn dispatch_rpc_with_origin(
+    state: &Arc<DaemonState>,
+    peer_id: &str,
+    origin: RpcOrigin,
     method: &str,
     params: Value,
 ) -> Result<Value> {
@@ -1081,7 +1336,16 @@ pub async fn dispatch_rpc(
             Ok(json!({"ticket": ticket}))
         }
         "agent.list" => {
-            let agents = state.managed_agents.list_agents().await;
+            let dag_filter = params
+                .get("dag_node_id")
+                .or_else(|| params.get("dag_node"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut agents = state.managed_agents.list_agents().await;
+            if let Some(node_id) = dag_filter {
+                agents.retain(|a| a.dag_node_id.as_deref() == Some(node_id));
+            }
             Ok(json!({"agents": agents}))
         }
         "agent.get" => {
@@ -1090,6 +1354,7 @@ pub async fn dispatch_rpc(
             serde_json::to_value(info).map_err(ArahError::from)
         }
         "agent.start" => {
+            let policy = state.security_policy();
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
@@ -1100,12 +1365,67 @@ pub async fn dispatch_rpc(
                 .or_else(|| params.get("harness_kind"))
                 .and_then(Value::as_str)
                 .unwrap_or("arah-agent");
-            let cwd = params
+            let mut cwd = params
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
                 .unwrap_or_default();
             let custom_cmd = parse_string_vec(&params, &["custom_cmd", "command", "cmd"]);
+
+            if let Some(ref cmd) = custom_cmd {
+                if !policy.allow_shell_tool {
+                    return Err(ArahError::Security(
+                        "agent.start custom_cmd rejected: allow_shell_tool=false".into(),
+                    ));
+                }
+                if origin == RpcOrigin::RemoteWs && !policy.allow_remote_custom_cmd {
+                    return Err(ArahError::Security(
+                        "agent.start custom_cmd rejected over remote WebSocket (allow_remote_custom_cmd=false)".into(),
+                    ));
+                }
+                let joined_lower = cmd.join(" ").to_ascii_lowercase();
+                for pat in &policy.blocked_shell_patterns {
+                    let trimmed = pat.trim();
+                    if !trimmed.is_empty() && joined_lower.contains(&trimmed.to_ascii_lowercase()) {
+                        return Err(ArahError::Security(format!(
+                            "agent.start custom_cmd matches blocked shell pattern '{trimmed}'"
+                        )));
+                    }
+                }
+            }
+
+            if origin == RpcOrigin::RemoteWs
+                && let Some(ref root) = policy.workspace_root
+            {
+                let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+                    ArahError::Security(format!(
+                        "agent.start workspace_root '{}' could not be resolved: {e}",
+                        root.display()
+                    ))
+                })?;
+                let candidate = if cwd.as_os_str().is_empty() {
+                    canonical_root.clone()
+                } else if cwd.is_relative() {
+                    canonical_root.join(&cwd)
+                } else {
+                    cwd.clone()
+                };
+                let canonical_cwd = std::fs::canonicalize(&candidate).map_err(|e| {
+                    ArahError::Security(format!(
+                        "agent.start cwd '{}' could not be resolved inside workspace_root: {e}",
+                        candidate.display()
+                    ))
+                })?;
+                if !canonical_cwd.starts_with(&canonical_root) {
+                    return Err(ArahError::Security(format!(
+                        "agent.start cwd '{}' escapes workspace_root '{}'",
+                        canonical_cwd.display(),
+                        canonical_root.display()
+                    )));
+                }
+                cwd = canonical_cwd;
+            }
+
             let dag_node_id = params
                 .get("dag_node_id")
                 .and_then(Value::as_str)
@@ -1136,21 +1456,43 @@ pub async fn dispatch_rpc(
         "agent.wait" => {
             let target = extract_agent_target(&params, "agent.wait")?;
             let mut until_states = Vec::new();
-            if let Some(arr) = params
+            if let Some(val) = params
                 .get("until_states")
                 .or_else(|| params.get("states"))
-                .and_then(Value::as_array)
+                .or_else(|| params.get("until"))
             {
-                for item in arr {
-                    let raw = item.as_str().ok_or_else(|| {
-                        ArahError::Remote(
-                            "agent.wait 'until_states' entries must be strings".into(),
-                        )
-                    })?;
-                    let st = AgentLifecycleState::parse_str(raw).ok_or_else(|| {
-                        ArahError::Remote(format!("agent.wait unknown lifecycle state '{raw}'"))
-                    })?;
-                    until_states.push(st);
+                match val {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            let raw = item.as_str().ok_or_else(|| {
+                                ArahError::Remote(
+                                    "agent.wait 'until_states' entries must be strings".into(),
+                                )
+                            })?;
+                            let st = AgentLifecycleState::parse_str(raw).ok_or_else(|| {
+                                ArahError::Remote(format!(
+                                    "agent.wait unknown lifecycle state '{raw}'"
+                                ))
+                            })?;
+                            until_states.push(st);
+                        }
+                    }
+                    Value::String(raw_csv) => {
+                        for raw in raw_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let st = AgentLifecycleState::parse_str(raw).ok_or_else(|| {
+                                ArahError::Remote(format!(
+                                    "agent.wait unknown lifecycle state '{raw}'"
+                                ))
+                            })?;
+                            until_states.push(st);
+                        }
+                    }
+                    Value::Null => {}
+                    _ => {
+                        return Err(ArahError::Remote(
+                            "agent.wait 'until_states'/'until' must be a string or array of strings".into(),
+                        ));
+                    }
                 }
             }
             let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
@@ -1176,10 +1518,20 @@ pub async fn dispatch_rpc(
             serde_json::to_value(report).map_err(ArahError::from)
         }
         "agent.report_state" => {
+            if origin != RpcOrigin::LocalUnix {
+                return Err(ArahError::Security(
+                    "agent.report_state is restricted to local Unix socket clients".into(),
+                ));
+            }
             let target = extract_agent_target(&params, "agent.report_state")?;
             let seq = params.get("seq").and_then(Value::as_u64).ok_or_else(|| {
                 ArahError::Remote("agent.report_state requires integer 'seq'".into())
             })?;
+            if seq == 0 || seq == u64::MAX {
+                return Err(ArahError::Security(format!(
+                    "agent.report_state invalid monotonic seq {seq}"
+                )));
+            }
             let raw_state = params.get("state").and_then(Value::as_str).ok_or_else(|| {
                 ArahError::Remote("agent.report_state requires string 'state'".into())
             })?;
@@ -1209,7 +1561,17 @@ pub async fn dispatch_rpc(
             serde_json::to_value(info).map_err(ArahError::from)
         }
         "agent.reload_manifests" => {
-            let dir = params.get("dir").and_then(Value::as_str).map(PathBuf::from);
+            let dir = params
+                .get("dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if origin == RpcOrigin::RemoteWs && dir.is_some() {
+                return Err(ArahError::Security(
+                    "agent.reload_manifests custom 'dir' is restricted to local Unix socket clients".into(),
+                ));
+            }
             let report = state
                 .managed_agents
                 .reload_manifests(dir.as_deref())
@@ -1261,7 +1623,7 @@ fn parse_string_vec(params: &Value, keys: &[&str]) -> Option<Vec<String>> {
 const MAX_UNIX_RPC_LINE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(unix)]
-async fn serve_unix_listener(listener: UnixListener, state: Arc<DaemonState>) {
+async fn serve_unix_listener(listener: UnixListener, owner_uid: u32, state: Arc<DaemonState>) {
     let mut shutdown_rx = state.subscribe_shutdown();
     let conn_sem = Arc::new(Semaphore::new(64));
     let mut conns = JoinSet::new();
@@ -1271,13 +1633,7 @@ async fn serve_unix_listener(listener: UnixListener, state: Arc<DaemonState>) {
 
         let accepted = tokio::select! {
             biased;
-            _ = async {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => break,
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
             res = listener.accept() => res,
         };
 
@@ -1291,6 +1647,12 @@ async fn serve_unix_listener(listener: UnixListener, state: Arc<DaemonState>) {
             break;
         }
 
+        // Enforce SO_PEERCRED owner-UID matching before admitting any local Unix session.
+        if !stream.peer_cred().is_ok_and(|c| c.uid() == owner_uid) {
+            drop(stream);
+            continue;
+        }
+
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
             continue;
         };
@@ -1301,6 +1663,11 @@ async fn serve_unix_listener(listener: UnixListener, state: Arc<DaemonState>) {
         });
     }
 
+    // Give active Unix sessions up to 2s to drain cleanly on shutdown before aborting.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
     conns.abort_all();
     while conns.join_next().await.is_some() {}
 }
@@ -1337,7 +1704,7 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
         Close,
     }
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<UnixOutFrame>(256);
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             match frame {
                 UnixOutFrame::Json(payload) => {
@@ -1359,8 +1726,9 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
             }
         }
     });
+    let mut writer_guard = AbortOnDrop::new(writer_handle.abort_handle());
 
-    let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut push_tasks = JoinSet::new();
     let mut rpc_tasks = JoinSet::new();
     let rpc_sem = Arc::new(Semaphore::new(16));
     let mut shutdown_rx = state.subscribe_shutdown();
@@ -1371,13 +1739,7 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
 
         let next_line = tokio::select! {
             biased;
-            _ = async {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 shutdown_triggered = true;
                 let _ = out_tx.try_send(UnixOutFrame::Close);
                 break;
@@ -1435,10 +1797,10 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if method == "subscribe_events" {
-            if push_task.is_none() {
+            if push_tasks.is_empty() {
                 let mut rx = state.events.subscribe();
                 let tx_ev = out_tx.clone();
-                push_task = Some(tokio::spawn(async move {
+                push_tasks.spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
@@ -1462,7 +1824,7 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                }));
+                });
             }
             let _ = out_tx
                 .send(UnixOutFrame::Json(json!({
@@ -1474,15 +1836,28 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
             continue;
         }
 
+        // Apply backpressure BEFORE spawning so local callers cannot queue unbounded RPC tasks.
+        let permit = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                shutdown_triggered = true;
+                let _ = out_tx.try_send(UnixOutFrame::Close);
+                break;
+            }
+            res = Arc::clone(&rpc_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+
         let state_c = Arc::clone(&state);
         let peer_c = peer_id.clone();
         let tx_c = out_tx.clone();
-        let sem_c = Arc::clone(&rpc_sem);
         rpc_tasks.spawn(async move {
-            let Ok(_permit) = sem_c.acquire_owned().await else {
-                return;
-            };
-            let rpc_res = dispatch_rpc(&state_c, &peer_c, &method, params).await;
+            let _permit = permit;
+            let rpc_res =
+                dispatch_rpc_with_origin(&state_c, &peer_c, RpcOrigin::LocalUnix, &method, params)
+                    .await;
             let resp_payload = match rpc_res {
                 Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
                 Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
@@ -1499,13 +1874,7 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
         loop {
             let done = tokio::select! {
                 biased;
-                _ = async {
-                    while !*shutdown_rx.borrow() {
-                        if shutdown_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                } => {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
                     rpc_tasks.abort_all();
                     true
                 }
@@ -1516,11 +1885,15 @@ async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
             }
         }
     }
-    if let Some(pt) = push_task {
-        pt.abort();
-    }
+    push_tasks.abort_all();
     drop(out_tx);
-    let _ = writer_handle.await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+    }
+    writer_guard.disarm();
 }
 
 #[cfg(all(test, unix))]
@@ -1751,5 +2124,207 @@ mod unix_rpc_tests {
         .expect("should refuse regular file");
         assert!(err.to_string().contains("non-socket"));
         let _ = std::fs::remove_file(&regular_path);
+    }
+
+    #[tokio::test]
+    async fn iter2_security_policy_wait_until_dag_settlement_and_idle_hibernation() {
+        let uid = Uuid::new_v4().simple().to_string();
+        let base_dir = std::env::temp_dir().join(format!("arah_iter2_{}", &uid[..12]));
+        let ws_dir = base_dir.join("ws");
+        let outside_dir = base_dir.join("outside");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let sock_path = base_dir.join("arah.sock");
+        let dag_path = base_dir.join("dag.sqlite");
+
+        let dag = Arc::new(OrchestrationDAG::open(&dag_path).unwrap());
+        let run_id = dag.create_run(Some("run_iter2"), "test dag link").unwrap();
+        dag.create_task(&run_id, Some("t_a"), "Stage A", "claude", &[])
+            .unwrap();
+        dag.create_task(
+            &run_id,
+            Some("t_b"),
+            "Stage B",
+            "codex",
+            &["t_a".to_string()],
+        )
+        .unwrap();
+
+        let cfg = RemoteConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            unix_socket: sock_path.display().to_string(),
+            idle_hibernation_minutes: 1,
+            ..Default::default()
+        };
+        let daemon = start_daemon(
+            cfg,
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        daemon.state.attach_dag(Arc::clone(&dag));
+        daemon.state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: true,
+            blocked_shell_patterns: vec!["rm -rf".into()],
+            workspace_root: Some(ws_dir.clone()),
+            allow_remote_custom_cmd: false,
+        });
+
+        // 1. Remote WS: custom_cmd rejected by default (`allow_remote_custom_cmd=false`)
+        let err_cmd = dispatch_rpc_with_origin(
+            &daemon.state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "agent.start",
+            json!({"name": "remote_cmd", "kind": "codex", "cwd": ws_dir.display().to_string(), "custom_cmd": ["sh", "-c", "echo hi"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_cmd.to_string().contains("allow_remote_custom_cmd"));
+
+        // 2. Remote WS: cwd escaping workspace_root rejected
+        let err_cwd = dispatch_rpc_with_origin(
+            &daemon.state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "agent.start",
+            json!({"name": "escape_cwd", "kind": "claude", "cwd": outside_dir.display().to_string()}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_cwd.to_string().contains("escapes workspace_root"));
+
+        // 3. Remote WS: custom reload_manifests dir and report_state rejected
+        assert!(
+            dispatch_rpc_with_origin(
+                &daemon.state,
+                "ws_peer_1",
+                RpcOrigin::RemoteWs,
+                "agent.reload_manifests",
+                json!({"dir": outside_dir.display().to_string()}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_rpc_with_origin(
+                &daemon.state,
+                "ws_peer_1",
+                RpcOrigin::RemoteWs,
+                "agent.report_state",
+                json!({"target": "x", "seq": 1, "state": "done"}),
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. Local Unix: blocked_shell_patterns enforced & seq == u64::MAX rejected
+        assert!(
+            dispatch_rpc_with_origin(
+                &daemon.state,
+                "unix_1",
+                RpcOrigin::LocalUnix,
+                "agent.start",
+                json!({"name": "bad_cmd", "kind": "codex", "cwd": ws_dir.display().to_string(), "custom_cmd": ["sh", "-c", "rm -rf /tmp/x"]}),
+            )
+            .await
+            .is_err()
+        );
+
+        // 5. Start DAG-linked agent over Unix -> starts DAG dispatch t_a (`running`)
+        let started = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.start",
+            json!({"name": "dag_worker", "kind": "claude", "dag_node_id": "t_a"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started["id"], json!("ag_1"));
+
+        // Active managed agent blocks idle hibernation even if elapsed time is huge
+        assert!(!daemon.state.idle_hibernation_ready().await);
+
+        // dag_node_id filter in agent.list
+        let filtered_hit = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.list",
+            json!({"dag_node_id": "t_a"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered_hit["agents"].as_array().unwrap().len(), 1);
+        let filtered_miss = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.list",
+            json!({"dag_node_id": "t_b"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered_miss["agents"].as_array().unwrap().len(), 0);
+
+        // seq == u64::MAX rejected even on LocalUnix
+        assert!(
+            dispatch_rpc_with_origin(
+                &daemon.state,
+                "unix_1",
+                RpcOrigin::LocalUnix,
+                "agent.report_state",
+                json!({"target": "dag_worker", "seq": u64::MAX, "state": "done"}),
+            )
+            .await
+            .is_err()
+        );
+
+        // Direct Idle -> Done emits `agent.completed` AND settles DAG task t_a -> promotes t_b to Ready!
+        let _ = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.report_state",
+            json!({"target": "dag_worker", "seq": 1, "state": "done"}),
+        )
+        .await
+        .unwrap();
+
+        // agent.wait accepts `until` comma-delimited string
+        let waited = dispatch_rpc_with_origin(
+            &daemon.state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "agent.wait",
+            json!({"target": "dag_worker", "until": "done, blocked", "timeout_ms": 1000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(waited["state"], json!("done"));
+
+        // Verify `agent.completed` fired on direct Idle -> Done
+        let polled = daemon.state.events.replay_since(None, 50);
+        assert!(polled.events.iter().any(|e| e.topic == "agent.completed"));
+
+        // Verify DAG t_a is Done and downstream t_b was promoted to Ready!
+        let tasks = dag.list_tasks(Some(&run_id)).unwrap();
+        assert_eq!(
+            tasks.iter().find(|t| t.task_id == "t_a").unwrap().status,
+            arah_runtime::TaskStatus::Done
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.task_id == "t_b").unwrap().status,
+            arah_runtime::TaskStatus::Ready
+        );
+
+        daemon.stop().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

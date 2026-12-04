@@ -443,6 +443,7 @@ mod tests {
                 tool_name: None,
                 reasoning_content: None,
                 thinking_signature: None,
+                ephemeral: false,
             });
             tool_hist.push(ChatMessage {
                 role: "tool".into(),
@@ -453,6 +454,7 @@ mod tests {
                 tool_name: Some("probe".into()),
                 reasoning_content: None,
                 thinking_signature: None,
+                ephemeral: false,
             });
         }
         let tool_built = cm.build_context(&tool_hist, None, &BTreeSet::new());
@@ -751,6 +753,7 @@ mod tests {
                 tool_name: Some("shell_run".into()),
                 reasoning_content: None,
                 thinking_signature: None,
+                ephemeral: false,
             },
             ChatMessage {
                 role: "tool".into(),
@@ -761,6 +764,7 @@ mod tests {
                 tool_name: Some("tape_drop".into()),
                 reasoning_content: None,
                 thinking_signature: None,
+                ephemeral: false,
             },
         ];
         for i in 0..8 {

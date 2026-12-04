@@ -317,7 +317,9 @@ _arah_mcp.handle_request(_rpc)
                             .and_then(Value::as_bool)
                             != Some(true)
                     {
-                        h.experiment_plan_consulted.store(true, Ordering::SeqCst);
+                        if mcp_experiment_plan_approves_compute(&res.value) {
+                            h.experiment_plan_consulted.store(true, Ordering::SeqCst);
+                        }
                         let _ = h.append_journal("mcp_plan_next_experiment", &res.value);
                     }
                     Ok(res.value)
@@ -390,17 +392,21 @@ def _arah_director_rank(_inp):
     _matched_procs = _lib.match(_sig) if _sig.get("fault_pattern") else ()
     _matched_guards = _lib.matched_guardrails(_sig) if _sig.get("fault_pattern") else ()
 
-    _blocked_families = {}
+    _blocked_exact = {}
+    _blocked_steps = {}
     for _g in _matched_guards:
         _reason = getattr(_g, "guardrail_reason", None) or getattr(_g, "name", "blocked_by_guardrail")
-        _pid = str(getattr(_g, "procedure_id", "")).lower()
-        _name = str(getattr(_g, "name", "")).lower()
+        _pid = str(getattr(_g, "procedure_id", "")).strip().lower()
+        _name = str(getattr(_g, "name", "")).strip().lower()
         if _pid:
-            _blocked_families[_pid] = str(_reason)
+            _blocked_exact[_pid] = str(_reason)
         if _name:
-            _blocked_families[_name] = str(_reason)
+            _blocked_exact[_name] = str(_reason)
         for _step in getattr(_g, "edit_pipeline", ()):
-            _blocked_families[str(_step).lower()] = str(_reason)
+            _st = str(_step).strip().lower()
+            if _st:
+                _blocked_exact[_st] = str(_reason)
+                _blocked_steps[_st] = str(_reason)
 
     _ranked = []
     _hit_probs = []
@@ -411,11 +417,11 @@ def _arah_director_rank(_inp):
         _cost = max(1e-9, float(_c.get("cost", 1.0)))
         _p = min(0.999, max(0.001, float(_c.get("hit_prob", 0.5))))
         _hit_probs.append(_p)
-        _fam_l = _fam.lower()
-        _block_reason = _blocked_families.get(_fam_l)
+        _fam_l = _fam.strip().lower()
+        _block_reason = _blocked_exact.get(_fam_l)
         if _block_reason is None:
-            for _bf, _br in _blocked_families.items():
-                if _bf and (_bf in _fam_l or _fam_l in _bf):
+            for _bf, _br in _blocked_steps.items():
+                if _fam_l == _bf or (len(_bf) >= 6 and _bf in _fam_l):
                     _block_reason = _br
                     break
         _is_blocked = _block_reason is not None
@@ -568,6 +574,8 @@ _verifier_state = {"epoch": int(_inp["epoch"]), "objective": str(_inp["objective
                         "required_controls": { "type": "array", "items": { "type": "string" } },
                         "control_receipts": { "type": "object", "description": "Optional mapping of control_name -> {passed, config_digest, receipt_digest}" },
                         "exposure_label": { "type": "string", "description": "Exposure label for LedgerRecord (default: 'observed')" },
+                        "exposure_receipt": { "description": "Optional exposure receipt: saved ExposureLedger path, sealed verifier global name, or receipt forwarded to LedgerRecord.from_artifact_claim" },
+                        "exposure_panel": { "type": "string", "description": "Optional panel name for exposure receipt verification in LedgerRecord.from_artifact_claim" },
                         "require_wsp12": { "type": "boolean", "description": "Require mandatory WSP-12 disclosure checklist to pass" },
                         "wsp12_metadata": { "type": "object", "description": "Optional WSP-12 disclosure checklist metadata mapping" },
                         "require_verified_exposure": { "type": "boolean", "description": "Require verified exposure receipt for strong exposure labels" },
@@ -588,6 +596,7 @@ _verifier_state = {"epoch": int(_inp["epoch"]), "objective": str(_inp["objective
                     let code = build_py_script(
                         &args,
                         r#"
+import os
 import arah
 from arah.claim.artifact import bind_artifact_claim, verify_artifact_claim
 from arah.claim.report import LedgerRecord
@@ -601,12 +610,6 @@ def _arah_render_report(_inp):
     _ctrl_p = tuple(_inp.get("controls_present", ["matched_random"]))
     _ctrl_r = tuple(_inp.get("required_controls", ["matched_random"]))
     _ctrl_rcpts = _inp.get("control_receipts")
-    if _ctrl_rcpts is None and _ctrl_r:
-        _passed_flag = bool(_payload.get("passed", _payload.get("verdict") == "passed"))
-        _ctrl_rcpts = {
-            c: {"passed": _passed_flag, "config_digest": _cdig}
-            for c in _ctrl_r if c in _ctrl_p
-        }
     _cited_w = tuple(_inp.get("cited_weights") or ())
     _shipped_dig = _inp.get("shipped_config_digest")
     _err_bound = None if _inp.get("error_bound") is None else float(_inp["error_bound"])
@@ -635,10 +638,21 @@ def _arah_render_report(_inp):
         )
     )
     _exp_label = str(_inp.get("exposure_label") or "observed")
+    _exp_rcpt_raw = _inp.get("exposure_receipt")
+    _exp_panel = _inp.get("exposure_panel")
+    _exp_rcpt = _exp_rcpt_raw
+    if isinstance(_exp_rcpt_raw, str):
+        if _exp_rcpt_raw in globals():
+            _exp_rcpt = globals()[_exp_rcpt_raw]
+        elif os.path.exists(_exp_rcpt_raw):
+            from arah.meter import ExposureLedger
+            _exp_rcpt = ExposureLedger.load(_exp_rcpt_raw)
     _rec = LedgerRecord.from_artifact_claim(
         _cid,
         _ac,
         exposure_label=_exp_label,
+        exposure_receipt=_exp_rcpt,
+        exposure_panel=_exp_panel,
     )
     _tpl = str(_inp.get("template") or "")
     if not _tpl:
@@ -664,6 +678,7 @@ def _arah_render_report(_inp):
         "config_digest": _ac.config_digest,
         "observed_value": _ac.observed_value,
         "exposure_label": _exp_label,
+        "exposure_verified": bool(getattr(_rec, "exposure_verified", False)),
         "report_digest": str(getattr(_rendered, "report_digest", "")),
         "wsp12": (None if getattr(_rendered, "wsp12", None) is None else _rendered.wsp12.to_json()),
         "rendered_text": str(getattr(_rendered, "text", _rendered)),
@@ -900,6 +915,7 @@ _arah_protocol_certify(_inp)
                     let code = build_py_script(
                         &args,
                         r#"
+import math
 from arah.eval.sequential import (
     EProcess,
     OnlineEController,
@@ -978,14 +994,20 @@ def _arah_sequential_step(_inp):
     for _x in _obs:
         _ep.update(float(_x))
     _r = _ep.result()
+    _e_val = float(_r.e_value)
+    _max_e = float(_r.max_e_value)
+    _log_e = float(_r.log_e_value)
+    _max_log_e = float(getattr(_r, "max_log_e_value", _log_e))
     return {
         "mode": "eprocess",
         "method": str(_r.method),
         "alpha": float(_r.alpha),
         "n_obs": int(_r.n_obs),
-        "e_value": float(_r.e_value),
-        "max_e_value": float(_r.max_e_value),
-        "log_e_value": float(_r.log_e_value),
+        "e_value": (_e_val if math.isfinite(_e_val) else None),
+        "e_value_overflow": (not math.isfinite(_e_val)),
+        "max_e_value": (_max_e if math.isfinite(_max_e) else None),
+        "log_e_value": (_log_e if math.isfinite(_log_e) else None),
+        "max_log_e_value": (_max_log_e if math.isfinite(_max_log_e) else None),
         "rejected": bool(_r.rejected),
         "stopping_time": _r.stopping_time,
         "horizon": str(_r.horizon),
@@ -1331,9 +1353,17 @@ fn register_v12_arah_tools(
                         r#"
 from arah.eval.cache import PredictionCache
 
+def _get_pred_cache(_dir):
+    _caches = globals().setdefault("_arah_pred_caches", {})
+    _c = _caches.get(_dir)
+    if _c is None:
+        _c = PredictionCache(_dir)
+        _caches[_dir] = _c
+    return _c
+
 def _arah_prediction_cache(_inp, _dir):
     _action = str(_inp["action"]).strip().lower()
-    _cache = PredictionCache(_dir)
+    _cache = _get_pred_cache(_dir)
 
     if _action == "stats":
         _st = _cache.stats()
@@ -1374,7 +1404,17 @@ def _arah_prediction_cache(_inp, _dir):
 
     if _action == "get":
         _key = str(_inp["cache_key"])
-        _arr, _entry = _cache.get(_key, verify_digest=bool(_inp.get("verify_digest", True)))
+        try:
+            _arr, _entry = _cache.get(_key, verify_digest=bool(_inp.get("verify_digest", True)))
+        except Exception as _exc:
+            if getattr(_exc, "code", None) == "eval.cache_miss":
+                with _cache._lock:
+                    _cache._misses += 1
+            raise
+        with _cache._lock:
+            _cache._hits += 1
+            _cache._compute_seconds_saved += float(_entry.compute_seconds)
+            _cache._cost_usd_saved += float(_entry.cost_usd)
         _inc = bool(_inp.get("include_values", True))
         return {
             "action": "get",
@@ -1493,7 +1533,11 @@ from arah.eval.sequential import (
 )
 
 def _arah_plan_experiment(_inp, _dir):
-    _cache = PredictionCache(_dir)
+    _caches = globals().setdefault("_arah_pred_caches", {})
+    _cache = _caches.get(_dir)
+    if _cache is None:
+        _cache = PredictionCache(_dir)
+        _caches[_dir] = _cache
     _bkeys = _inp.get("baseline_cache_keys")
     _cands = []
     for _c in _inp["candidates"]:
@@ -1606,7 +1650,9 @@ _arah_plan_experiment(_inp, _cache_dir)
                         out["tape_uri"] = json!(format!("tape://{}", entry.uid));
                         out["non_markov_drop"] = json!(true);
                     }
-                    h.experiment_plan_consulted.store(true, Ordering::SeqCst);
+                    if experiment_plan_approves_compute(&out) {
+                        h.experiment_plan_consulted.store(true, Ordering::SeqCst);
+                    }
                     let _ = h.append_journal("plan_experiment", &out);
                     Ok(out)
                 })
@@ -2483,7 +2529,11 @@ _arah_taped_and_circuits(_inp)
                             let tape_receipt = verify_tape_graph(&ir);
                             let rust_bounds = ir.compute_pebble_bounds(&slot_bytes, budget);
                             let py_peak = out.get("peak_live_bytes").cloned().unwrap_or(Value::Null);
-                            let py_fits = out.get("fits_budget").cloned().unwrap_or(Value::Null);
+                            let py_fits = out
+                                .get("fits_memory_budget")
+                                .or_else(|| out.get("fits_budget"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
                             out["rust_tape_ir_verification"] = serde_json::to_value(&tape_receipt)?;
                             out["rust_pebble_bounds"] = serde_json::to_value(&rust_bounds)?;
                             out["pebble_cross_check"] = json!({
@@ -3137,12 +3187,28 @@ fn register_arah_guards(
             "arah.ban_donor_vendoring",
             Arc::new(move |req| {
                 let tool = req.name.clone();
-                let args_str = req.arguments.to_string();
-                let hit = vendor_re.is_match(&args_str);
+                let target_text = match tool.as_str() {
+                    "python_repl" => req
+                        .arguments
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "shell_run" => req
+                        .arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "continual_refine" => req
+                        .arguments
+                        .get("verifier_command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "hashline_edit" | "write_file" => Some(req.arguments.to_string()),
+                    _ => None,
+                };
+                let hit = target_text.as_deref().is_some_and(|s| vendor_re.is_match(s));
                 Box::pin(async move {
-                    if matches!(tool.as_str(), "python_repl" | "hashline_edit" | "write_file")
-                        && hit
-                    {
+                    if hit {
                         return Ok(GuardVerdict::Block(
                             "Arah anti-gaming guard: donor renaming (`foldengine`/`boltz_runtime`) and `load_state_dict(..., strict=False)` are forbidden.".into(),
                         ));
@@ -3162,12 +3228,33 @@ fn register_arah_guards(
             "arah.strict_training_free",
             Arc::new(move |req| {
                 let tool = req.name.clone();
-                let args_str = req.arguments.to_string();
-                let hit = train_re.is_match(&args_str);
+                let target_text = match tool.as_str() {
+                    "python_repl" => req
+                        .arguments
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "shell_run" => req
+                        .arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "continual_refine" => req
+                        .arguments
+                        .get("verifier_command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "write_file" => req
+                        .arguments
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "hashline_edit" => Some(req.arguments.to_string()),
+                    _ => None,
+                };
+                let hit = target_text.as_deref().is_some_and(|s| train_re.is_match(s));
                 Box::pin(async move {
-                    if matches!(tool.as_str(), "python_repl" | "hashline_edit" | "write_file")
-                        && hit
-                    {
+                    if hit {
                         return Ok(GuardVerdict::Block(
                             "Arah policy (arah.strict_training_free=true): gradient training loops (.backward()/optimizer.step()/Trainer) are blocked in training-free mode.".into(),
                         ));
@@ -3181,26 +3268,42 @@ fn register_arah_guards(
     // 4. Monotonic Guard: require experiment planning before remote GPU / correlated compute launches
     if config.arah.require_experiment_plan_for_compute {
         let planned = Arc::clone(&handle.experiment_plan_consulted);
-        let compute_re = Regex::new(
-            r"(?i)(\brunpod\b|\bsbatch\b|\bsrun\b|\bmodal\s+run\b|\bsky\s+launch\b|\btorchrun\b|\baccelerate\s+launch\b|launch_redundant_correlated_compute|unverified_correlated_stream_compute|\bremote_pod\b|ssh\s+\S+.*(?:nvidia-smi|python|torch|cuda))",
+        let shell_compute_re = Regex::new(
+            r"(?i)(?:^|[;&|\n]\s*)(?:(?:env\s+)?(?:[A-Za-z_]\w*=\S+\s+)*)?(?:runpodctl|sbatch|srun|modal\s+run|sky\s+launch|torchrun|accelerate\s+launch|ssh\s+\S+[^\n;&|]*(?:nvidia-smi|python|torch|cuda))",
+        )
+        .expect("valid regex");
+        let py_compute_re = Regex::new(
+            r"(?i)(\brunpodctl\b|\brunpod\b|\bsbatch\b|\bsrun\b|\bmodal\s+run\b|\bsky\s+launch\b|\btorchrun\b|\baccelerate\s+launch\b|launch_redundant_correlated_compute|unverified_correlated_stream_compute|\bremote_pod\b)",
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.require_experiment_plan_for_compute",
             Arc::new(move |req| {
                 let is_planned = planned.load(Ordering::SeqCst);
-                let tool = req.name.clone();
-                let args_str = req.arguments.to_string();
-                let hit = compute_re.is_match(&args_str);
+                let hit = if is_planned {
+                    false
+                } else {
+                    match req.name.as_str() {
+                        "shell_run" => req
+                            .arguments
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|cmd| shell_compute_re.is_match(cmd)),
+                        "continual_refine" => req
+                            .arguments
+                            .get("verifier_command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|cmd| shell_compute_re.is_match(cmd)),
+                        "python_repl" => req
+                            .arguments
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .is_some_and(|code| py_compute_re.is_match(code)),
+                        _ => false,
+                    }
+                };
                 Box::pin(async move {
-                    if !is_planned
-                        && !matches!(tool.as_str(), "arah_plan_experiment" | "arah_mcp_call")
-                        && matches!(
-                            tool.as_str(),
-                            "shell_run" | "python_repl" | "hashline_edit" | "write_file"
-                        )
-                        && hit
-                    {
+                    if hit {
                         return Ok(GuardVerdict::Block(
                             "Arah policy (arah.require_experiment_plan_for_compute=true): run `arah_plan_experiment` or `arah_mcp_call(tool_name=\"arah_plan_next_experiment\")` to verify orthogonal residual independence and positive VOI ROI before launching remote GPU or correlated compute.".into(),
                         ));
@@ -3218,23 +3321,82 @@ fn register_arah_guards(
             r"(?i)(?:^|[/\\])(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html)$",
         )
         .expect("valid regex");
+        let shell_report_write_re = Regex::new(
+            r#"(?i)(?:>>?\s*|\btee\b(?:\s+-[a-zA-Z]+)*\s+)["']?((?:[^\s"'|;&>]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']?(?:\s|[;&|]|$)"#,
+        )
+        .expect("valid regex");
+        let py_open_write_re = Regex::new(
+            r#"(?i)\bopen\s*\(\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']\s*\)?\s*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["']"#,
+        )
+        .expect("valid regex");
+        let py_path_write_re = Regex::new(
+            r#"(?i)(?:pathlib\.)?Path\s*\(\s*[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']\s*\)\s*\.(?:write_text|write_bytes|open\s*\(\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["'])"#,
+        )
+        .expect("valid regex");
+        let py_var_path_re = Regex::new(
+            r#"(?i)\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']"#,
+        )
+        .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.require_report_guard",
             Arc::new(move |req| {
                 let is_rendered = rendered.load(Ordering::SeqCst);
-                let tool = req.name.clone();
-                let path = req
-                    .arguments
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let hit = report_path_re.is_match(&path);
+                let blocked_target: Option<String> = if is_rendered {
+                    None
+                } else {
+                    match req.name.as_str() {
+                        "write_file" | "hashline_edit" => req
+                            .arguments
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .filter(|p| {
+                                report_path_re.is_match(p) && !is_excluded_non_report_path(p)
+                            })
+                            .map(str::to_string),
+                        "shell_run" => req
+                            .arguments
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .and_then(|cmd| {
+                                shell_report_write_re
+                                    .captures_iter(cmd)
+                                    .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+                                    .find(|p| !is_excluded_non_report_path(p))
+                                    .map(str::to_string)
+                            }),
+                        "python_repl" => req
+                            .arguments
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .and_then(|code| {
+                                py_open_write_re
+                                    .captures_iter(code)
+                                    .chain(py_path_write_re.captures_iter(code))
+                                    .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+                                    .find(|p| !is_excluded_non_report_path(p))
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        py_var_path_re.captures_iter(code).find_map(|cap| {
+                                            let var = cap.get(1)?.as_str();
+                                            let path = cap.get(2)?.as_str();
+                                            if is_excluded_non_report_path(path) {
+                                                return None;
+                                            }
+                                            let writes_var = code
+                                                .contains(&format!("{var}.write_text("))
+                                                || code.contains(&format!("{var}.write_bytes("))
+                                                || code.contains(&format!("{var}.open("))
+                                                || code.contains(&format!("open({var},"))
+                                                || code.contains(&format!("open({var} ,"));
+                                            writes_var.then(|| path.to_string())
+                                        })
+                                    })
+                            }),
+                        _ => None,
+                    }
+                };
                 Box::pin(async move {
-                    if !is_rendered
-                        && matches!(tool.as_str(), "write_file" | "hashline_edit")
-                        && hit
-                    {
+                    if let Some(path) = blocked_target {
                         return Ok(GuardVerdict::Block(
                             format!(
                                 "Arah policy (security.require_report_guard=true): cannot write final report/claims artifact '{path}' before rendering a sealed report through `arah_verifier_render_report` inside the Verifier OS process."
@@ -3396,6 +3558,45 @@ fn register_arah_ttsr(svc: &Arc<CoreServices>) {
 // Pure Rust helpers (donor inspection, safetensors/MXFP, TapeGraphIR pebbling, cache index)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn experiment_plan_approves_compute(val: &Value) -> bool {
+    let has_selected = val
+        .get("selected_candidate")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let should_escalate = val.get("should_escalate_compute").and_then(Value::as_bool) == Some(true);
+    has_selected || should_escalate
+}
+
+fn mcp_experiment_plan_approves_compute(val: &Value) -> bool {
+    if experiment_plan_approves_compute(val) {
+        return true;
+    }
+    let Some(result) = val.get("result") else {
+        return false;
+    };
+    if let Some(sc) = result.get("structuredContent")
+        && experiment_plan_approves_compute(sc)
+    {
+        return true;
+    }
+    if let Some(items) = result.get("content").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str)
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && experiment_plan_approves_compute(&parsed)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_excluded_non_report_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    norm.split('/')
+        .any(|seg| matches!(seg, "tests" | "fixtures" | "schemas" | "coverage"))
+}
+
 fn normalize_digest_mode(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "on_access" => Ok("on_access"),
@@ -3531,7 +3732,7 @@ fn inspect_donor_path(
                     size_bytes = size_bytes.saturating_add(m.len());
                 }
             }
-            for sp in shard_paths.iter().take(4) {
+            for sp in &shard_paths {
                 if let Some((tc, dts)) = inspect_safetensors_header(sp) {
                     if index_json_path.is_none() {
                         tensor_count += tc;
@@ -3558,7 +3759,7 @@ fn inspect_donor_path(
                         size_bytes = size_bytes.saturating_add(m.len());
                     }
                 }
-                for sp in shard_paths.iter().take(4) {
+                for sp in &shard_paths {
                     if let Some((_, dts)) = inspect_safetensors_header(sp) {
                         dtypes.extend(dts);
                     }
@@ -3706,11 +3907,13 @@ fn build_arch_tape_graph_ir(
         let nid = n.get("node_id")?.as_str()?.to_string();
         let op_kind = n.get("op_kind")?.as_str()?.to_string();
         let out_dim = n.get("out_dim")?.as_u64()?;
+        let mut seen_inputs = BTreeSet::new();
         let inputs: Vec<String> = n
             .get("inputs")?
             .as_array()?
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|inp| seen_inputs.insert(inp.clone()))
             .collect();
         let is_output = nid == output_node;
         let vtype = format!("Tensor[{out_dim}]");

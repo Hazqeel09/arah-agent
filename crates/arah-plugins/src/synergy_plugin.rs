@@ -64,13 +64,20 @@ _rec = LedgerRecord.from_artifact_claim(
     exposure_label="observed",
 )
 _guard = arah.ReportGuard([_rec])
+globals()["_verifier_last_report_guard"] = _guard
 _cid = str(_b["claim_id"])
 _fpath = str(_b["field_path"])
-_tpl = _prefix + " " + _cid + ": {{" + "record:" + _cid + "." + _fpath + "}}"
+_status_val = str(getattr(_ac.claim.status, "value", _ac.claim.status))
+_eff_prefix = (
+    _prefix
+    if (_oracle_passed and _status_val == "checked")
+    else "Synergy Oracle Record (unverified)"
+)
+_tpl = _eff_prefix + " " + _cid + ": {{" + "record:" + _cid + "." + _fpath + "}}"
 _rendered = _guard.render(_tpl, declared_claims=[_cid])
 {
     "verified": _verified,
-    "claim_status": str(getattr(_ac.claim.status, "value", _ac.claim.status)),
+    "claim_status": _status_val,
     "claim_id": _cid,
     "arah_artifact_digest": _ac.artifact_digest,
     "artifact_digest": _ac.artifact_digest,
@@ -116,12 +123,21 @@ const PY_ARAH_KERNEL_READINESS: &str = r#"
 import json
 import arah
 from arah.arch import ArchSpec, make_bert_encoder_spec
-from arah.tgt.kernel_verify import audit_arch_kernel_readiness
+from arah.tgt.kernel_verify import IndexRange, audit_arch_kernel_readiness
+
+def _as_range_or_int(v):
+    if v is None:
+        return None
+    if isinstance(v, list) and len(v) == 2:
+        return IndexRange(int(v[0]), int(v[1]))
+    if isinstance(v, dict) and "lo" in v and "hi" in v:
+        return IndexRange(int(v["lo"]), int(v["hi"]))
+    return int(v)
 
 if isinstance(_inp.get("arch_spec_json"), str):
-    _spec = ArchSpec.from_json(_inp["arch_spec_json"])
+    _spec = ArchSpec.from_json(json.loads(_inp["arch_spec_json"]))
 elif isinstance(_inp.get("arch_spec"), dict):
-    _spec = ArchSpec.from_json(json.dumps(_inp["arch_spec"]))
+    _spec = ArchSpec.from_json(_inp["arch_spec"])
 else:
     _spec = make_bert_encoder_spec(
         d_model=int(_inp.get("d_model", 128)),
@@ -132,9 +148,14 @@ else:
     )
 
 _kw = {}
+for _rk in (
+    "batch", "seqlen_q", "seqlen_k", "page_size", "page_table_cols",
+    "num_splits", "num_experts", "vocab_size",
+):
+    if _inp.get(_rk) is not None:
+        _kw[_rk] = _as_range_or_int(_inp[_rk])
 for _k in (
-    "target", "batch", "seqlen_q", "seqlen_k", "page_size", "page_table_cols",
-    "num_splits", "num_experts", "vocab_size", "input_format", "accum_format",
+    "target", "input_format", "accum_format",
     "output_format", "scale_format", "operand_max_abs", "softmax_scale",
     "allow_all_masked_first_tile", "uses_fast_exp2_log2e", "index_bits",
     "signed_index", "vector_align_bytes", "predicated_tail",
@@ -150,21 +171,12 @@ if _inp.get("scale_code_range") is not None:
     _kw["scale_code_range"] = (int(_sr[0]), int(_sr[1]))
 
 _kr = audit_arch_kernel_readiness(_spec, **_kw)
-{
-    "ready_for_deployment": bool(_kr.ready_for_deployment),
-    "arch_name": str(_kr.arch_name),
-    "arch_digest": str(_kr.arch_digest),
-    "target_name": str(_kr.target_name),
-    "total_violations": int(_kr.total_violations),
-    "critical_violations": int(_kr.critical_violations),
-    "counterexamples": [dict(c) for c in _kr.counterexamples],
-    "repair_actions": list(_kr.repair_actions),
-    "digest": str(_kr.digest),
-}
+_kr.to_json()
 "#;
 
 const PY_ARAH_EXPERIMENT_PLAN: &str = r#"
 import numpy as np
+from arah.eval.cache import PredictionCache
 from arah.eval.sequential import CandidateStreamSpec, plan_next_experiment
 
 _raw_base = _inp.get("baseline_errors")
@@ -201,8 +213,18 @@ _cands = [
     for c in _inp["candidates"]
 ]
 
+_bkeys = _inp.get("baseline_cache_keys")
+_caches = globals().setdefault("_arah_pred_caches", {})
+_cache = _caches.get(_cache_dir)
+if _cache is None:
+    _cache = PredictionCache(_cache_dir)
+    _caches[_cache_dir] = _cache
+
 _kw = {
     "dataset_digest": str(_inp.get("dataset_digest", "pce_dataset")),
+    "prediction_cache": (_cache if _bkeys is not None else None),
+    "baseline_cache_keys": _bkeys,
+    "ground_truth": _inp.get("ground_truth"),
     "primary_metric": str(_inp.get("primary_metric", "mse")),
     "value_per_unit_gain": float(_inp.get("value_per_unit_gain", 1.0)),
     "min_independence_ratio": float(_inp.get("min_independence_ratio", 0.15)),
@@ -474,10 +496,27 @@ if isinstance(_inp.get("parameter_values"), dict) and isinstance(_inp.get("prove
     class _AuditedCircuit(nn.Module):
         def __init__(self, pmap, bmap):
             super().__init__()
+            def _get_parent_and_leaf(full_name):
+                parts = str(full_name).split(".")
+                parent = self
+                for seg in parts[:-1]:
+                    if not seg:
+                        raise ValueError(f"invalid dotted tensor name {full_name!r}")
+                    sub = parent._modules.get(seg)
+                    if sub is None:
+                        sub = nn.Module()
+                        parent.add_module(seg, sub)
+                    parent = sub
+                leaf = parts[-1]
+                if not leaf:
+                    raise ValueError(f"invalid dotted tensor name {full_name!r}")
+                return parent, leaf
             for pname, vals in pmap.items():
-                self.register_parameter(str(pname), nn.Parameter(torch.tensor(vals, dtype=torch.float64)))
+                _parent, _leaf = _get_parent_and_leaf(pname)
+                _parent.register_parameter(_leaf, nn.Parameter(torch.tensor(vals, dtype=torch.float64)))
             for bname, vals in bmap.items():
-                self.register_buffer(str(bname), torch.tensor(vals, dtype=torch.float64))
+                _parent, _leaf = _get_parent_and_leaf(bname)
+                _parent.register_buffer(_leaf, torch.tensor(vals, dtype=torch.float64))
 
     _mod = _AuditedCircuit(
         _inp["parameter_values"],
@@ -586,6 +625,17 @@ elif _mode == "export":
             _ocfg["candidates"] = {str(k): _resolve_pose_ref(v) for k, v in _cids.items()}
         elif isinstance(_cids, list):
             _ocfg["candidates"] = {str(v): _resolve_pose_ref(v) for v in _cids}
+        elif isinstance(_ocfg.get("candidates"), dict):
+            _existing_cands = {}
+            for _ck, _cv in _ocfg["candidates"].items():
+                if isinstance(_cv, str):
+                    try:
+                        _existing_cands[str(_ck)] = _resolve_pose_ref(_cv)
+                    except KeyError:
+                        _existing_cands[str(_ck)] = _cv
+                else:
+                    _existing_cands[str(_ck)] = _cv
+            _ocfg["candidates"] = _existing_cands
         _ob = dm_oracles.run_domain_oracle(
             _oid,
             pose=_pose,
@@ -958,6 +1008,10 @@ impl Plugin for SynergyPlugin {
                             ));
                         }
 
+                        if arah_res.value["verified"].as_bool() == Some(true) {
+                            arah_h.sealed_report_rendered.store(true, Ordering::SeqCst);
+                        }
+
                         let claim_bridge_metadata = build_claim_bridge_metadata(
                             auto_bridge,
                             oracle_id,
@@ -972,7 +1026,12 @@ impl Plugin for SynergyPlugin {
                             "demotic_pid": demotic_pid,
                             "arah_author_pid": author_pid,
                             "arah_verifier_pid": verifier_pid,
-                            "distinct_three_processes": demotic_pid != verifier_pid && author_pid != verifier_pid,
+                            "distinct_three_processes": demotic_pid != 0
+                                && author_pid != 0
+                                && verifier_pid != 0
+                                && demotic_pid != verifier_pid
+                                && author_pid != verifier_pid
+                                && demotic_pid != author_pid,
                             "sealed_holdout": dm_res.value["sealed_holdout"],
                             "input_digest": dm_res.value["input_digest"],
                             "config_digest": dm_res.value["config_digest"],
@@ -1250,7 +1309,12 @@ impl Plugin for SynergyPlugin {
                             demotic_pid,
                             arah_author_pid: author_pid,
                             arah_verifier_pid: verifier_pid,
-                            all_distinct: demotic_pid != verifier_pid && author_pid != verifier_pid,
+                            all_distinct: demotic_pid != 0
+                                && author_pid != 0
+                                && verifier_pid != 0
+                                && demotic_pid != verifier_pid
+                                && author_pid != verifier_pid
+                                && demotic_pid != author_pid,
                         };
 
                         let mut builder = ProofBundleBuilder::new(
@@ -1310,7 +1374,11 @@ _c = _fn(**dict(_inp.get("kwargs") or {{}}))
 if _inp.get("cache_key"):
     if "_dm_pce_certs" not in globals():
         _dm_pce_certs = {{}}
-    _dm_pce_certs[str(_inp["cache_key"])] = _c
+    _ckey = str(_inp["cache_key"])
+    _dm_pce_certs.pop(_ckey, None)
+    _dm_pce_certs[_ckey] = _c
+    while len(_dm_pce_certs) > 16:
+        _dm_pce_certs.pop(next(iter(_dm_pce_certs)))
 sanitize_json_value(_c.to_dict() if hasattr(_c, "to_dict") else {{"passed": bool(getattr(_c, "passed", True)), "summary": repr(_c)}})
 "#
                             );
@@ -1407,16 +1475,22 @@ sanitize_json_value(_c.to_dict() if hasattr(_c, "to_dict") else {{"passed": bool
                             let scode = format!(
                                 r#"
 import json
+import math
 from arah.eval.sequential import EProcess
 _obs = [float(x) for x in json.loads({obs_json:?})]
 _ep = EProcess(method="grapa", alpha=0.05, mu0=0.0, low=-1.0, high=1.0)
 for _x in _obs:
     _ep.update(_x)
 _r = _ep.result()
+_ev = float(_r.e_value)
+_mev = float(_r.max_e_value)
+_lev = float(_r.log_e_value)
 {{
     "n_obs": int(_r.n_obs),
-    "e_value": float(_r.e_value),
-    "max_e_value": float(_r.max_e_value),
+    "e_value": (_ev if math.isfinite(_ev) else None),
+    "e_value_overflow": (not math.isfinite(_ev)),
+    "max_e_value": (_mev if math.isfinite(_mev) else None),
+    "log_e_value": (_lev if math.isfinite(_lev) else None),
     "rejected": bool(_r.rejected),
     "horizon": str(_r.horizon),
 }}
@@ -1432,7 +1506,13 @@ _r = _ep.result()
                                         .unwrap_or_else(|| "EProcess failed".into()),
                                 ));
                             }
-                            seq_passed = sres.value["e_value"].as_f64().unwrap_or(0.0) >= 1.0;
+                            let seq_rejected = sres
+                                .value
+                                .get("rejected")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let seq_log_e = sres.value.get("log_e_value").and_then(Value::as_f64);
+                            seq_passed = seq_rejected || seq_log_e.is_some_and(|le| le >= 0.0);
                             builder.append_link(
                                 ProofStage::ArahSequential,
                                 "arah_verifier",
@@ -1441,7 +1521,10 @@ _r = _ep.result()
                                 &json!(obs),
                                 &sres.value,
                                 seq_passed,
-                                format!("Anytime-valid EProcess e_value={}", sres.value["e_value"]),
+                                format!(
+                                    "Anytime-valid EProcess e_value={} log_e_value={} rejected={seq_rejected}",
+                                    sres.value["e_value"], sres.value["log_e_value"]
+                                ),
                             )?;
                         }
 
@@ -1515,8 +1598,9 @@ _r = _ep.result()
                             args.get("experiment_plan_args").filter(|v| v.is_object())
                         {
                             let ep_in = serde_json::to_string(ep_args)?;
+                            let cache_dir_str = arah_h.prediction_cache_dir.display().to_string();
                             let ep_code = format!(
-                                "import json\n_inp = json.loads({ep_in:?})\n{PY_ARAH_EXPERIMENT_PLAN}"
+                                "import json\n_inp = json.loads({ep_in:?})\n_cache_dir = {cache_dir_str:?}\n{PY_ARAH_EXPERIMENT_PLAN}"
                             );
                             let ep_res = arah_h
                                 .sandbox
@@ -1528,6 +1612,11 @@ _r = _ep.result()
                                         "Arah experiment plan stage failed".into()
                                     }),
                                 ));
+                            }
+                            if crate::arah_plugin::experiment_plan_approves_compute(&ep_res.value) {
+                                arah_h
+                                    .experiment_plan_consulted
+                                    .store(true, Ordering::SeqCst);
                             }
                             let ep_uid = store_stage_receipt(
                                 &tape,
@@ -1602,10 +1691,13 @@ _r = _ep.result()
                         }
 
                         // Optional v0.15.0 Stage: DemoticClaimAudit
-                        if let Some(claim_text) = args
+                        let claim_text_opt = args
                             .get("manuscript_claim_audit_text")
-                            .and_then(Value::as_str)
-                        {
+                            .and_then(Value::as_str);
+                        let explicit_claims_opt = args
+                            .get("manuscript_explicit_claims")
+                            .filter(|v| v.is_object());
+                        if claim_text_opt.is_some() || explicit_claims_opt.is_some() {
                             let mut merged_artifacts = serde_json::Map::new();
                             merged_artifacts.insert(
                                 oracle_id.to_string(),
@@ -1623,8 +1715,8 @@ _r = _ep.result()
                                 }
                             }
                             let ca_input = json!({
-                                "report_text": claim_text,
-                                "explicit_claims": args.get("manuscript_explicit_claims").cloned().unwrap_or(Value::Null),
+                                "report_text": claim_text_opt.map_or(Value::Null, Value::from),
+                                "explicit_claims": explicit_claims_opt.cloned().unwrap_or(Value::Null),
                                 "artifacts": Value::Object(merged_artifacts),
                                 "rel_tol": args.get("manuscript_rel_tol").and_then(Value::as_f64).unwrap_or(0.01),
                                 "abs_tol": args.get("manuscript_abs_tol").and_then(Value::as_f64).unwrap_or(0.001),
@@ -1744,6 +1836,10 @@ _r = _ep.result()
                                         .unwrap_or_else(|| "ReportGuard render failed".into()),
                                 ));
                             }
+                            let report_verified = rres.value["verified"].as_bool().unwrap_or(false);
+                            if report_verified {
+                                arah_h.sealed_report_rendered.store(true, Ordering::SeqCst);
+                            }
                             let rep_txt = rres.value["rendered_report"]
                                 .as_str()
                                 .map(ToString::to_string);
@@ -1754,7 +1850,7 @@ _r = _ep.result()
                                 None,
                                 &bridge_payload,
                                 &rres.value,
-                                rres.value["verified"].as_bool().unwrap_or(false),
+                                report_verified,
                                 "Arah Verifier ReportGuard sealed claim",
                             )?;
                             rep_txt
@@ -2016,16 +2112,21 @@ _r = _ep.result()
                     let tape = Arc::clone(&tape);
                     let ws = ws.clone();
                     Box::pin(async move {
-                        let mode = args.get("mode").and_then(Value::as_str).unwrap_or_else(|| {
-                            if args.get("bundle_dir").is_some()
-                                && args.get("oracles").is_none()
-                                && args.get("bundle_id").is_none()
-                            {
-                                "verify"
-                            } else {
-                                "export"
-                            }
-                        });
+                        let mode = args
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if args.get("bundle_dir").is_some()
+                                    && args.get("oracles").is_none()
+                                    && args.get("bundle_id").is_none()
+                                {
+                                    "verify".to_string()
+                                } else {
+                                    "export".to_string()
+                                }
+                            });
                         if let Some(certs) = args.get("theorem_certifiers").and_then(Value::as_array)
                         {
                             for item in certs {

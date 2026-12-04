@@ -10,15 +10,15 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use arah_config::Config;
+use arah_config::{Config, resolve_harness_tier};
 use arah_tape::TapeStore;
 use arah_types::{ArahError, Result};
 
-use crate::context_mgr::ContextManager;
+use crate::context_mgr::{ContextManager, MaskingPolicy};
 use crate::continual::ContinualHarness;
 use crate::loop_engine::{AgentLoop, LoopTurnOutcome};
 use crate::pipeline::ToolExecutionPipeline;
-use crate::providers::LlmProvider;
+use crate::providers::{LlmProvider, lookup_model_pricing};
 use crate::session::SessionStore;
 use crate::ttsr::TtsrEngine;
 
@@ -148,11 +148,31 @@ impl SubagentSupervisor {
                 "You are subagent '{role_clone}' (depth {child_depth}) under arah-agent profile '{}'. Store large outputs onto TapeStore and return concise verified findings.",
                 cfg.profile.name
             );
-            let ctx_mgr = ContextManager::new(
-                prefix,
-                cfg.loop_cfg.context_token_budget,
-                cfg.loop_cfg.compaction_trigger_ratio,
+            let effective_tier = resolve_harness_tier(
+                &cfg.loop_cfg.mode,
+                &cfg.loop_cfg.harness_tier,
+                &cfg.provider.name,
+                &cfg.provider.model,
             );
+            let is_frontier = effective_tier == "frontier";
+            let effective_budget = if cfg.loop_cfg.context_token_budget == 128_000 {
+                lookup_model_pricing(&cfg.provider.name, &cfg.provider.model)
+                    .map(|p| p.context_window)
+                    .unwrap_or(cfg.loop_cfg.context_token_budget)
+            } else {
+                cfg.loop_cfg.context_token_budget
+            };
+            let mut ctx_mgr = ContextManager::new(
+                prefix,
+                effective_budget,
+                cfg.loop_cfg.compaction_trigger_ratio,
+            )
+            .with_auto_compact(!is_frontier || cfg.loop_cfg.auto_compact_in_frontier);
+            if cfg.provider.enable_prompt_cache {
+                ctx_mgr = ctx_mgr
+                    .with_masking_policy(MaskingPolicy::CheckpointOnly)
+                    .with_cache_stable_tail(true);
+            }
             let mut agent = AgentLoop::new(
                 cfg,
                 provider,

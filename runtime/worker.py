@@ -14,10 +14,12 @@ Runs inside ANY target Python 3.12+ virtual environment (core, ../arah/.venv,
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 import contextvars
 import importlib
 import io
 import json
+import math
 import os
 import signal
 import sys
@@ -184,7 +186,54 @@ class _WorkerServer:
         except BaseException:
             return False, None, traceback.format_exc()
 
-    def _safe_json_value(self, value: Any) -> Any:
+    def _safe_json_value(self, value: Any, _depth: int = 0) -> Any:
+        if _depth > 64:
+            return repr(value)[:4000]
+        if value is None or type(value) in (bool, int, str):
+            return value
+        if type(value) is float:
+            return value if math.isfinite(value) else None
+        if isinstance(value, bool):
+            return bool(value)
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, float):
+            f = float(value)
+            return f if math.isfinite(f) else None
+        if isinstance(value, str):
+            return str(value)
+        if isinstance(value, Mapping):
+            try:
+                return {
+                    str(k): self._safe_json_value(v, _depth + 1)
+                    for k, v in value.items()
+                }
+            except Exception:
+                return repr(value)[:4000]
+        if isinstance(value, (list, tuple)):
+            try:
+                return [self._safe_json_value(v, _depth + 1) for v in value]
+            except Exception:
+                return repr(value)[:4000]
+        if not isinstance(value, (bytes, bytearray, set, frozenset)):
+            tolist_fn = getattr(value, "tolist", None)
+            if callable(tolist_fn):
+                size = getattr(value, "size", None)
+                if not (isinstance(size, int) and size > 1_000_000):
+                    try:
+                        converted = tolist_fn()
+                        if converted is not value:
+                            return self._safe_json_value(converted, _depth + 1)
+                    except Exception:
+                        pass
+            item_fn = getattr(value, "item", None)
+            if callable(item_fn):
+                try:
+                    converted = item_fn()
+                    if converted is not value:
+                        return self._safe_json_value(converted, _depth + 1)
+                except Exception:
+                    pass
         try:
             json.dumps(value, allow_nan=False)
             return value

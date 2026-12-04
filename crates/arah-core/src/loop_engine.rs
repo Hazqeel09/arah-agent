@@ -38,6 +38,17 @@ static DEFEATIST_RE: LazyLock<Regex> = LazyLock::new(|| {
 static LONG_AA_SEQ_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[ACDEFGHIKLMNPQRSTVWY]{25,}\b").expect("valid regex"));
 
+tokio::task_local! {
+    /// Active task-local `SessionStore` for the currently executing `AgentLoop` (parent or child
+    /// subagent), preventing subagents from mutating the parent's session via `context_manage`.
+    pub static CURRENT_SESSION: Arc<RwLock<SessionStore>>;
+}
+
+/// Returns the task-local active `SessionStore`, if executing inside `AgentLoop::run_turn`.
+pub fn current_session() -> Option<Arc<RwLock<SessionStore>>> {
+    CURRENT_SESSION.try_with(Arc::clone).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoopTurnOutcome {
     pub final_response: String,
@@ -52,6 +63,8 @@ pub struct LoopTurnOutcome {
     pub loop_guard_breaks: usize,
     #[serde(default)]
     pub usage: TokenUsage,
+    #[serde(default)]
+    pub final_context_tokens: usize,
 }
 
 /// Redacts long raw amino-acid sequences when `security.operations_only_chat = true`.
@@ -193,6 +206,17 @@ impl AgentLoop {
         user_prompt: &str,
         active_goal: Option<&str>,
     ) -> Result<LoopTurnOutcome> {
+        let session_arc = Arc::clone(&self.session);
+        CURRENT_SESSION
+            .scope(session_arc, self.run_turn_inner(user_prompt, active_goal))
+            .await
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        user_prompt: &str,
+        active_goal: Option<&str>,
+    ) -> Result<LoopTurnOutcome> {
         let prompt_clean = if self.config.security.operations_only_chat {
             redact_operations_only(user_prompt)
         } else {
@@ -253,13 +277,15 @@ impl AgentLoop {
             None
         };
         let mut edited_history_override: Option<Vec<crate::session::ChatMessage>> = None;
+        let mut base_cursor: usize = 0;
         let mut last_context_tokens: usize = 0;
         let pricing_opt =
             lookup_model_pricing(&self.config.provider.name, &self.config.provider.model);
 
         for turn in 1..=max_turns {
             // Hard spend cap guard (`loop.max_cost_usd`)
-            if self.config.loop_cfg.max_cost_usd > 0.0
+            if self.config.loop_cfg.max_cost_usd.is_finite()
+                && self.config.loop_cfg.max_cost_usd > 0.0
                 && total_usage.estimated_cost_usd >= self.config.loop_cfg.max_cost_usd
             {
                 let note = format!(
@@ -279,6 +305,7 @@ impl AgentLoop {
                     overflow_recoveries,
                     loop_guard_breaks,
                     usage: total_usage,
+                    final_context_tokens: last_context_tokens,
                 });
             }
             if self.is_externally_aborted() {
@@ -335,27 +362,33 @@ impl AgentLoop {
                 .unwrap_or_default();
 
             // Detect model edits to `working_context.json` (SHA-256) and enforce 4 invariants!
+            // Track `base_cursor` across turns so newly appended `[assistant, tool]` entries in
+            // `SessionStore` are ALWAYS merged as `new_tail = &base_history[base_cursor..]` onto
+            // `edited_history_override` (never dropping new tool results AND never reverting prunes!).
             let mut context_edited_by_model = false;
             let mut working_edit_note: Option<String> = None;
-            let history = if let Some(ref mut wc) = working_ctx {
-                let src = edited_history_override.as_deref().unwrap_or(&base_history);
-                let (next_hist, outcome) = wc.load_if_edited(src, &live_drops);
+            let mut history = if let Some(ref mut wc) = working_ctx {
+                let had_override = edited_history_override.is_some();
+                let current_logical = if let Some(mut ov) = edited_history_override.take() {
+                    if base_cursor <= base_history.len() {
+                        ov.extend_from_slice(&base_history[base_cursor..]);
+                        ov
+                    } else {
+                        base_history.clone()
+                    }
+                } else {
+                    base_history.clone()
+                };
+                base_cursor = base_history.len();
+
+                let (next_hist, outcome) = wc.load_if_edited(&current_logical, &live_drops);
                 match outcome {
                     ContextEditOutcome::Unchanged => {
-                        if let Some(ov) = edited_history_override.as_ref() {
-                            // Merge any newly appended base messages onto existing edited context
-                            let merged = next_hist;
-                            if base_history.len() > ov.len() {
-                                let _ = wc.save_snapshot(&base_history, false);
-                                edited_history_override = None;
-                                base_history
-                            } else {
-                                merged
-                            }
-                        } else {
-                            let _ = wc.save_snapshot(&base_history, turn == 1);
-                            base_history
+                        if had_override {
+                            edited_history_override = Some(current_logical.clone());
                         }
+                        let _ = wc.save_snapshot(&current_logical, turn == 1);
+                        current_logical
                     }
                     ContextEditOutcome::Applied {
                         before_len,
@@ -385,10 +418,15 @@ impl AgentLoop {
                         working_edit_note = Some(format!(
                             "[harness] working_context.json ignored ({err_msg}); keeping previous context"
                         ));
-                        src.to_vec()
+                        if had_override {
+                            edited_history_override = Some(current_logical.clone());
+                        }
+                        let _ = wc.save_snapshot(&current_logical, false);
+                        current_logical
                     }
                 }
             } else {
+                base_cursor = base_history.len();
                 base_history
             };
 
@@ -422,14 +460,8 @@ impl AgentLoop {
                         .saturating_mul(100)
                         .checked_div(ctx_win)
                         .unwrap_or(0);
-                    let total_in = total_usage
-                        .input_tokens
-                        .saturating_add(total_usage.cache_read_tokens);
-                    let cache_pct = total_usage
-                        .cache_read_tokens
-                        .saturating_mul(100)
-                        .checked_div(total_in)
-                        .unwrap_or(0);
+                    let total_in = total_usage.effective_prompt_tokens();
+                    let cache_pct = total_usage.cache_hit_pct();
                     let cost_seg = if pricing_opt.is_some() || total_usage.estimated_cost_usd > 0.0
                     {
                         format!(" | ${:.3}", total_usage.estimated_cost_usd)
@@ -443,8 +475,7 @@ impl AgentLoop {
                         String::new()
                     };
                     lines.push(format!(
-                        "[harness] turn {turn}/{max_turns} | ctx ~{last_context_tokens}/{ctx_win} ({pct}%) | in {} (cached {}, {cache_pct}%) out {}{cost_seg} | {:.1}s | tape {} | tier={effective_tier}{disc_seg}",
-                        total_usage.input_tokens,
+                        "[harness] turn {turn}/{max_turns} | ctx ~{last_context_tokens}/{ctx_win} ({pct}%) | in {total_in} (cached {}, {cache_pct}%) out {}{cost_seg} | {:.1}s | tape {} | tier={effective_tier}{disc_seg}",
                         total_usage.cache_read_tokens,
                         total_usage.output_tokens,
                         run_started.elapsed().as_secs_f64(),
@@ -610,13 +641,15 @@ impl AgentLoop {
                             && let Ok(Some(rolled)) = wc.rollback_to_last_good()
                         {
                             edit_rollback_retried = true;
+                            history = rolled;
+                            context_edited_by_model = false;
                             edited_history_override = None;
                             let rb_note = format!(
                                 "[harness] working_context.json edit rejected by provider ({}); rolled back to last good snapshot.",
                                 err_s.chars().take(240).collect::<String>()
                             );
                             ctx_res = self.context_mgr.build_context_full(
-                                &rolled,
+                                &history,
                                 digest.as_deref(),
                                 &live_drops,
                                 tool_schema_tokens,
@@ -645,20 +678,17 @@ impl AgentLoop {
             };
 
             total_usage.accumulate(&resp.usage);
-            if resp.usage.input_tokens > 0 {
-                last_context_tokens =
-                    resp.usage
-                        .input_tokens
-                        .saturating_add(resp.usage.cache_read_tokens)
-                        .saturating_add(resp.usage.cache_write_tokens) as usize;
+            let prompt_toks = resp.usage.effective_prompt_tokens();
+            if prompt_toks > 0 {
+                last_context_tokens = prompt_toks as usize;
             }
             if let Some(ref mut ct) = call_trace {
-                let _ = ct.record_request(
+                let _ = ct.record_request_with_tools(
                     turn,
                     &self.config.provider.name,
                     &self.config.provider.model,
                     effective_tier,
-                    specs.len(),
+                    &specs,
                     &ctx_res.messages,
                     context_edited_by_model,
                     ctx_res.compacted,
@@ -894,6 +924,36 @@ impl AgentLoop {
                         // Store compact model-facing JSON (saves ~15-25% tokens on every tool turn!)
                         s.append("message", "tool", tr.to_compact_model_text(), None, meta)?;
                     }
+                    // Deferred `context_manage(compact_now)` checkpoint commit: append strictly
+                    // AFTER all `role == "tool"` messages of this batch have closed the tool turn!
+                    for tr in &batch_results {
+                        if tr.ok
+                            && (tr.name == "context_manage" || tr.name == "tool_invoke")
+                            && tr
+                                .output
+                                .get("deferred_compaction")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                            && let Some(summary) =
+                                tr.output.get("summary").and_then(serde_json::Value::as_str)
+                        {
+                            let uids: Vec<String> = tr
+                                .output
+                                .get("preserved_tape_uids")
+                                .and_then(serde_json::Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .map(ToString::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            s.append_compaction_checkpoint(summary, &uids)?;
+                            any_compacted = true;
+                            edited_history_override = None;
+                            base_cursor = 0;
+                        }
+                    }
                 }
                 all_tool_results.extend(batch_results);
                 if conclude {
@@ -907,6 +967,7 @@ impl AgentLoop {
                         overflow_recoveries,
                         loop_guard_breaks,
                         usage: total_usage,
+                        final_context_tokens: last_context_tokens,
                     });
                 }
                 continue;
@@ -951,6 +1012,7 @@ impl AgentLoop {
                 overflow_recoveries,
                 loop_guard_breaks,
                 usage: total_usage,
+                final_context_tokens: last_context_tokens,
             });
         }
 
@@ -964,6 +1026,7 @@ impl AgentLoop {
             overflow_recoveries,
             loop_guard_breaks,
             usage: total_usage,
+            final_context_tokens: last_context_tokens,
         })
     }
 }

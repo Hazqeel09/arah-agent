@@ -318,7 +318,9 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
             } else if !uri.is_empty() {
                 match app.services.vfs.read(uri).await {
                     Ok(content) => {
-                        let mime = if uri.starts_with("tape://")
+                        let mime = if uri == "arah://journal" {
+                            "application/x-ndjson"
+                        } else if uri.starts_with("tape://")
                             || uri.starts_with("arah://")
                             || uri.starts_with("demotic://")
                             || uri.ends_with(".json")

@@ -193,8 +193,17 @@ impl ProofBundleBuilder {
         if !self.tape_receipt.passed {
             failed_stages.push("tape_receipt".to_string());
         }
-        if !self.process_isolation.all_distinct {
+        let pids_distinct = self.process_isolation.demotic_pid != 0
+            && self.process_isolation.arah_author_pid != 0
+            && self.process_isolation.arah_verifier_pid != 0
+            && self.process_isolation.demotic_pid != self.process_isolation.arah_verifier_pid
+            && self.process_isolation.arah_author_pid != self.process_isolation.arah_verifier_pid
+            && self.process_isolation.demotic_pid != self.process_isolation.arah_author_pid;
+        if !self.process_isolation.all_distinct || !pids_distinct {
             failed_stages.push("process_isolation".to_string());
+        }
+        if self.links.is_empty() {
+            failed_stages.push("empty_links".to_string());
         }
 
         let verdict = if !failed_stages.is_empty() {
@@ -255,14 +264,21 @@ impl ProofCarryingBundle {
             ));
         }
 
-        let expected_distinct = self.process_isolation.demotic_pid
-            != self.process_isolation.arah_verifier_pid
-            && self.process_isolation.arah_author_pid != self.process_isolation.arah_verifier_pid;
+        let expected_distinct = self.process_isolation.demotic_pid != 0
+            && self.process_isolation.arah_author_pid != 0
+            && self.process_isolation.arah_verifier_pid != 0
+            && self.process_isolation.demotic_pid != self.process_isolation.arah_verifier_pid
+            && self.process_isolation.arah_author_pid != self.process_isolation.arah_verifier_pid
+            && self.process_isolation.demotic_pid != self.process_isolation.arah_author_pid;
         if !self.process_isolation.all_distinct || !expected_distinct {
             violations.push(
-                "process_isolation violated: Demotic, Arah Author, and Arah Verifier PIDs must be distinct"
+                "process_isolation violated: Demotic, Arah Author, and Arah Verifier PIDs must be distinct non-zero OS processes"
                     .into(),
             );
+        }
+
+        if self.links.is_empty() {
+            violations.push("proof bundle contains no receipt links".into());
         }
 
         for ax in &self.tape_receipt.lean_axioms {

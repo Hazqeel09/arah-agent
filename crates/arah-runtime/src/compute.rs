@@ -7,14 +7,45 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 use arah_config::ComputeConfig;
 use arah_types::{ArahError, Result};
+
+const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn drain_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    sink: Arc<Mutex<Vec<u8>>>,
+    max_bytes: usize,
+) {
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = sink.lock()
+                    && guard.len() < max_bytes
+                {
+                    let remain = max_bytes - guard.len();
+                    let take = n.min(remain);
+                    guard.extend_from_slice(&buf[..take]);
+                    if take < n && !truncated {
+                        truncated = true;
+                        guard.extend_from_slice(b"\n...[output capped at 2 MiB]...\n");
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutcome {
@@ -51,29 +82,133 @@ impl ComputeDriver for LocalComputeDriver {
         timeout_s: f64,
     ) -> Result<CommandOutcome> {
         let mut cmd = Command::new("sh");
-        cmd.arg("-lc")
+        cmd.arg("-c")
             .arg(command)
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.as_std_mut().process_group(0);
+        }
         crate::worker_pool::scrub_sensitive_env(&mut cmd);
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let pid = child.id();
+
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stdout_task = child.stdout.take().map(|r| {
+            let sink = Arc::clone(&stdout_buf);
+            tokio::spawn(drain_bounded_stream(r, sink, MAX_STREAM_CAPTURE_BYTES))
+        });
+        let stderr_task = child.stderr.take().map(|r| {
+            let sink = Arc::clone(&stderr_buf);
+            tokio::spawn(drain_bounded_stream(r, sink, MAX_STREAM_CAPTURE_BYTES))
+        });
+
         let dur = Duration::from_secs_f64(timeout_s.max(0.2));
-        match tokio::time::timeout(dur, child.wait_with_output()).await {
-            Ok(Ok(out)) => Ok(CommandOutcome {
-                exit_code: out.status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-                timed_out: false,
-            }),
-            Ok(Err(e)) => Err(ArahError::Io(e)),
-            Err(_) => Ok(CommandOutcome {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: format!("command timed out after {timeout_s}s and was terminated"),
-                timed_out: true,
-            }),
+        match tokio::time::timeout(dur, child.wait()).await {
+            Ok(Ok(status)) => {
+                if let Some(mut t) = stdout_task
+                    && tokio::time::timeout(Duration::from_secs(2), &mut t)
+                        .await
+                        .is_err()
+                {
+                    t.abort();
+                }
+                if let Some(mut t) = stderr_task
+                    && tokio::time::timeout(Duration::from_secs(2), &mut t)
+                        .await
+                        .is_err()
+                {
+                    t.abort();
+                }
+                let stdout_bytes = stdout_buf
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_buf
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                Ok(CommandOutcome {
+                    exit_code: status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+                    stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+                    timed_out: false,
+                })
+            }
+            Ok(Err(e)) => {
+                if let Some(t) = stdout_task {
+                    t.abort();
+                }
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                Err(ArahError::Io(e))
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pgid) = pid {
+                    let target = format!("-{pgid}");
+                    let _ = Command::new("kill")
+                        .args(["-TERM", "--", &target])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                    // Wait 200ms BEFORE reaping leader so PGID cannot be recycled, then SIGKILL entire group.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = Command::new("kill")
+                        .args(["-KILL", "--", &target])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                }
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+
+                if let Some(mut t) = stdout_task
+                    && tokio::time::timeout(Duration::from_millis(250), &mut t)
+                        .await
+                        .is_err()
+                {
+                    t.abort();
+                }
+                if let Some(mut t) = stderr_task
+                    && tokio::time::timeout(Duration::from_millis(250), &mut t)
+                        .await
+                        .is_err()
+                {
+                    t.abort();
+                }
+
+                let stdout_bytes = stdout_buf
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_buf
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).to_string();
+                if !stderr_str.is_empty() && !stderr_str.ends_with('\n') {
+                    stderr_str.push('\n');
+                }
+                stderr_str.push_str(&format!(
+                    "command timed out after {timeout_s}s and was terminated"
+                ));
+                Ok(CommandOutcome {
+                    exit_code: -1,
+                    stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+                    stderr: stderr_str,
+                    timed_out: true,
+                })
+            }
         }
     }
 }
