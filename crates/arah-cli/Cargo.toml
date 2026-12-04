@@ -1,0 +1,50 @@
+[package]
+name = "arah-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin composition root and 5 native Rust binaries (arah-agent, arah-agent-bare, arah-agent-arah, arah-agent-demotic, arah-agent-science)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "arah-agent"
+path = "src/bin/arah-agent.rs"
+
+[[bin]]
+name = "arah-agent-bare"
+path = "src/bin/arah-agent-bare.rs"
+
+[[bin]]
+name = "arah-agent-arah"
+path = "src/bin/arah-agent-arah.rs"
+
+[[bin]]
+name = "arah-agent-demotic"
+path = "src/bin/arah-agent-demotic.rs"
+
+[[bin]]
+name = "arah-agent-science"
+path = "src/bin/arah-agent-science.rs"
+
+[dependencies]
+anyhow.workspace = true
+arah-config.workspace = true
+arah-core.workspace = true
+arah-kernel.workspace = true
+arah-plugins.workspace = true
+arah-remote.workspace = true
+arah-runtime.workspace = true
+arah-tape.workspace = true
+arah-tui.workspace = true
+arah-types.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

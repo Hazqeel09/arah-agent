@@ -1,0 +1,7 @@
+id = "custom_metrics"
+name = "Custom Scientific Metrics"
+version = "0.1.0"
+description = "Example third-party external JSON-RPC plugin adding Brier calibration scoring and metrics:// VFS."
+protocol = "arah-plugin-jsonrpc-v1"
+command = "python3"
+args = ["plugin.py"]

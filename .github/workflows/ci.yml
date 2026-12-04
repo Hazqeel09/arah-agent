@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy strict (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run core workspace tests
+        run: cargo test --workspace --lib
+      - name: Run bare & custom plugin E2E tests
+        run: |
+          cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
+          cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
+      - name: Check installer POSIX shell syntax
+        run: sh -n scripts/install.sh
