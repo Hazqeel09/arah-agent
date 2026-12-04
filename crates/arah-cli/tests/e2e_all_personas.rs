@@ -2947,16 +2947,44 @@ def run_pty_test(send_sigterm=False):
                 break
         return buf.decode("utf-8", "replace")
 
+    def wait_exit_draining(timeout=6.0):
+        buf = b""
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.04)
+            if r:
+                try:
+                    chunk = os.read(master, 8192)
+                    if chunk:
+                        buf += chunk
+                except OSError:
+                    pass
+            rc = proc.poll()
+            if rc is not None:
+                # Drain any remaining bytes flushed on exit
+                while True:
+                    r2, _, _ = select.select([master], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        chunk = os.read(master, 8192)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    except OSError:
+                        break
+                return rc, buf.decode("utf-8", "replace")
+        proc.kill()
+        raise AssertionError(f"process did not exit within {timeout}s; drained={buf[-1000:]!r}")
+
     boot_out = read_until("arah-agent v", 8.0)
     assert "arah-agent v" in boot_out, f"missing banner: {boot_out!r}"
-    # Wait briefly for composer dock paint
-    time.sleep(0.25)
+    # Drain remaining boot/dock bytes so Darwin's 1 KiB PTY queue never backpressures
+    _ = read_until(None, 0.25)
 
     if send_sigterm:
         proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=5.0)
-        # Drain remaining restore bytes
-        rest = read_until(None, 0.3)
+        rc, _rest = wait_exit_draining(6.0)
         attrs = termios.tcgetattr(master)
         os.close(master)
         lflag = attrs[3]
@@ -2973,15 +3001,15 @@ def run_pty_test(send_sigterm=False):
 
     # Filter with 've' -> '/verify' highlighted, press Enter to execute immediately!
     os.write(master, b"ve")
-    time.sleep(0.15)
+    _ = read_until(None, 0.15)
     os.write(master, b"\r")
     ver_out = read_until("Scientific Verification", 4.0)
     assert "Scientific Verification" in ver_out, f"/verify did not execute: {ver_out!r}"
+    _ = read_until(None, 0.15)
 
-    # Exit cleanly via /quit + Enter
+    # Exit cleanly via /quit + Enter (always drain master while waiting!)
     os.write(master, b"/quit\r")
-    rc = proc.wait(timeout=5.0)
-    _ = read_until(None, 0.3)
+    rc, _ = wait_exit_draining(6.0)
     attrs = termios.tcgetattr(master)
     os.close(master)
     lflag = attrs[3]
@@ -3791,53 +3819,89 @@ def read_until(needle, timeout=5.0):
             break
     return buf.decode("utf-8", "replace")
 
+def wait_exit_draining(timeout=6.0):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.04)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if chunk:
+                    buf += chunk
+            except OSError:
+                pass
+        rc = proc.poll()
+        if rc is not None:
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.05)
+                if not r2:
+                    break
+                try:
+                    chunk = os.read(master, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except OSError:
+                    break
+            return rc, buf.decode("utf-8", "replace")
+    proc.kill()
+    raise AssertionError(f"process did not exit within {timeout}s; drained={buf[-1000:]!r}")
+
 boot = read_until("arah-agent v", 8.0)
 assert "arah-agent v" in boot, f"missing header: {boot!r}"
-time.sleep(0.25)
+_ = read_until(None, 0.25)
 
 # 1. `$` opens live Skills popup (`$arah-director`)
 os.write(master, b"$")
 sk = read_until("arah-director", 4.0)
 assert "arah-director" in sk, f"$ skill popup missing: {sk!r}"
+_ = read_until(None, 0.12)
 os.write(master, b"\x15") # Ctrl+U clear
-time.sleep(0.1)
+_ = read_until(None, 0.12)
 
 # 2. `#` opens live Anchors popup (`tape://list`)
 os.write(master, b"#")
 anc = read_until("tape://list", 4.0)
 assert "tape://list" in anc, f"# anchor popup missing: {anc!r}"
+_ = read_until(None, 0.12)
 os.write(master, b"\x15")
-time.sleep(0.1)
+_ = read_until(None, 0.12)
 
 # 3. Ctrl+X chord banner + Shift+R triggers `/reload`!
 os.write(master, b"\x18") # Ctrl+X
 ch = read_until("CHORD", 4.0)
 assert "CHORD" in ch, f"Ctrl+X chord banner missing: {ch!r}"
+_ = read_until(None, 0.12)
 os.write(master, b"R") # Shift+R -> reload_config!
 rel = read_until("Reloaded config", 4.0)
 assert "Reloaded config" in rel, f"Ctrl+X Shift+R did not reload: {rel!r}"
+_ = read_until(None, 0.12)
 
 # 4. Ctrl+O cycles detail view, Shift+Tab cycles reasoning effort
 os.write(master, b"\x0f") # Ctrl+O
 det = read_until("Detail view:", 4.0)
 assert "Detail view:" in det, f"Ctrl+O did not toggle detail view: {det!r}"
+_ = read_until(None, 0.12)
 os.write(master, b"\x1b[Z") # Shift+Tab (BackTab)
 eff = read_until("Reasoning effort:", 4.0)
 assert "Reasoning effort:" in eff, f"Shift+Tab did not cycle effort: {eff!r}"
+_ = read_until(None, 0.12)
 
 # 5. Draft preservation when submitting unconfigured
 os.write(master, b"keep my draft\r")
 pres = read_until("draft preserved", 4.0)
 assert "draft preserved" in pres, f"draft was not preserved: {pres!r}"
+_ = read_until(None, 0.15)
 
-# Clear draft (Ctrl+U) and run /hotkeys then /quit
+# Clear draft (Ctrl+U) and run /hotkeys then /quit (drain master continuously so Darwin's 1 KiB PTY never backpressures!)
 os.write(master, b"\x15/hotkeys\r")
 hk = read_until("Ghostty Chord Bindings", 4.0)
 assert "Ghostty Chord Bindings" in hk, f"/hotkeys failed: {hk!r}"
+_ = read_until(None, 0.25)
 
 os.write(master, b"/quit\r")
-rc = proc.wait(timeout=5.0)
-_ = read_until(None, 0.25)
+rc, _ = wait_exit_draining(6.0)
 attrs = termios.tcgetattr(master)
 os.close(master)
 assert rc == 0, f"expected rc 0, got {rc}"

@@ -107,7 +107,7 @@ Use your existing AI subscriptions without extracting or spoofing OAuth tokens, 
 The inline-viewport TUI preserves native terminal scrollback and mouse copy-paste, supports 4 WCAG AA themes (`dark`, `oled`, `light`, `high-contrast`), and ships full keyboard ergonomics:
 - **Inline popups:** type `/` for slash commands, `@` to attach workspace files, `$` for Arah/Demotic skills, and `#` for tape/proof anchors (`Tab` completes, `Enter` runs, `Esc` closes).
 - **Live mid-turn steering:** keep typing and press `Enter` while the agent is streaming to steer the active turn without aborting.
-- **Shortcuts & leader chords:** `Ctrl+O` toggle thinking drawer, `Ctrl+M` model switcher, `Shift+Tab` cycle reasoning effort, `Ctrl+S` stash/pop draft, `Ctrl+Z` / `Ctrl+Y` undo/redo, `Ctrl+X` leader chords (`t` theme, `m` model, `l` login, `p` profile, `v` verify, `g` gates, `d` doctor, `c` compact, `s` sessions, `?` help).
+- **Shortcuts & leader chords:** `Ctrl+O` toggle thinking drawer, `Ctrl+M` / `Alt+M` model switcher, `Shift+Tab` cycle reasoning effort, `Ctrl+S` stash/pop draft, `Ctrl+Z` / `Ctrl+Y` undo/redo, `Ctrl+X` leader chords (`i` verify, `t` tape graph, `r` doctor, `c` compact, `Shift+R` reload, `q` quit).
 - **Slash commands:** `/login`, `/model`, `/theme`, `/profile`, `/verify`, `/gates`, `/guards`, `/proof`, `/doctor`, `/inspect`, `/tools`, `/tool`, `/vfs`, `/sessions`, `/branch`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/goal`, `/reload`, `/daemon`, `/clear`, `/help`, `/quit`.
 
 Useful one-shot CLI commands:

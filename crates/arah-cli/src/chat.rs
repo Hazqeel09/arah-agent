@@ -901,7 +901,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 Instant::now() + Duration::from_secs(2),
                             ));
                         }
-                        (KeyCode::Char('m'), KeyModifiers::CONTROL) => {
+                        (KeyCode::Char('m'), KeyModifiers::CONTROL)
+                        | (KeyCode::Char('m'), KeyModifiers::ALT) => {
                             chord_dispatched_command = Some("/model".into());
                             break;
                         }
