@@ -61,19 +61,19 @@ curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/i
 ## Why arah-agent
 
 - **Native Rust core, multi-venv Python workers:** fast startup, `#![forbid(unsafe_code)]`, secret-scrubbed isolated workers across separate virtual environments (`core`, `arah`, `demotic`, or custom toolchains), plus crash-recoverable JSONL sessions & SHA-256-verified spill blobs.
-- **Native streaming providers & context discipline:** first-class Anthropic (`/v1/messages`, 3-breakpoint prompt caching, signed `thinking` replay) and OpenAI/DeepSeek/OpenRouter/Gemini/Ollama SSE streaming (`reasoning_content` replay, 429 `Retry-After` backoff, 413 auto-compaction retry, pre-compaction observation masking, and mid-stream TTSR abort).
+- **Bring Your Own Subscription (BYOS) + Native Providers:** run directly on official subscription protocols (**Google Antigravity** `agy acp`, **OpenAI Codex** `codex app-server`, **Kimi Code** `kimi acp`), expose all `arah-agent` tools + an interactive **Antigravity MCP App** (`ui://arah-agent/console.html`) over official MCP 2025-03-26 (`arah-agent setup-mcp <antigravity|claude|codex|kimi>`), or connect native streaming APIs (Anthropic, OpenAI, DeepSeek, OpenRouter PKCE, Gemini, Ollama) with prompt caching, 429 backoff, 413 auto-compaction, and mid-stream TTSR abort.
 - **OS-isolated Author / Verifier separation:** sealed Arah claims, holdouts, and `ReportGuard` objects live in a separate OS process with recursive leak blocking across return values, stdout, stderr, and tracebacks before data crosses back to the author.
 - **Verification by construction & Proof-Carrying Execution (`arah-pce-v1`):** append-only monotonic security guards (`require_director`, `ban_donor_vendoring`, `strict_training_free`, `preflight_gate`), stale-anchor-proof Hashline edits, wave-parallel taped dataflow execution, Lean 4 anti-spoofed `#print axioms` auditing, and offline-verifiable hash-chained proof bundles.
-- **Built for real remote compute:** private-by-default X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon with bounded event-ring cursor replay, peer presence, TTL-safe decision gates, zero-build Web/Mobile console, host/GPU stall watchdog, MooseFS-safe RunPod sync, and SQLite WAL fleet orchestration.
+- **Built for real remote compute:** private-by-default X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon with bounded event-ring cursor replay, peer presence, TTL-safe decision gates, 3-pane live Web/Mobile workspace console (diffs, proof auditor, `#pair=` auto-connect), host/GPU stall watchdog, MooseFS-safe RunPod sync, and SQLite WAL fleet orchestration.
 - **Zero-lock-in plugin ecosystem:** every domain integration is a composable plugin; third-party plugins run over a language-agnostic JSON-RPC protocol in Python, TypeScript, or Rust.
 
 ## Profiles
 
-Install ships five native entrypoints — pick the exact scope you want:
+Install ships five native entrypoints. Pick the exact scope you want:
 
 | Command | Profile | Included Capabilities |
 | :--- | :--- | :--- |
-| `arah-agent-bare` | `core` | Standalone harness: native workspace tools (`hashline_edit`, `write_file`, `batch_read`, `grep_search`, `glob_find`), Internal VFS, persistent Python REPL, bounded subagents, TapeExecutor, Watchdog, Continual `/refine`, SQLite fleet DAG, E2EE v2 daemon. |
+| `arah-agent-bare` | `core` | Standalone harness: native workspace tools (`hashline_edit`, `write_file`, `batch_read`, `grep_search`, `glob_find`), Internal VFS, persistent Python REPL, bounded subagents, TapeExecutor, Watchdog, Continual `/refine`, SQLite fleet DAG, MCP server, E2EE v2 daemon. |
 | `arah-agent-arah` | `arah` | Adds OS-isolated Author/Verifier sandbox, 24-tool `ArahMCPServer` bridge, live `ProcedureLibrary` Director, sealed `ReportGuard`, protocol certifier, anytime-valid `EProcess`, `UCB1EditPrior`, e-process regression bisection, and monotonic Arah guards. |
 | `arah-agent-demotic` | `demotic` | Adds persistent Demotic venv worker, 85-tool `AgentToolbox`, 10 deterministic SHA-256 oracles, 38 live formal theorem certifiers, fragility/predictor discovery, VoI/USD planner, preflight GPU gate, and unit-discipline TTSR. |
 | `arah-agent-science` | `arah-demotic` | Runs Arah and Demotic simultaneously across separate venvs with cross-venv Proof-Carrying Scientific Execution (`arah-pce-v1`) linking Demotic oracles & theorems, Arah protocol/e-process/`ReportGuard`, and Lean 4 formal proofs into offline-auditable bundles. |
@@ -88,21 +88,35 @@ cd /path/to/project
 arah-agent
 ```
 
-Inside the interactive inline-viewport TUI (preserves native terminal scrollback & copy-paste):
-- **Type `/`** to open the live fuzzy-filtered command palette immediately (arrow keys navigate, `Tab` completes, `Enter` runs, `Esc` closes).
-- **Type `@`** to fuzzy-search and attach workspace files directly into your prompt context.
-- **Run `/login`** for guided arrow-key authentication:
-  - **OpenRouter:** one-click **OAuth 2.0 PKCE S256** (`127.0.0.1` callback, zero copy-paste, with SSH paste fallback).
-  - **DeepSeek, Anthropic, OpenAI, Gemini:** auto-opens your provider's API-key dashboard with clickable OSC 8 link, masked key entry, live key verification before saving (`0600`), and live `/v1/models` arrow-key selection.
-  - **Ollama (Local):** zero-key local auto-discovery via `/api/tags`.
-  - **Enterprise / Custom Gateways:** standard **RFC 7636 OAuth 2.0 PKCE** and **RFC 8628 Device Code Flow**.
-- Built-in interactive commands: `/login`, `/model`, `/theme` (live preview), `/profile`, `/verify`, `/gates`, `/guards`, `/proof`, `/doctor`, `/inspect`, `/tools`, `/tool`, `/vfs`, `/sessions`, `/branch`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/goal`, `/reload`, `/daemon`, `/clear`, `/help`, `/quit`.
+### Subscriptions (BYOS) & Providers
+
+Use your existing AI subscriptions without extracting or spoofing OAuth tokens, or plug in API keys:
+
+| Provider | Inside `arah-agent` (`/login`) | Native Host Bridge (`setup-mcp`) |
+| :--- | :--- | :--- |
+| **Google Antigravity** | `sub:antigravity` via official `agy acp` (`agy acp --login`) | `arah-agent setup-mcp antigravity` (installs MCP tools + `ui://arah-agent/console.html` MCP App + Arah skill) |
+| **OpenAI Codex** | `sub:codex` via official `codex app-server` (`codex login`, ChatGPT Plus/Pro) | `arah-agent setup-mcp codex` |
+| **Kimi Code** | `sub:kimi` via official `kimi acp` (`kimi login`) | `arah-agent setup-mcp kimi` |
+| **Claude** | `ANTHROPIC_API_KEY` (or `sub:claude` CLI for API/enterprise) | `arah-agent setup-mcp claude` (recommended for consumer Pro/Max inside native Claude Code) |
+| **OpenRouter / APIs / Ollama** | One-click OpenRouter OAuth 2.0 PKCE S256, masked API key + live verification (`DeepSeek`, `Anthropic`, `OpenAI`, `Gemini`, `Kimi`), local Ollama `/api/tags`, or custom PKCE/Device Flow | All profiles supported |
+
+> Note on Claude Pro/Max: Anthropic restricts consumer Claude Pro/Max subscription OAuth tokens in third-party agent harnesses. Run `arah-agent setup-mcp claude` to expose every `arah-agent` Arah/Demotic/verification tool and skill directly inside native Claude Code while staying 100% compliant.
+
+### Interactive TUI
+
+The inline-viewport TUI preserves native terminal scrollback and mouse copy-paste, supports 4 WCAG AA themes (`dark`, `oled`, `light`, `high-contrast`), and ships full keyboard ergonomics:
+- **Inline popups:** type `/` for slash commands, `@` to attach workspace files, `$` for Arah/Demotic skills, and `#` for tape/proof anchors (`Tab` completes, `Enter` runs, `Esc` closes).
+- **Live mid-turn steering:** keep typing and press `Enter` while the agent is streaming to steer the active turn without aborting.
+- **Shortcuts & leader chords:** `Ctrl+O` toggle thinking drawer, `Ctrl+M` model switcher, `Shift+Tab` cycle reasoning effort, `Ctrl+S` stash/pop draft, `Ctrl+Z` / `Ctrl+Y` undo/redo, `Ctrl+X` leader chords (`t` theme, `m` model, `l` login, `p` profile, `v` verify, `g` gates, `d` doctor, `c` compact, `s` sessions, `?` help).
+- **Slash commands:** `/login`, `/model`, `/theme`, `/profile`, `/verify`, `/gates`, `/guards`, `/proof`, `/doctor`, `/inspect`, `/tools`, `/tool`, `/vfs`, `/sessions`, `/branch`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/goal`, `/reload`, `/daemon`, `/clear`, `/help`, `/quit`.
 
 Useful one-shot CLI commands:
 
 ```sh
-arah-agent login                        # Guided provider & API key setup
-arah-agent doctor                       # Verify config, sessions, Lean 4 & Arah/Demotic venvs
+arah-agent login                        # Guided subscription (BYOS), PKCE & API key setup
+arah-agent setup-mcp antigravity        # Register arah-agent MCP + MCP App in Antigravity (or claude | codex | kimi; add --global)
+arah-agent mcp                          # Run official MCP 2025-03-26 JSON-RPC stdio server
+arah-agent doctor                       # Verify subscriptions, config, sessions, Lean 4 & Arah/Demotic venvs
 arah-agent inspect                      # Inspect profile, plugins, tools, guards & detected venvs
 arah-agent --resume <session-id>        # Resume a persisted JSONL session
 arah-agent +validate-config             # Validate merged configuration (supports config_files includes)
@@ -132,7 +146,7 @@ Start the private-by-default encrypted daemon on your workstation, Tailscale nod
 arah-agent daemon --host 127.0.0.1 --port 7420
 ```
 
-Connect from another device over authenticated `arah-e2ee-v2` WebSocket (or open `http://<host>:<port>/` for the Web/Mobile console):
+Open `http://<host>:<port>/` (or paste a `#pair=<token>` link) for the zero-build 3-pane E2EE v2 Web/Mobile Workspace Console with live streaming chat, collapsible diffs, `arah-pce-v1` proof auditor, 1-click Decision Gates, and Dark/Light OKLCH themes, or connect from the CLI:
 
 ```sh
 arah-agent connect --url ws://127.0.0.1:7420/ws --token <PAIRING_TOKEN> --method status

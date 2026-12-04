@@ -2840,7 +2840,7 @@ async fn uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_securit
     for w in [20usize, 24, 32, 40, 80, 160] {
         let _hdr = render_welcome_header(
             &theme,
-            "0.3.0",
+            env!("CARGO_PKG_VERSION"),
             "arah-demotic",
             "/tmp/量子_ws",
             &["core".into(), "arah".into()],
