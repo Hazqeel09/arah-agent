@@ -23,7 +23,10 @@ pub use calltrace::{CallTrace, CallTraceBlob, CallTraceRecord, CallTraceVerifyRe
 pub use context_mgr::{
     ContextBuildResult, ContextEditOutcome, ContextManager, MaskingPolicy, WorkingContextBridge,
 };
-pub use continual::{ContinualHarness, EntryKind, EntryScope, HarnessRevision};
+pub use continual::{
+    AutoRefineEvent, AutoRefineTriggerState, ContinualHarness, EntryKind, EntryScope,
+    HarnessRevision, capture_worktree_fingerprint,
+};
 pub use edit::{
     HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
     normalize_copied_prefixes,
@@ -913,5 +916,443 @@ mod tests {
         assert_eq!(rev.kind, EntryKind::Skill);
         assert_eq!(rev.scope, EntryScope::Global);
         assert!(cmd_out.contains("verified_ok"));
+    }
+
+    #[test]
+    fn auto_refine_worktree_fingerprint_detects_edits_ignores_state_and_stabilizes_on_noop() {
+        let tmp = TempDir::new().unwrap();
+        let non_git = tmp.path().join("plain");
+        fs::create_dir_all(&non_git).unwrap();
+        assert!(capture_worktree_fingerprint(&non_git).is_none());
+
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let init_status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .expect("git init");
+        assert!(init_status.success());
+
+        fs::write(ws.join("src.txt"), "v1\n").unwrap();
+        let add_status = std::process::Command::new("git")
+            .args(["add", "src.txt"])
+            .current_dir(&ws)
+            .status()
+            .expect("git add");
+        assert!(add_status.success());
+        let commit_status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(&ws)
+            .status()
+            .expect("git commit");
+        assert!(commit_status.success());
+
+        let fp1 = capture_worktree_fingerprint(&ws).expect("initial fingerprint");
+        let fp2 = capture_worktree_fingerprint(&ws).expect("noop fingerprint");
+        assert_eq!(fp1, fp2);
+
+        // Internal state & build directories must NOT perturb the worktree fingerprint
+        fs::create_dir_all(ws.join(".arah-agent")).unwrap();
+        fs::write(ws.join(".arah-agent/continual_history.jsonl"), "noise\n").unwrap();
+        fs::create_dir_all(ws.join("target")).unwrap();
+        fs::write(ws.join("target/artifact.bin"), "noise\n").unwrap();
+        assert_eq!(
+            capture_worktree_fingerprint(&ws).as_deref(),
+            Some(fp1.as_str())
+        );
+
+        // Tracked edit changes fingerprint and stays stable afterwards
+        fs::write(ws.join("src.txt"), "v2\n").unwrap();
+        let fp3 = capture_worktree_fingerprint(&ws).expect("tracked edit fingerprint");
+        assert_ne!(fp1, fp3);
+        assert_eq!(
+            capture_worktree_fingerprint(&ws).as_deref(),
+            Some(fp3.as_str())
+        );
+
+        // Untracked create & same-length in-place edit both change fingerprint
+        fs::write(ws.join("notes.txt"), "aaa\n").unwrap();
+        let fp4 = capture_worktree_fingerprint(&ws).expect("untracked create fingerprint");
+        assert_ne!(fp3, fp4);
+        fs::write(ws.join("notes.txt"), "bbb\n").unwrap();
+        let fp5 = capture_worktree_fingerprint(&ws).expect("untracked edit fingerprint");
+        assert_ne!(fp4, fp5);
+    }
+
+    #[test]
+    fn auto_refine_trigger_state_cooldown_interval_and_continual_dedup_diff() {
+        let mut st = AutoRefineTriggerState::new();
+        assert!(st.should_distill_now(1_000, 300_000, None));
+        let d1 = AutoRefineTriggerState::content_digest("lesson-a");
+        st.mark_distilled(1_000, d1.clone());
+        assert!(st.is_duplicate_digest(&d1));
+        assert!(!st.should_distill_now(100_000, 300_000, None));
+        assert!(st.should_distill_now(100_000, 300_000, Some("compaction")));
+        assert!(st.should_distill_now(301_000, 300_000, None));
+
+        assert_eq!(st.bump_branch_version(), 1);
+        assert!(!st.is_duplicate_digest(&d1));
+
+        let hits: Vec<bool> = (0..6).map(|_| st.record_settled_turn(3)).collect();
+        assert_eq!(hits, vec![false, false, true, false, false, true]);
+
+        let tmp = TempDir::new().unwrap();
+        let mut cont = ContinualHarness::open(tmp.path().join("state")).unwrap();
+        let rev1 = cont
+            .distill_verified_lesson(
+                "rule.test",
+                "always run cargo test",
+                EntryKind::Memory,
+                EntryScope::Local,
+                "verified once",
+            )
+            .unwrap()
+            .expect("first lesson commits");
+        assert!(
+            cont.distill_verified_lesson(
+                "rule.test",
+                "always run cargo test",
+                EntryKind::Memory,
+                EntryScope::Local,
+                "duplicate",
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(cont.list_revisions().len(), 1);
+
+        let rev2 = cont
+            .distill_verified_lesson(
+                "rule.test",
+                "always run cargo test --workspace",
+                EntryKind::Memory,
+                EntryScope::Local,
+                "verified update",
+            )
+            .unwrap()
+            .expect("updated lesson commits");
+        assert_eq!(cont.list_revisions().len(), 2);
+        assert_eq!(
+            cont.latest_revision().map(|r| r.revision_id.as_str()),
+            Some(rev2.revision_id.as_str())
+        );
+        assert_ne!(rev1.revision_id, rev2.revision_id);
+        let diff = ContinualHarness::render_revision_diff(&rev2);
+        assert!(diff.contains("-always run cargo test"));
+        assert!(diff.contains("+always run cargo test --workspace"));
+    }
+
+    #[tokio::test]
+    async fn auto_refine_verifier_retries_passes_distills_streams_full_output_and_antispin() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&ws)
+                .status()
+                .expect("git init")
+                .success()
+        );
+        fs::write(ws.join("README.md"), "hello\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&ws)
+                .status()
+                .expect("git add")
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&ws)
+                .status()
+                .expect("git commit")
+                .success()
+        );
+
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        let ws_tool = ws.clone();
+        pipe.register_tool(
+            ToolSpec {
+                name: "create_marker".into(),
+                description: "Create verified.ok marker file".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(move |_| {
+                let ws_tool = ws_tool.clone();
+                Box::pin(async move {
+                    fs::write(ws_tool.join("verified.ok"), "ok\n")?;
+                    Ok(serde_json::json!({
+                        "status": "created",
+                        "log": "line1\nline2\nline3"
+                    }))
+                })
+            }),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.loop_cfg.auto_refine_turn_verification = true;
+        cfg.loop_cfg.auto_refine_max_passes = 2;
+        cfg.loop_cfg.auto_refine_verifier_commands = vec!["test -f verified.ok".into()];
+        cfg.loop_cfg.enable_continual_refine = true;
+        cfg.loop_cfg.auto_refine_cooldown_ms = 0;
+
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse::text_only("Initial attempt before verifier runs."),
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_fix".into(),
+                    name: "create_marker".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("Created verified.ok to satisfy verifier."),
+        ]));
+
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess"), Some("s_ar"), "ar").unwrap(),
+        ));
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 1024)));
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        let continual = Arc::new(RwLock::new(
+            ContinualHarness::open(tmp.path().join("cont")).unwrap(),
+        ));
+
+        let phases = Arc::new(Mutex::new(Vec::<String>::new()));
+        let phases_c = Arc::clone(&phases);
+        let tool_ends = Arc::new(Mutex::new(Vec::<(String, Option<String>, usize)>::new()));
+        let tool_ends_c = Arc::clone(&tool_ends);
+
+        let mut agent = AgentLoop::new(
+            cfg,
+            provider,
+            pipe,
+            Arc::clone(&session),
+            tape,
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            ttsr,
+            Some(Arc::clone(&continual)),
+        )
+        .with_auto_refine_env(&ws, true, Vec::new())
+        .with_stream_sink(Arc::new(move |ev| match ev {
+            StreamEvent::ToolEnd {
+                name,
+                output_full,
+                output_lines,
+                ..
+            } => {
+                tool_ends_c
+                    .lock()
+                    .unwrap()
+                    .push((name, output_full, output_lines));
+            }
+            StreamEvent::AutoRefine { phase, .. } => {
+                phases_c.lock().unwrap().push(phase);
+            }
+            _ => {}
+        }));
+
+        let out = agent
+            .run_turn("Ensure verified.ok exists", None)
+            .await
+            .unwrap();
+        assert_eq!(out.auto_refine_passes, 1);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec!["checking", "retrying", "checking", "passed", "distilled"]
+        );
+        {
+            let ends = tool_ends.lock().unwrap();
+            assert_eq!(ends.len(), 1);
+            assert_eq!(ends[0].0, "create_marker");
+            assert!(ends[0].1.as_deref().is_some_and(|s| s.contains("created")));
+            assert!(ends[0].2 >= 1);
+        }
+
+        let saved_msgs = session.read().unwrap().derive_messages(None).unwrap();
+        assert!(
+            saved_msgs.iter().any(|m| m.role == "user"
+                && m.content.contains("[AUTO-REFINE VERIFIER FAILED pass 1/2]"))
+        );
+        assert!(
+            continual
+                .read()
+                .unwrap()
+                .entries()
+                .contains_key("auto_refine.recovery")
+        );
+
+        // Anti-spin: unchanged git worktree stops immediately on pass 1 instead of burning max_passes!
+        let ws_spin = tmp.path().join("ws_spin");
+        fs::create_dir_all(&ws_spin).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&ws_spin)
+                .status()
+                .expect("git init spin")
+                .success()
+        );
+        fs::write(ws_spin.join("README.md"), "spin\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&ws_spin)
+                .status()
+                .expect("git add spin")
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&ws_spin)
+                .status()
+                .expect("git commit spin")
+                .success()
+        );
+
+        let mut spin_cfg = Config::default();
+        spin_cfg.loop_cfg.auto_refine_turn_verification = true;
+        spin_cfg.loop_cfg.auto_refine_max_passes = 4;
+        spin_cfg.loop_cfg.auto_refine_verifier_commands = vec!["test -f never_created.ok".into()];
+
+        let spin_provider = Arc::new(MockProvider::new(vec![
+            ModelResponse::text_only("First failed attempt."),
+            ModelResponse::text_only("Second attempt without touching workspace."),
+            ModelResponse::text_only("Should never be reached due to anti-spin."),
+        ]));
+        let spin_session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess_spin"), Some("s_spin"), "spin")
+                .unwrap(),
+        ));
+        let mut spin_agent = AgentLoop::new(
+            spin_cfg,
+            spin_provider,
+            Arc::new(ToolExecutionPipeline::new(None)),
+            spin_session,
+            Arc::new(RwLock::new(TapeStore::new(
+                tmp.path().join("blobs_spin"),
+                1024,
+            ))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws_spin, true, Vec::new());
+
+        let spin_out = spin_agent.run_turn("Try fixing", None).await.unwrap();
+        assert_eq!(spin_out.turns_executed, 2);
+        assert_eq!(spin_out.auto_refine_passes, 1);
+        assert!(
+            spin_out
+                .auto_refine_events
+                .iter()
+                .any(|e| e.phase == "stopped" && e.summary.contains("unchanged"))
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_refine_self_review_strips_marker_and_security_blocks_shell_verifiers() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_review");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.loop_cfg.auto_refine_turn_verification = true;
+        cfg.loop_cfg.auto_refine_verifier_commands.clear();
+
+        let long_reply = "A".repeat(240);
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse::text_only(long_reply),
+            ModelResponse::text_only("[AUTO_REFINE_OK] Verified final summary."),
+        ]));
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess_rev"), Some("s_rev"), "rev")
+                .unwrap(),
+        ));
+        let mut agent = AgentLoop::new(
+            cfg,
+            provider,
+            Arc::new(ToolExecutionPipeline::new(None)),
+            session,
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b_rev"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws, true, Vec::new());
+
+        let out = agent.run_turn("Summarize findings", None).await.unwrap();
+        assert_eq!(out.auto_refine_passes, 1);
+        assert_eq!(out.final_response, "Verified final summary.");
+        assert!(out.auto_refine_events.iter().any(|e| e.phase == "checking"));
+        assert!(out.auto_refine_events.iter().any(|e| e.phase == "passed"));
+
+        // Security gate: `allow_shell_tool = false` must refuse verifier command execution
+        let mut sec_cfg = Config::default();
+        sec_cfg.loop_cfg.auto_refine_turn_verification = true;
+        sec_cfg.loop_cfg.auto_refine_verifier_commands = vec!["touch blocked.flag".into()];
+        let mut sec_agent = AgentLoop::new(
+            sec_cfg,
+            Arc::new(MockProvider::new(vec![ModelResponse::text_only("Done.")])),
+            Arc::new(ToolExecutionPipeline::new(None)),
+            Arc::new(RwLock::new(
+                SessionStore::open_or_create(tmp.path().join("sess_sec"), Some("s_sec"), "sec")
+                    .unwrap(),
+            )),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b_sec"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws, false, Vec::new());
+
+        let sec_out = sec_agent.run_turn("Run check", None).await.unwrap();
+        assert!(!ws.join("blocked.flag").exists());
+        assert!(
+            sec_out
+                .auto_refine_events
+                .iter()
+                .any(|e| e.phase == "stopped")
+        );
     }
 }

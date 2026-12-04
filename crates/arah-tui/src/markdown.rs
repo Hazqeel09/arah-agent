@@ -2,8 +2,12 @@
 //! OSC 8 links, welcome header, tool-call cards, and colored unified diff renderers
 //! styled with `ResolvedTheme` tokens (preserving tab indentation & narrow-width safety).
 
+use unicode_width::UnicodeWidthChar;
+
+use crate::autocomplete::is_currency_amount_query;
 use crate::theme::{
-    ResolvedTheme, display_width, osc8_hyperlink, sanitize_display_text, truncate_to_width,
+    ResolvedTheme, display_width, osc8_hyperlink, sanitize_display_text, truncate_ansi_to_width,
+    truncate_to_width,
 };
 
 pub const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -268,19 +272,359 @@ pub fn render_welcome_header(
     out
 }
 
+/// Optional metadata attached to a rendered user prompt card.
+#[derive(Debug, Clone, Default)]
+pub struct UserMessageMeta<'a> {
+    pub turn_number: Option<usize>,
+    pub timestamp: Option<&'a str>,
+    pub badge: Option<&'a str>, // e.g. "steered", "queued", "@2 files"
+    pub emit_osc133: bool,
+}
+
 /// Renders a committed user prompt block with clean visual distinction.
 pub fn render_user_message(theme: &ResolvedTheme, prompt: &str) -> String {
+    render_user_message_card(theme, prompt, 80, &UserMessageMeta::default())
+}
+
+/// Renders a user prompt as a full-width tinted band (TrueColor / 256-color) or borderless
+/// hairline block (`NO_COLOR` / 16-color fallback), with zero vertical side borders (`│`) so
+/// mouse drag-select copies pure prompt text cleanly.
+pub fn render_user_message_card(
+    theme: &ResolvedTheme,
+    prompt: &str,
+    width: usize,
+    meta: &UserMessageMeta<'_>,
+) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let w = width;
+    let body_w = w.saturating_sub(4).max(10).min(w.saturating_sub(2).max(1));
+    let wrapped = soft_wrap_text(prompt, body_w);
+    let folded = wrapped.len() > 12;
+    let visible_count = if folded { 10 } else { wrapped.len() };
+
+    let left_label = match meta.turn_number {
+        Some(n) => format!("❯ You #{n}"),
+        None => "❯ You".to_string(),
+    };
+    let clean_ts = meta
+        .timestamp
+        .map(sanitize_display_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_badge = meta
+        .badge
+        .map(sanitize_display_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let mut out = String::new();
-    for (idx, line) in prompt.lines().enumerate() {
-        let prefix = if idx == 0 { "❯ " } else { "  " };
-        out.push_str(&format!(
-            "{}{}\n",
-            theme.paint(&format!("{}{}", theme.accent_sgr, theme.bold_sgr), prefix),
+    if !theme.user_bg_sgr.is_empty() {
+        let mut right_parts = Vec::new();
+        if let Some(ts) = &clean_ts {
+            right_parts.push(ts.clone());
+        }
+        if let Some(badge) = &clean_badge {
+            right_parts.push(format!("[{badge}]"));
+        }
+        let right_plain = right_parts.join(" ");
+
+        let header_inner = if w < 6 {
+            let left_fit = truncate_to_width(&left_label, w);
             theme.paint(
-                &format!("{}{}", theme.fg_sgr, theme.bold_sgr),
-                &sanitize_display_text(line)
+                &format!("{}{}", theme.accent_sgr, theme.bold_sgr),
+                &left_fit,
             )
-        ));
+        } else {
+            let inner_w = w.saturating_sub(4);
+            let left_fit = truncate_to_width(&left_label, inner_w);
+            let lw = display_width(&left_fit);
+            let left_styled = theme.paint(
+                &format!("{}{}", theme.accent_sgr, theme.bold_sgr),
+                &left_fit,
+            );
+            let right_budget = inner_w.saturating_sub(lw + 1);
+            if !right_plain.is_empty() && right_budget >= 4 {
+                let right_fit = truncate_to_width(&right_plain, right_budget);
+                let rw = display_width(&right_fit);
+                let gap = inner_w.saturating_sub(lw + rw);
+                format!(
+                    "  {left_styled}{}{}  ",
+                    " ".repeat(gap),
+                    theme.dim(&right_fit),
+                )
+            } else {
+                format!("  {left_styled}")
+            }
+        };
+        out.push_str(&theme.fill_bg_line(&theme.user_bg_sgr, &header_inner, w));
+        out.push('\n');
+
+        let left_inset = if w >= 4 { "  " } else { "" };
+        for (idx, line) in wrapped.iter().take(visible_count).enumerate() {
+            let highlighted = highlight_user_prompt_line(theme, line);
+            let row =
+                theme.fill_bg_line(&theme.user_bg_sgr, &format!("{left_inset}{highlighted}"), w);
+            if idx == 0 && meta.emit_osc133 {
+                out.push_str(&format!(
+                    "\x1b]133;A\x07\x1b]133;B\x07{row}\x1b]133;C\x07\x1b]133;D;0\x07\n"
+                ));
+            } else {
+                out.push_str(&row);
+                out.push('\n');
+            }
+        }
+
+        if folded {
+            let hidden = wrapped.len() - 10;
+            let note = truncate_to_width(
+                &format!("... +{hidden} more lines (Ctrl+O to inspect full prompt)"),
+                body_w,
+            );
+            let row = theme.fill_bg_line(
+                &theme.user_bg_sgr,
+                &format!("{left_inset}{}", theme.muted(&note)),
+                w,
+            );
+            out.push_str(&row);
+            out.push('\n');
+        }
+
+        out.push_str(&theme.fill_bg_line(&theme.user_bg_sgr, "", w));
+        out.push('\n');
+    } else {
+        // NO_COLOR / 16-color hairline fallback (still zero side borders)
+        let mut header_meta = left_label;
+        if let Some(ts) = &clean_ts {
+            header_meta.push_str(&format!(" · {ts}"));
+        }
+        if let Some(badge) = &clean_badge {
+            header_meta.push_str(&format!(" [{badge}]"));
+        }
+        let top_rule = if w <= 4 {
+            "─".repeat(w)
+        } else {
+            let fit = truncate_to_width(&header_meta, w.saturating_sub(4));
+            let rem = w.saturating_sub(3 + display_width(&fit) + 1);
+            format!("── {fit} {}", "─".repeat(rem))
+        };
+        out.push_str(&top_rule);
+        out.push('\n');
+
+        let left_inset = if w >= 4 { "  " } else { "" };
+        let plain_body_w = w.saturating_sub(left_inset.len()).max(1);
+        for (idx, line) in wrapped.iter().take(visible_count).enumerate() {
+            let row = format!("{left_inset}{}", truncate_to_width(line, plain_body_w));
+            if idx == 0 && meta.emit_osc133 {
+                out.push_str(&format!(
+                    "\x1b]133;A\x07\x1b]133;B\x07{row}\x1b]133;C\x07\x1b]133;D;0\x07\n"
+                ));
+            } else {
+                out.push_str(&row);
+                out.push('\n');
+            }
+        }
+
+        if folded {
+            let hidden = wrapped.len() - 10;
+            let note = truncate_to_width(
+                &format!("... +{hidden} more lines (Ctrl+O to inspect full prompt)"),
+                plain_body_w,
+            );
+            out.push_str(&format!("{left_inset}{note}\n"));
+        }
+
+        out.push_str(&"─".repeat(w));
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Word-boundary & Unicode-width-aware soft wrapper for a single line.
+/// Guarantees every returned visual line has `display_width <= max_width.max(1)`.
+pub(crate) fn soft_wrap_line(raw: &str, max_width: usize) -> Vec<String> {
+    let clean = sanitize_display_text(raw);
+    let max_w = max_width.max(1);
+    if clean.is_empty() || display_width(&clean) <= max_w {
+        return vec![clean];
+    }
+
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    let mut chars = clean.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch == ' ' {
+            let mut end = start;
+            while let Some(&(i, c)) = chars.peek() {
+                if c != ' ' {
+                    break;
+                }
+                end = i + c.len_utf8();
+                chars.next();
+            }
+            let spaces = &clean[start..end];
+            let sw = spaces.len();
+            if cur.is_empty() {
+                if lines.is_empty() && sw < max_w {
+                    cur.push_str(spaces);
+                    cur_w += sw;
+                }
+            } else if cur_w + sw <= max_w {
+                cur.push_str(spaces);
+                cur_w += sw;
+            } else {
+                lines.push(cur.trim_end().to_string());
+                cur.clear();
+                cur_w = 0;
+            }
+            continue;
+        }
+
+        let mut end = start;
+        while let Some(&(i, c)) = chars.peek() {
+            if c == ' ' {
+                break;
+            }
+            end = i + c.len_utf8();
+            chars.next();
+        }
+        let word = &clean[start..end];
+        let word_w = display_width(word);
+
+        if cur_w + word_w <= max_w {
+            cur.push_str(word);
+            cur_w += word_w;
+        } else if word_w <= max_w {
+            let flushed = cur.trim_end().to_string();
+            if !flushed.is_empty() || !lines.is_empty() {
+                lines.push(flushed);
+            }
+            cur.clear();
+            cur.push_str(word);
+            cur_w = word_w;
+        } else {
+            if !cur.trim().is_empty() {
+                lines.push(cur.trim_end().to_string());
+            }
+            cur.clear();
+            cur_w = 0;
+            for wc in word.chars() {
+                let cw = UnicodeWidthChar::width(wc).unwrap_or(0);
+                if cur_w + cw > max_w && !cur.is_empty() {
+                    lines.push(cur);
+                    cur = String::new();
+                    cur_w = 0;
+                }
+                cur.push(wc);
+                cur_w += cw;
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur.trim_end().to_string());
+    }
+    lines
+}
+
+fn soft_wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        out.extend(soft_wrap_line(line, max_width));
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn highlight_user_prompt_line(theme: &ResolvedTheme, line: &str) -> String {
+    if theme.is_plain() || line.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut fg_active = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            continue;
+        }
+        if ch == '[' && line[idx..].starts_with("[paste #") {
+            let mut end = line.len();
+            for (ci, cc) in chars.by_ref() {
+                if cc == ']' {
+                    end = ci + cc.len_utf8();
+                    break;
+                }
+            }
+            let tok = &line[idx..end];
+            out.push_str(&format!(
+                "{}{}{tok}{}",
+                theme.accent_sgr, theme.bold_sgr, theme.reset_sgr
+            ));
+            fg_active = false;
+            continue;
+        }
+        let mut end = idx + ch.len_utf8();
+        while let Some(&(ni, nc)) = chars.peek() {
+            if nc.is_whitespace() {
+                break;
+            }
+            end = ni + nc.len_utf8();
+            chars.next();
+        }
+        let tok = &line[idx..end];
+        let trimmed_start = tok.trim_start_matches(['(', '[', '{', '"', '\'']);
+        let lead_len = tok.len() - trimmed_start.len();
+        let core = trimmed_start
+            .trim_end_matches([')', ']', '}', ',', '.', ';', ':', '!', '?', '"', '\'']);
+        let trail_start = lead_len + core.len();
+        let lead = &tok[..lead_len];
+        let trail = &tok[trail_start..];
+
+        let is_file = core.strip_prefix('@').is_some_and(|rel| {
+            !rel.is_empty() && !rel.contains('@') && !rel.starts_with('/') && !rel.contains("..")
+        });
+        let is_skill_or_anchor = core
+            .strip_prefix('$')
+            .is_some_and(|q| !q.is_empty() && !is_currency_amount_query(q))
+            || core
+                .strip_prefix('#')
+                .is_some_and(|q| !q.is_empty() && !q.chars().all(|c| c.is_ascii_digit()));
+
+        if is_file || is_skill_or_anchor {
+            if !lead.is_empty() {
+                if !fg_active {
+                    out.push_str(&theme.fg_sgr);
+                }
+                out.push_str(lead);
+            }
+            let color = if is_file {
+                &theme.ok_sgr
+            } else {
+                &theme.warn_sgr
+            };
+            out.push_str(&format!("{color}{core}{}", theme.reset_sgr));
+            fg_active = false;
+            if !trail.is_empty() {
+                out.push_str(&theme.fg_sgr);
+                out.push_str(trail);
+                fg_active = true;
+            }
+        } else {
+            if !fg_active {
+                out.push_str(&theme.fg_sgr);
+                fg_active = true;
+            }
+            out.push_str(tok);
+        }
     }
     out
 }
@@ -1023,5 +1367,394 @@ pub fn render_unified_diff(
             )
         ));
     }
+    out
+}
+
+/// Structured input for density-aware compressed tool cards (`Compact` / `Details` / `Expanded`).
+#[derive(Debug, Clone)]
+pub struct ToolCardData<'a> {
+    pub name: &'a str,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub args_preview: Option<&'a str>,
+    pub output_text: Option<&'a str>,
+    pub total_lines: usize,
+    pub diff: Option<&'a str>,
+    pub detail: DetailLevel,
+}
+
+fn format_duration_compact(elapsed_ms: u64) -> String {
+    if elapsed_ms >= 1000 {
+        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+    } else {
+        format!("{elapsed_ms}ms")
+    }
+}
+
+fn extract_diff_path(diff_text: &str) -> Option<String> {
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed != "/dev/null" && !trimmed.is_empty() {
+                let clean = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                return Some(sanitize_display_text(clean));
+            }
+        }
+    }
+    None
+}
+
+/// Renders a density-compressed tool card whose 1-line header NEVER shifts across
+/// `Compact`, `Details`, and `Expanded` detail tiers, pairing with the `Ctrl+O` output inspector.
+pub fn render_tool_card_compressed(
+    theme: &ResolvedTheme,
+    data: &ToolCardData<'_>,
+    width: usize,
+) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let w = width;
+    let glyph = if data.ok { "✓" } else { "✗" };
+    let glyph_sgr = if data.ok {
+        &theme.ok_sgr
+    } else {
+        &theme.error_sgr
+    };
+    let clean_name = sanitize_display_text(data.name.trim());
+    let dur = format_duration_compact(data.elapsed_ms);
+    let clean_args = data
+        .args_preview
+        .map(sanitize_display_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let lines_tag = match data.total_lines {
+        0 => None,
+        1 => Some("↓ 1 line".to_string()),
+        n => Some(format!("↓ {n} lines")),
+    };
+
+    // Build fixed 1-line header (purely independent of `data.detail` so it never shifts)
+    let name_budget = w.saturating_sub(4).max(1);
+    let name_fit = truncate_to_width(&clean_name, name_budget);
+    let mut header = format!(
+        "  {} {}",
+        theme.paint(glyph_sgr, glyph),
+        theme.paint(&format!("{}{}", theme.fg_sgr, theme.bold_sgr), &name_fit)
+    );
+    let mut rem = w.saturating_sub(4 + display_width(&name_fit));
+
+    let tail_plain = match &lines_tag {
+        Some(lt) => format!(" · {dur} · {lt}"),
+        None => format!(" · {dur}"),
+    };
+    let tail_w = display_width(&tail_plain);
+
+    if let Some(args) = &clean_args {
+        let args_budget = rem.saturating_sub(tail_w + 3);
+        if args_budget >= 4 {
+            let args_fit = truncate_to_width(args, args_budget);
+            let seg = format!(" · {args_fit}");
+            let seg_w = display_width(&seg);
+            header.push_str(&theme.paint(&theme.muted_sgr, &seg));
+            rem = rem.saturating_sub(seg_w);
+        }
+    }
+    if rem >= 4 {
+        let tail_fit = truncate_to_width(&tail_plain, rem);
+        header.push_str(&theme.paint(&theme.dim_sgr, &tail_fit));
+    }
+
+    let mut out = String::new();
+    out.push_str(&truncate_ansi_to_width(&header, w));
+    out.push('\n');
+
+    let name_l = data.name.trim().to_ascii_lowercase();
+    let is_shell = matches!(
+        name_l.as_str(),
+        "shell_run" | "bash" | "python_repl" | "sh" | "exec"
+    );
+    let is_edit = matches!(
+        name_l.as_str(),
+        "hashline_edit" | "write_file" | "edit_file" | "apply_patch"
+    );
+    let body_w = w.saturating_sub(4).max(1);
+    let hint_w = w.saturating_sub(2).max(1);
+
+    if is_edit && let Some(diff_text) = data.diff {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for l in diff_text.lines() {
+            if l.starts_with('+') && !l.starts_with("+++") {
+                added += 1;
+            } else if l.starts_with('-') && !l.starts_with("---") {
+                removed += 1;
+            }
+        }
+        let path_raw = clean_args
+            .clone()
+            .or_else(|| extract_diff_path(diff_text))
+            .unwrap_or_else(|| "file".to_string());
+        let add_txt = format!("+{added}");
+        let del_txt = format!("-{removed}");
+        let stats_w = 1 + display_width(&add_txt) + 1 + display_width(&del_txt);
+        let path_budget = w.saturating_sub(5 + stats_w).max(1);
+        let path_fit = truncate_to_width(&path_raw, path_budget);
+        let summary_row = format!(
+            "  {} {} {} {}",
+            theme.paint(&theme.border_sgr, "╰─"),
+            theme.paint(&theme.fg_sgr, &path_fit),
+            theme.paint(&theme.ins_sgr, &add_txt),
+            theme.paint(&theme.del_sgr, &del_txt),
+        );
+        out.push_str(&truncate_ansi_to_width(&summary_row, w));
+        out.push('\n');
+
+        let hunk_cap = match data.detail {
+            DetailLevel::Compact => 0,
+            DetailLevel::Details => 18,
+            DetailLevel::Expanded => 60,
+        };
+        if hunk_cap > 0 {
+            let diff_lines: Vec<&str> = diff_text.lines().collect();
+            for l in diff_lines.iter().take(hunk_cap) {
+                let safe = truncate_to_width(l, body_w);
+                if l.starts_with('+') && !l.starts_with("+++") {
+                    let colored = theme.fill_bg_line(
+                        &theme.ins_bg_sgr,
+                        &format!("{}{safe}", theme.ins_sgr),
+                        body_w,
+                    );
+                    out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
+                    out.push('\n');
+                } else if l.starts_with('-') && !l.starts_with("---") {
+                    let colored = theme.fill_bg_line(
+                        &theme.del_bg_sgr,
+                        &format!("{}{safe}", theme.del_sgr),
+                        body_w,
+                    );
+                    out.push_str(&truncate_ansi_to_width(&format!("    {colored}"), w));
+                    out.push('\n');
+                } else if l.starts_with("@@") {
+                    out.push_str(&truncate_ansi_to_width(
+                        &format!("    {}", theme.paint(&theme.accent_sgr, &safe)),
+                        w,
+                    ));
+                    out.push('\n');
+                } else {
+                    out.push_str(&truncate_ansi_to_width(
+                        &format!("    {}", theme.paint(&theme.muted_sgr, &safe)),
+                        w,
+                    ));
+                    out.push('\n');
+                }
+            }
+            if diff_lines.len() > hunk_cap {
+                let extra = diff_lines.len() - hunk_cap;
+                let note =
+                    truncate_to_width(&format!("... +{extra} lines (Ctrl+O to inspect)"), body_w);
+                out.push_str(&format!("    {}\n", theme.dim(&note)));
+            }
+        }
+        return out;
+    }
+
+    let raw_lines: Vec<String> = data
+        .output_text
+        .unwrap_or("")
+        .lines()
+        .map(sanitize_display_text)
+        .collect();
+    let effective_total = data.total_lines.max(raw_lines.len());
+
+    if is_shell {
+        match data.detail {
+            DetailLevel::Compact => {
+                if data.total_lines > 0 {
+                    let note = truncate_to_width(
+                        &format!("(+{} lines, Ctrl+O to inspect)", data.total_lines),
+                        body_w,
+                    );
+                    out.push_str(&format!("    {}\n", theme.dim(&note)));
+                }
+            }
+            DetailLevel::Details => {
+                let tail_start = raw_lines.len().saturating_sub(5);
+                let shown = &raw_lines[tail_start..];
+                let earlier = effective_total.saturating_sub(shown.len());
+                if earlier > 0 {
+                    let note = truncate_to_width(
+                        &format!("... {earlier} earlier lines (Ctrl+O to inspect)"),
+                        hint_w,
+                    );
+                    out.push_str(&format!("  {}\n", theme.dim(&note)));
+                }
+                for line in shown {
+                    let safe = truncate_to_width(line, body_w);
+                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
+                }
+            }
+            DetailLevel::Expanded => {
+                let cap = 40usize;
+                for line in raw_lines.iter().take(cap) {
+                    let safe = truncate_to_width(line, body_w);
+                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
+                }
+                let more = effective_total.saturating_sub(raw_lines.len().min(cap));
+                if more > 0 {
+                    let note = truncate_to_width(
+                        &format!("... {more} more lines (Ctrl+O for full)"),
+                        hint_w,
+                    );
+                    out.push_str(&format!("  {}\n", theme.dim(&note)));
+                }
+            }
+        }
+    } else {
+        match data.detail {
+            DetailLevel::Compact => {
+                if data.total_lines > 0 {
+                    let note = truncate_to_width(
+                        &format!("(+{} lines, Ctrl+O to inspect)", data.total_lines),
+                        body_w,
+                    );
+                    out.push_str(&format!("    {}\n", theme.dim(&note)));
+                }
+            }
+            DetailLevel::Details => {
+                let cap = 3usize;
+                for line in raw_lines.iter().take(cap) {
+                    let safe = truncate_to_width(line, body_w);
+                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
+                }
+                let more = effective_total.saturating_sub(raw_lines.len().min(cap));
+                if more > 0 {
+                    let note = truncate_to_width(
+                        &format!("... +{more} more lines (Ctrl+O to inspect)"),
+                        hint_w,
+                    );
+                    out.push_str(&format!("  {}\n", theme.dim(&note)));
+                }
+            }
+            DetailLevel::Expanded => {
+                let cap = 30usize;
+                for line in raw_lines.iter().take(cap) {
+                    let safe = truncate_to_width(line, body_w);
+                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
+                }
+                let more = effective_total.saturating_sub(raw_lines.len().min(cap));
+                if more > 0 {
+                    let note = truncate_to_width(
+                        &format!("... +{more} more lines (Ctrl+O for full)"),
+                        hint_w,
+                    );
+                    out.push_str(&format!("  {}\n", theme.dim(&note)));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Renders an auto-refinement outcome card (`◆ <title>`) styled for `Compact` / `Details`
+/// vs `Expanded` views without vertical side-stripes.
+pub fn render_refinement_card(
+    theme: &ResolvedTheme,
+    title: &str,
+    summary: &str,
+    revision_id: Option<&str>,
+    verifier_passed: bool,
+    detail: DetailLevel,
+    width: usize,
+) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let w = width;
+    let title_sgr = if verifier_passed {
+        format!("{}{}", theme.accent_sgr, theme.bold_sgr)
+    } else {
+        format!("{}{}", theme.error_sgr, theme.bold_sgr)
+    };
+    let title_budget = w.saturating_sub(4).max(1);
+    let clean_title = truncate_to_width(&sanitize_display_text(title.trim()), title_budget);
+    let mut out = format!(
+        "  {}\n",
+        truncate_ansi_to_width(
+            &theme.paint(&title_sgr, &format!("◆ {clean_title}")),
+            w.saturating_sub(2).max(1)
+        )
+    );
+
+    match detail {
+        DetailLevel::Compact | DetailLevel::Details => {
+            let body_w = w.saturating_sub(4).max(1);
+            let wrapped = soft_wrap_text(summary, body_w);
+            for line in wrapped.iter().filter(|l| !l.trim().is_empty()).take(2) {
+                let safe = truncate_to_width(line, body_w);
+                out.push_str(&format!("    {}\n", theme.muted(&safe)));
+            }
+            let hint = truncate_to_width(
+                "(Ctrl+O for full diff & verifier log)",
+                w.saturating_sub(2).max(1),
+            );
+            out.push_str(&format!("  {}\n", theme.dim(&hint)));
+        }
+        DetailLevel::Expanded => {
+            let body_w = w.saturating_sub(5).max(1);
+            let wrapped: Vec<String> = soft_wrap_text(summary, body_w)
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let mut printed_branch = false;
+            for (idx, line) in wrapped.iter().enumerate() {
+                let safe = truncate_to_width(line, body_w);
+                if idx == 0 {
+                    printed_branch = true;
+                    out.push_str(&truncate_ansi_to_width(
+                        &format!(
+                            "  {} {}",
+                            theme.paint(&theme.border_sgr, "╰─"),
+                            theme.paint(&theme.fg_sgr, &safe)
+                        ),
+                        w,
+                    ));
+                    out.push('\n');
+                } else {
+                    out.push_str(&format!("     {}\n", theme.paint(&theme.fg_sgr, &safe)));
+                }
+            }
+            let verified_label = if verifier_passed {
+                "verified: pass"
+            } else {
+                "verified: fail"
+            };
+            let meta_plain = match revision_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(rev) => format!("id: {} · {verified_label}", sanitize_display_text(rev)),
+                None => verified_label.to_string(),
+            };
+            let meta_fit = truncate_to_width(&meta_plain, body_w);
+            let meta_sgr = if verifier_passed {
+                &theme.ok_sgr
+            } else {
+                &theme.error_sgr
+            };
+            if printed_branch {
+                out.push_str(&format!("     {}\n", theme.paint(meta_sgr, &meta_fit)));
+            } else {
+                out.push_str(&truncate_ansi_to_width(
+                    &format!(
+                        "  {} {}",
+                        theme.paint(&theme.border_sgr, "╰─"),
+                        theme.paint(meta_sgr, &meta_fit)
+                    ),
+                    w,
+                ));
+                out.push('\n');
+            }
+        }
+    }
+
     out
 }

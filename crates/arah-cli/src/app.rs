@@ -11,11 +11,11 @@ use uuid::Uuid;
 
 use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
-    AbortSignal, AcpSubscriptionProvider, AgentLoop, ByosKind, ClaudeCliProvider,
-    CodexAppServerProvider, ContextManager, ContinualHarness, HashlineEditor, InternalVFS,
-    LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink, SubagentSupervisor,
-    ToolExecutionPipeline, TtsrEngine, build_provider, default_arah_mcp_injection_for,
-    is_byos_provider_name, probe_all_byos_clis, resolve_api_key,
+    AbortSignal, AcpSubscriptionProvider, AgentLoop, AutoRefineTriggerState, ByosKind,
+    ClaudeCliProvider, CodexAppServerProvider, ContextManager, ContinualHarness, HashlineEditor,
+    InternalVFS, LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink,
+    SubagentSupervisor, ToolExecutionPipeline, TtsrEngine, build_provider,
+    default_arah_mcp_injection_for, is_byos_provider_name, probe_all_byos_clis, resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -40,6 +40,8 @@ pub struct ArahAgentApp {
     pub config: Config,
     pub active_provider: RwLock<ProviderConfig>,
     pub active_tier: RwLock<(String, String)>,
+    pub auto_refine_state: Arc<RwLock<AutoRefineTriggerState>>,
+    pub auto_refine_runtime: RwLock<(bool, usize, Vec<String>)>,
     pub load_result: ConfigLoadResult,
     pub workspace: PathBuf,
     pub services: Arc<CoreServices>,
@@ -155,10 +157,18 @@ impl ArahAgentApp {
             config.loop_cfg.mode.clone(),
             config.loop_cfg.harness_tier.clone(),
         ));
+        let auto_refine_state = Arc::new(RwLock::new(AutoRefineTriggerState::new()));
+        let auto_refine_runtime = RwLock::new((
+            config.loop_cfg.auto_refine_turn_verification,
+            config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+            config.loop_cfg.auto_refine_verifier_commands.clone(),
+        ));
         Ok(Self {
             config,
             active_provider,
             active_tier,
+            auto_refine_state,
+            auto_refine_runtime,
             load_result,
             workspace: ws,
             services,
@@ -212,6 +222,95 @@ impl ArahAgentApp {
         }
     }
 
+    pub fn auto_refine_enabled(&self) -> bool {
+        self.auto_refine_runtime
+            .read()
+            .map(|g| g.0)
+            .unwrap_or(self.config.loop_cfg.auto_refine_turn_verification)
+    }
+
+    pub fn set_auto_refine_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.auto_refine_runtime.write() {
+            g.0 = enabled;
+        }
+    }
+
+    pub fn auto_refine_max_passes(&self) -> usize {
+        self.auto_refine_runtime
+            .read()
+            .map(|g| g.1)
+            .unwrap_or(self.config.loop_cfg.auto_refine_max_passes)
+    }
+
+    pub fn set_auto_refine_max_passes(&self, passes: usize) {
+        if let Ok(mut g) = self.auto_refine_runtime.write() {
+            g.1 = passes.clamp(1, 6);
+        }
+    }
+
+    pub fn auto_refine_verifiers(&self) -> Vec<String> {
+        self.auto_refine_runtime
+            .read()
+            .map(|g| g.2.clone())
+            .unwrap_or_else(|_| self.config.loop_cfg.auto_refine_verifier_commands.clone())
+    }
+
+    pub fn set_auto_refine_verifiers(&self, cmds: Vec<String>) {
+        let cleaned: Vec<String> = cmds
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if let Ok(mut g) = self.auto_refine_runtime.write() {
+            g.2 = cleaned;
+        }
+    }
+
+    pub fn auto_refine_status_json(&self) -> Value {
+        let (turn_verification, max_passes, verifier_commands) = self
+            .auto_refine_runtime
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                (
+                    self.config.loop_cfg.auto_refine_turn_verification,
+                    self.config.loop_cfg.auto_refine_max_passes,
+                    self.config.loop_cfg.auto_refine_verifier_commands.clone(),
+                )
+            });
+        let (settled_turns, branch_version) = self
+            .auto_refine_state
+            .read()
+            .map(|s| (s.settled_turns, s.branch_version))
+            .unwrap_or((0, 0));
+        let revision_count = self
+            .services
+            .continual
+            .read()
+            .map(|c| c.list_revisions().len())
+            .unwrap_or(0);
+        json!({
+            "enabled": turn_verification,
+            "turn_verification": turn_verification,
+            "max_passes": max_passes,
+            "max_iterations": max_passes,
+            "verifier_commands": verifier_commands,
+            "enable_continual_refine": self.config.loop_cfg.enable_continual_refine,
+            "auto_refine_after_compaction": self.config.loop_cfg.auto_refine_after_compaction,
+            "turn_interval": self.config.loop_cfg.auto_refine_turn_interval,
+            "cooldown_ms": self.config.loop_cfg.auto_refine_cooldown_ms,
+            "settled_turns": settled_turns,
+            "branch_version": branch_version,
+            "revision_count": revision_count,
+        })
+    }
+
+    pub fn bump_auto_refine_branch(&self) {
+        if let Ok(mut g) = self.auto_refine_state.write() {
+            g.bump_branch_version();
+        }
+    }
+
     /// Hot-switches the active JSONL session store in-place and re-attaches it to InternalVFS.
     pub fn switch_session(&self, session_id: Option<&str>) -> Result<String> {
         let opened = SessionStore::open_or_create(
@@ -228,6 +327,7 @@ impl ArahAgentApp {
             *guard = opened;
         }
         self.services.vfs.attach_session(Arc::clone(&self.session));
+        self.bump_auto_refine_branch();
         Ok(new_id)
     }
 
@@ -344,7 +444,8 @@ impl ArahAgentApp {
             "watchdog": {
                 "snapshot": watchdog_snap,
                 "verdict": watchdog_verdict,
-            }
+            },
+            "auto_refine": self.auto_refine_status_json(),
         })
     }
 
@@ -391,6 +492,7 @@ impl ArahAgentApp {
                 "arah": arah_python,
                 "demotic": demotic_python,
             },
+            "auto_refine": self.auto_refine_status_json(),
         })
     }
 
@@ -468,6 +570,20 @@ impl ArahAgentApp {
         let (active_mode, active_tier) = self.current_harness_tier();
         loop_cfg.loop_cfg.mode = active_mode;
         loop_cfg.loop_cfg.harness_tier = active_tier;
+        let (ar_enabled, ar_max_passes, ar_verifiers) = self
+            .auto_refine_runtime
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                (
+                    self.config.loop_cfg.auto_refine_turn_verification,
+                    self.config.loop_cfg.auto_refine_max_passes,
+                    self.config.loop_cfg.auto_refine_verifier_commands.clone(),
+                )
+            });
+        loop_cfg.loop_cfg.auto_refine_turn_verification = ar_enabled;
+        loop_cfg.loop_cfg.auto_refine_max_passes = ar_max_passes;
+        loop_cfg.loop_cfg.auto_refine_verifier_commands = ar_verifiers;
         let effective_tier = arah_config::resolve_harness_tier(
             &loop_cfg.loop_cfg.mode,
             &loop_cfg.loop_cfg.harness_tier,
@@ -542,7 +658,13 @@ impl ArahAgentApp {
             ctx_mgr,
             Arc::clone(&self.services.ttsr),
             Some(Arc::clone(&self.services.continual)),
-        );
+        )
+        .with_auto_refine_env(
+            &self.workspace,
+            self.config.security.allow_shell_tool,
+            self.config.security.blocked_shell_patterns.clone(),
+        )
+        .with_auto_refine_state(Arc::clone(&self.auto_refine_state));
         if let Some(sink) = stream_sink {
             agent = agent.with_stream_sink(sink);
         }
@@ -1016,6 +1138,7 @@ impl AppRpcHandler {
                 "plugins": self.app.loaded_plugins().await,
                 "tool_count": self.app.services.pipeline.list_specs().len(),
                 "unresolved_gates": self.app.services.dag.unresolved_gate_count().unwrap_or(0),
+                "auto_refine": self.app.auto_refine_status_json(),
             })),
             "doctor" => Ok(self.app.doctor_report().await),
             "inspect" => Ok(serde_json::to_value(self.app.inspect().await)?),
@@ -1070,6 +1193,7 @@ impl AppRpcHandler {
                                 "kind": e.kind,
                                 "role": e.role,
                                 "content": content,
+                                "timestamp_ms": e.timestamp_ms,
                                 "meta": e.metadata,
                             })
                         })
@@ -1092,6 +1216,7 @@ impl AppRpcHandler {
                                 "kind": e.kind,
                                 "role": e.role,
                                 "content": content,
+                                "timestamp_ms": e.timestamp_ms,
                                 "meta": e.metadata,
                             })
                         })
@@ -1126,12 +1251,15 @@ impl AppRpcHandler {
                     .ok_or_else(|| {
                         ArahError::Remote("branch_session requires 'entry_id'".into())
                     })?;
-                let mut g = self
-                    .app
-                    .session
-                    .write()
-                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                g.branch_from(eid)?;
+                {
+                    let mut g = self
+                        .app
+                        .session
+                        .write()
+                        .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                    g.branch_from(eid)?;
+                }
+                self.app.bump_auto_refine_branch();
                 if let Some(ev) = &events {
                     ev.publish("session.updated", json!({"branched_to": eid}));
                 }
@@ -1273,19 +1401,34 @@ impl AppRpcHandler {
                     .ok_or_else(|| {
                         ArahError::Remote("steer_turn requires non-empty 'text'".into())
                     })?;
+                let has_active = self
+                    .active_turn_queues
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+                let (expanded, attached_files) = if has_active {
+                    self.app.expand_prompt_mentions_with_meta(text).await
+                } else {
+                    (text.to_string(), Vec::new())
+                };
                 let queued = if let Ok(g) = self.active_turn_queues.lock()
                     && let Some((steer_q, _)) = g.as_ref()
                     && let Ok(mut q) = steer_q.lock()
                 {
-                    q.push_back(text.to_string());
+                    q.push_back(expanded);
                     true
                 } else {
                     false
                 };
+                let attached_paths: Vec<&str> =
+                    attached_files.iter().map(|(p, _)| p.as_str()).collect();
                 if queued && let Some(ev) = &events {
-                    ev.publish("turn.steered", json!({"text": text}));
+                    ev.publish(
+                        "turn.steered",
+                        json!({"text": text, "attached_files": attached_paths}),
+                    );
                 }
-                Ok(json!({"ok": queued}))
+                Ok(json!({"ok": queued, "attached_files": attached_paths}))
             }
             "queue_followup" => {
                 let text = params
@@ -1296,19 +1439,148 @@ impl AppRpcHandler {
                     .ok_or_else(|| {
                         ArahError::Remote("queue_followup requires non-empty 'text'".into())
                     })?;
+                let has_active = self
+                    .active_turn_queues
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+                let (expanded, attached_files) = if has_active {
+                    self.app.expand_prompt_mentions_with_meta(text).await
+                } else {
+                    (text.to_string(), Vec::new())
+                };
                 let queued = if let Ok(g) = self.active_turn_queues.lock()
                     && let Some((_, follow_q)) = g.as_ref()
                     && let Ok(mut q) = follow_q.lock()
                 {
-                    q.push_back(text.to_string());
+                    q.push_back(expanded);
                     true
                 } else {
                     false
                 };
+                let attached_paths: Vec<&str> =
+                    attached_files.iter().map(|(p, _)| p.as_str()).collect();
                 if queued && let Some(ev) = &events {
-                    ev.publish("turn.queued", json!({"text": text}));
+                    ev.publish(
+                        "turn.queued",
+                        json!({"text": text, "attached_files": attached_paths}),
+                    );
                 }
-                Ok(json!({"ok": queued}))
+                Ok(json!({"ok": queued, "attached_files": attached_paths}))
+            }
+            "refine.status" => Ok(self.app.auto_refine_status_json()),
+            "refine.configure" => {
+                if let Some(val) = params
+                    .get("turn_verification")
+                    .or_else(|| params.get("enabled"))
+                    && !val.is_null()
+                {
+                    let enabled = val.as_bool().ok_or_else(|| {
+                        ArahError::Remote(
+                            "refine.configure 'turn_verification' must be a boolean".into(),
+                        )
+                    })?;
+                    self.app.set_auto_refine_enabled(enabled);
+                }
+                if let Some(val) = params
+                    .get("max_passes")
+                    .or_else(|| params.get("max_iterations"))
+                    && !val.is_null()
+                {
+                    let passes = val.as_u64().ok_or_else(|| {
+                        ArahError::Remote(
+                            "refine.configure 'max_passes' must be a positive integer".into(),
+                        )
+                    })?;
+                    let clamped = usize::try_from(passes).unwrap_or(6);
+                    self.app.set_auto_refine_max_passes(clamped);
+                }
+                if let Some(val) = params.get("verifier_commands")
+                    && !val.is_null()
+                {
+                    let arr = val.as_array().ok_or_else(|| {
+                        ArahError::Remote(
+                            "refine.configure 'verifier_commands' must be an array of strings"
+                                .into(),
+                        )
+                    })?;
+                    let mut cmds = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            ArahError::Remote(
+                                "refine.configure 'verifier_commands' entries must be strings"
+                                    .into(),
+                            )
+                        })?;
+                        cmds.push(s.to_string());
+                    }
+                    self.app.set_auto_refine_verifiers(cmds);
+                }
+                Ok(self.app.auto_refine_status_json())
+            }
+            "refine.list" => {
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok());
+                let c = self
+                    .app
+                    .services
+                    .continual
+                    .read()
+                    .map_err(|_| ArahError::Runtime("continual lock poisoned".into()))?;
+                let all = c.list_revisions();
+                let start = match limit {
+                    Some(lim) => all.len().saturating_sub(lim.clamp(1, 500)),
+                    None => 0,
+                };
+                let revisions: Vec<Value> = all[start..]
+                    .iter()
+                    .map(|rev| {
+                        json!({
+                            "revision_id": rev.revision_id,
+                            "key": rev.key,
+                            "kind": rev.kind,
+                            "scope": rev.scope,
+                            "verifier_passed": !rev.rolled_back,
+                            "rolled_back": rev.rolled_back,
+                            "verifier_note": rev.verifier_note,
+                            "diff": ContinualHarness::render_revision_diff(rev),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "count": revisions.len(),
+                    "revisions": revisions,
+                }))
+            }
+            "refine.rollback" => {
+                let rev_id = params
+                    .get("revision_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("refine.rollback requires non-empty 'revision_id'".into())
+                    })?;
+                let mut c = self
+                    .app
+                    .services
+                    .continual
+                    .write()
+                    .map_err(|_| ArahError::Runtime("continual lock poisoned".into()))?;
+                let rollback_rev = c.rollback(rev_id)?;
+                drop(c);
+                let diff = ContinualHarness::render_revision_diff(&rollback_rev);
+                Ok(json!({
+                    "ok": true,
+                    "rolled_back_revision_id": rev_id,
+                    "revision_id": rollback_rev.revision_id,
+                    "key": rollback_rev.key,
+                    "kind": rollback_rev.kind,
+                    "scope": rollback_rev.scope,
+                    "diff": diff,
+                }))
             }
             "cancel_turn" => {
                 let cancelled = if let Ok(g) = self.active_turn_abort.lock()
@@ -1486,11 +1758,13 @@ impl AppRpcHandler {
                             call_id,
                             name,
                             ok,
+                            blocked_by,
                             elapsed_ms,
                             summary,
                             diff,
                             output_preview,
-                            ..
+                            output_full,
+                            output_lines,
                         } => {
                             ev_ring.publish(
                                 "tool.end",
@@ -1498,10 +1772,61 @@ impl AppRpcHandler {
                                     "call_id": call_id,
                                     "name": name,
                                     "ok": ok,
+                                    "blocked_by": blocked_by,
                                     "elapsed_ms": elapsed_ms,
                                     "summary": summary,
                                     "diff": diff,
                                     "output_preview": output_preview,
+                                    "output_full": output_full,
+                                    "output_lines": output_lines,
+                                }),
+                            );
+                        }
+                        StreamEvent::AutoRefine {
+                            phase,
+                            pass,
+                            max_passes,
+                            verifier_passed,
+                            summary,
+                            revision_id,
+                            details,
+                        } => {
+                            let output_lines =
+                                details.as_deref().map_or(0, |d| d.lines().count());
+                            let ok_flag = match phase.as_str() {
+                                "passed" | "distilled" => Some(true),
+                                "stopped" | "failed" => Some(false),
+                                _ => None,
+                            };
+                            let is_distilled = phase == "distilled";
+                            let output_full = if is_distilled {
+                                None
+                            } else {
+                                details.as_deref()
+                            };
+                            let diff = if is_distilled {
+                                details.as_deref()
+                            } else {
+                                None
+                            };
+                            ev_ring.publish(
+                                "turn.auto_refine",
+                                json!({
+                                    "type": "auto_refine",
+                                    "phase": &phase,
+                                    "pass": pass,
+                                    "max_passes": max_passes,
+                                    "verifier_passed": verifier_passed,
+                                    "summary": &summary,
+                                    "revision_id": &revision_id,
+                                    "details": &details,
+                                    "iteration": pass,
+                                    "max_iterations": max_passes,
+                                    "refine_id": &revision_id,
+                                    "ok": ok_flag,
+                                    "output_full": output_full,
+                                    "diff": diff,
+                                    "output_lines": output_lines,
                                 }),
                             );
                         }
@@ -1521,7 +1846,18 @@ impl AppRpcHandler {
                     .await;
                 drop(_cleanup);
                 if let Some(ev) = &events {
-                    ev.publish("turn.completed", json!({"ok": res.is_ok()}));
+                    let (auto_refine_passes, auto_refine_events) = match &res {
+                        Ok(out) => (out.auto_refine_passes, out.auto_refine_events.len()),
+                        Err(_) => (0, 0),
+                    };
+                    ev.publish(
+                        "turn.completed",
+                        json!({
+                            "ok": res.is_ok(),
+                            "auto_refine_passes": auto_refine_passes,
+                            "auto_refine_events": auto_refine_events,
+                        }),
+                    );
                 }
                 Ok(serde_json::to_value(res?)?)
             }

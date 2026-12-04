@@ -145,6 +145,22 @@ impl Default for ProviderConfig {
     }
 }
 
+fn default_auto_refine_max_passes() -> usize {
+    2
+}
+
+fn default_auto_refine_turn_interval() -> usize {
+    20
+}
+
+fn default_auto_refine_cooldown_ms() -> u64 {
+    300_000
+}
+
+fn default_auto_refine_gate_timeout_s() -> f64 {
+    120.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoopConfig {
@@ -161,6 +177,24 @@ pub struct LoopConfig {
     pub enable_ttsr: bool,
     pub enable_continual_refine: bool,
     pub auto_refine_after_compaction: bool,
+    /// Opt-in post-turn verifier and self-correction loop (toggled live via `/auto-refine on`).
+    #[serde(default)]
+    pub auto_refine_turn_verification: bool,
+    /// Maximum post-turn verifier repair passes (validated within 1..=6).
+    #[serde(default = "default_auto_refine_max_passes")]
+    pub auto_refine_max_passes: usize,
+    /// Optional deterministic shell verifier commands run in order after a turn completes.
+    #[serde(default)]
+    pub auto_refine_verifier_commands: Vec<String>,
+    /// Periodic continual harness distillation interval in settled turns (validated >= 1).
+    #[serde(default = "default_auto_refine_turn_interval")]
+    pub auto_refine_turn_interval: usize,
+    /// Cooldown in milliseconds between automatic continual harness distillations.
+    #[serde(default = "default_auto_refine_cooldown_ms")]
+    pub auto_refine_cooldown_ms: u64,
+    /// Timeout in seconds per auto-refine verifier command (validated finite within 1.0..=3600.0).
+    #[serde(default = "default_auto_refine_gate_timeout_s")]
+    pub auto_refine_gate_timeout_s: f64,
     /// Keep `tools[]` prefix tiny & byte-identical in `frontier` tier via `tool_search` + `tool_invoke`.
     pub progressive_tool_disclosure: bool,
     /// Append compact FreeHand-style per-turn resource/cache/cost/tape meter at tail.
@@ -190,6 +224,12 @@ impl Default for LoopConfig {
             enable_ttsr: true,
             enable_continual_refine: true,
             auto_refine_after_compaction: true,
+            auto_refine_turn_verification: false,
+            auto_refine_max_passes: default_auto_refine_max_passes(),
+            auto_refine_verifier_commands: Vec::new(),
+            auto_refine_turn_interval: default_auto_refine_turn_interval(),
+            auto_refine_cooldown_ms: default_auto_refine_cooldown_ms(),
+            auto_refine_gate_timeout_s: default_auto_refine_gate_timeout_s(),
             progressive_tool_disclosure: true,
             emit_resource_meter: true,
             enable_self_editable_context: true,
@@ -1023,6 +1063,32 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
             "<validate>",
         ));
     }
+    if !(1..=6).contains(&cfg.loop_cfg.auto_refine_max_passes) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.auto_refine_max_passes",
+            "must be within [1, 6]",
+            "<validate>",
+        ));
+    }
+    if cfg.loop_cfg.auto_refine_turn_interval < 1 {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.auto_refine_turn_interval",
+            "must be >= 1",
+            "<validate>",
+        ));
+    }
+    if !cfg.loop_cfg.auto_refine_gate_timeout_s.is_finite()
+        || !(1.0..=3600.0).contains(&cfg.loop_cfg.auto_refine_gate_timeout_s)
+    {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.auto_refine_gate_timeout_s",
+            "must be finite and within [1.0, 3600.0]",
+            "<validate>",
+        ));
+    }
     let dd_norm = cfg.arah.donor_digest_mode.trim().to_ascii_lowercase();
     if !matches!(dd_norm.as_str(), "eager" | "parallel" | "on_access") {
         diags.push(Diagnostic::new(
@@ -1603,6 +1669,46 @@ mod tests {
             cyc.diagnostics
                 .iter()
                 .any(|d| d.message.contains("cycle detected"))
+        );
+    }
+
+    #[test]
+    fn loop_auto_refine_defaults_and_validation_bounds() {
+        let cfg = Config::default();
+        assert!(cfg.loop_cfg.enable_continual_refine);
+        assert!(cfg.loop_cfg.auto_refine_after_compaction);
+        assert!(!cfg.loop_cfg.auto_refine_turn_verification);
+        assert_eq!(cfg.loop_cfg.auto_refine_max_passes, 2);
+        assert!(cfg.loop_cfg.auto_refine_verifier_commands.is_empty());
+        assert_eq!(cfg.loop_cfg.auto_refine_turn_interval, 20);
+        assert_eq!(cfg.loop_cfg.auto_refine_cooldown_ms, 300_000);
+        assert!((cfg.loop_cfg.auto_refine_gate_timeout_s - 120.0).abs() < f64::EPSILON);
+
+        let bad = load_config(&LoadOptions {
+            profile: Some("core".into()),
+            cli_overrides: vec![
+                "loop.auto_refine_max_passes=9".into(),
+                "loop.auto_refine_turn_interval=0".into(),
+                "loop.auto_refine_gate_timeout_s=0.5".into(),
+            ],
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(!bad.ok());
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.auto_refine_max_passes")
+        );
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.auto_refine_turn_interval")
+        );
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.key == "loop.auto_refine_gate_timeout_s")
         );
     }
 }

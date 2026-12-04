@@ -10,6 +10,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{ResolvedTheme, display_width, truncate_to_width};
 
+/// Execution policy for a slash command submitted while an LLM turn is actively streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashStreamingPolicy {
+    /// Safe read-only or UI-state command: execute immediately even mid-stream.
+    #[default]
+    Immediate,
+    /// Session-mutating or interactive command: queue until the active turn boundary.
+    QueueForBoundary,
+    /// Destructive viewport/session reset: block while streaming and ask user to cancel first.
+    BlockWhileStreaming,
+    /// Explicit shutdown command (`/quit`, `/exit`): abort stream and execute immediately.
+    AbortAndExecute,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommandEntry {
     pub name: String,        // without leading '/', e.g. "login"
@@ -17,6 +32,8 @@ pub struct SlashCommandEntry {
     pub category: String,    // e.g. "Auth", "Verify", "Session", "Tools", "System"
     pub description: String, // crisp 1-line summary
     pub takes_required_arg: bool,
+    #[serde(default)]
+    pub streaming_policy: SlashStreamingPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +126,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
                 "Connect subscription (Antigravity/Codex/Kimi/Claude BYOS), OpenRouter PKCE, or API key"
                     .into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "model".into(),
@@ -116,6 +134,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Auth".into(),
             description: "Discover and switch active LLM model interactively".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "effort".into(),
@@ -123,6 +142,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Auth".into(),
             description: "Set reasoning / thinking effort level (also Shift+Tab)".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "mcp-setup".into(),
@@ -130,6 +150,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Auth".into(),
             description: "Install arah-agent MCP bridge + Arah skill into Antigravity, Claude, Codex, or Kimi".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "profile".into(),
@@ -137,6 +158,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Inspect or switch specialization profile".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "tier".into(),
@@ -145,6 +167,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             description: "Switch FreeHand adaptive harness tier (frontier lean vs guided scaffold)"
                 .into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "theme".into(),
@@ -152,6 +175,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Switch TUI theme with live preview".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "doctor".into(),
@@ -160,6 +184,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             description:
                 "Check config, credentials, Arah/Demotic venvs, Lean 4, DAG & GPU watchdog".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "inspect".into(),
@@ -168,6 +193,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             description: "Show loaded plugins, chains, tools, VFS schemes & monotonic guards"
                 .into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "verify".into(),
@@ -175,6 +201,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Verify".into(),
             description: "Live Arah/Demotic verification dashboard (guards, isolation, Lean 4 & latest proof bundle)".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "gates".into(),
@@ -182,6 +209,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Verify".into(),
             description: "Inspect and approve/reject pending SQLite WAL Decision Gates interactively".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "guards".into(),
@@ -189,6 +217,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Verify".into(),
             description: "Show locked append-only monotonic security & scientific guards".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "proof".into(),
@@ -196,6 +225,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Verify".into(),
             description: "Audit arah-pce-v1 proof-carrying execution bundles offline".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "tools".into(),
@@ -203,6 +233,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Tools".into(),
             description: "Search and pick any registered tool interactively".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "tool".into(),
@@ -210,6 +241,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Tools".into(),
             description: "Invoke any registered tool directly with JSON arguments".into(),
             takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "vfs".into(),
@@ -218,6 +250,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             description:
                 "Read internal VFS URI (file://, tape://, session://, arah://, demotic://)".into(),
             takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "diff".into(),
@@ -225,6 +258,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Tools".into(),
             description: "Inspect workspace git diff & recent Hashline edits with syntax colors".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "copy".into(),
@@ -232,6 +266,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Tools".into(),
             description: "Copy last assistant response, code block, or diff to clipboard (OSC 52 + native)".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "context".into(),
@@ -239,6 +274,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Inspect structured context-window tree breakdown & token budget".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "new".into(),
@@ -246,6 +282,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Start a fresh JSONL session and clear viewport".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::BlockWhileStreaming,
         },
         SlashCommandEntry {
             name: "sessions".into(),
@@ -253,6 +290,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Browse and switch workspace JSONL sessions interactively".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "branch".into(),
@@ -260,6 +298,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Non-destructively branch active session head to an earlier entry".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "compact".into(),
@@ -267,6 +306,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Run Tape-safe context compaction and save summary checkpoint".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "refine".into(),
@@ -274,6 +314,15 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Commit a verified ContinualHarness skill or guideline".into(),
             takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
+        },
+        SlashCommandEntry {
+            name: "auto-refine".into(),
+            args_hint: "[on|off|status|passes <n>|verifier <cmd>]".into(),
+            category: "Session".into(),
+            description: "Configure autonomous post-turn self-refinement & verifier commands".into(),
+            takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "rollback".into(),
@@ -281,6 +330,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Atomically roll back a ContinualHarness revision".into(),
             takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "subagents".into(),
@@ -288,6 +338,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Tools".into(),
             description: "Inspect parallel child subagents & coalesced inbox".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "goal".into(),
@@ -295,6 +346,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Session".into(),
             description: "Set or clear an active autonomous goal".into(),
             takes_required_arg: true,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "daemon".into(),
@@ -302,6 +354,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "Remote".into(),
             description: "Start E2EE v2 remote daemon & issue a pairing token".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "reload".into(),
@@ -309,6 +362,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Hot-reload provider, profile & TUI settings from config.toml".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::QueueForBoundary,
         },
         SlashCommandEntry {
             name: "clear".into(),
@@ -316,6 +370,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Clear terminal viewport".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::BlockWhileStreaming,
         },
         SlashCommandEntry {
             name: "hotkeys".into(),
@@ -323,6 +378,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Show active Ghostty chords & composer keyboard shortcuts".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "help".into(),
@@ -330,6 +386,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Show command reference and keybindings".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::Immediate,
         },
         SlashCommandEntry {
             name: "quit".into(),
@@ -337,8 +394,94 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             category: "System".into(),
             description: "Shut down workers cleanly and exit arah-agent".into(),
             takes_required_arg: false,
+            streaming_policy: SlashStreamingPolicy::AbortAndExecute,
         },
     ]
+}
+
+/// Resolves the active streaming policy for a slash command name (with or without leading `/`).
+pub fn streaming_policy_for(name: &str, commands: &[SlashCommandEntry]) -> SlashStreamingPolicy {
+    let clean = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if clean == "exit" {
+        return SlashStreamingPolicy::AbortAndExecute;
+    }
+    commands
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&clean))
+        .map_or(SlashStreamingPolicy::QueueForBoundary, |c| {
+            c.streaming_policy
+        })
+}
+
+/// Suggests the closest valid slash command for a typo using Optimal String Alignment
+/// (Damerau-Levenshtein) distance `<= 2` (minimum token length `>= 3`) so mistyped commands
+/// like `/tehme` during streaming are caught instead of routed as LLM steering prose.
+pub fn find_slash_command_suggestion<'a>(
+    typed: &str,
+    commands: &'a [SlashCommandEntry],
+) -> Option<&'a str> {
+    let raw = typed.trim().trim_start_matches('/');
+    if raw.is_empty() || is_path_word(raw) {
+        return None;
+    }
+    let token = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let typed_chars: Vec<char> = token.chars().collect();
+    if typed_chars.len() < 3 {
+        return None;
+    }
+    if commands.iter().any(|c| c.name.eq_ignore_ascii_case(&token)) {
+        return None;
+    }
+
+    let mut best: Option<(usize, usize, &'a str)> = None;
+    for cmd in commands {
+        let cand_chars: Vec<char> = cmd.name.to_ascii_lowercase().chars().collect();
+        let dist = damerau_levenshtein(&typed_chars, &cand_chars);
+        if dist == 0 || dist > 2 {
+            continue;
+        }
+        let len_diff = typed_chars.len().abs_diff(cand_chars.len());
+        let key = (dist, len_diff, cmd.name.as_str());
+        if best.is_none_or(|cur| key < cur) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, name)| name)
+}
+
+fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
 }
 
 /// Returns a subtle dim inline argument hint (like `oh-my-pi`'s composer hint) when
@@ -452,11 +595,14 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                     "tool"
                         | "vfs"
                         | "theme"
+                        | "tier"
                         | "profile"
                         | "login"
                         | "effort"
                         | "mcp-setup"
                         | "copy"
+                        | "refine"
+                        | "auto-refine"
                 )
             {
                 let leading_ws = rest.chars().take_while(|c| c.is_whitespace()).count();
@@ -474,10 +620,19 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                 }
                 if matches!(
                     cmd_clean.as_str(),
-                    "tool" | "login" | "effort" | "mcp-setup" | "copy"
+                    "tool" | "login" | "effort" | "mcp-setup" | "copy" | "tier" | "auto-refine"
                 ) && arg_query.contains(char::is_whitespace)
                 {
                     return None;
+                }
+                if cmd_clean == "refine" && arg_query.contains(char::is_whitespace) {
+                    let arg_l = arg_query.to_ascii_lowercase();
+                    let still_auto_sub = arg_l
+                        .strip_prefix("auto ")
+                        .is_some_and(|tail| !tail.contains(char::is_whitespace));
+                    if !still_auto_sub {
+                        return None;
+                    }
                 }
                 return Some(CompletionTrigger::SlashArg {
                     command: cmd_clean,
@@ -950,6 +1105,94 @@ impl AutocompletePopup {
                     })
                 })
                 .collect(),
+                "auto-refine" => [
+                    ("on", "on", "Enable autonomous post-turn self-refinement", true),
+                    ("off", "off", "Disable autonomous post-turn self-refinement", true),
+                    (
+                        "status",
+                        "status",
+                        "Show active auto-refine passes, budget & configured verifiers",
+                        true,
+                    ),
+                    (
+                        "passes",
+                        "passes ",
+                        "Set maximum autonomous refinement passes per turn (<n>)",
+                        false,
+                    ),
+                    (
+                        "verifier",
+                        "verifier ",
+                        "Register a deterministic verifier command (<cmd>)",
+                        false,
+                    ),
+                    (
+                        "clear-verifiers",
+                        "clear-verifiers",
+                        "Clear all registered auto-refine verifier commands",
+                        true,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(label, insert, desc, exec)| {
+                    let s = fuzzy_score(label, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: insert.into(),
+                        label: label.into(),
+                        detail: "refine".into(),
+                        description: desc.into(),
+                        category: "Session".into(),
+                        execute_immediately: exec,
+                        score: s,
+                    })
+                })
+                .collect(),
+                "refine" => [
+                    (
+                        "auto on",
+                        "auto on",
+                        "Enable autonomous post-turn refinement loop",
+                        true,
+                    ),
+                    (
+                        "auto off",
+                        "auto off",
+                        "Disable autonomous post-turn refinement loop",
+                        true,
+                    ),
+                    (
+                        "status",
+                        "status",
+                        "Show ContinualHarness refinement state & latest revision",
+                        true,
+                    ),
+                    (
+                        "list",
+                        "list",
+                        "List committed ContinualHarness skills & guidelines",
+                        true,
+                    ),
+                    (
+                        "rollback",
+                        "rollback ",
+                        "Atomically roll back a ContinualHarness revision (<id>)",
+                        false,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(label, insert, desc, exec)| {
+                    let s = fuzzy_score(label, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: insert.into(),
+                        label: label.into(),
+                        detail: "refine".into(),
+                        description: desc.into(),
+                        category: "Session".into(),
+                        execute_immediately: exec,
+                        score: s,
+                    })
+                })
+                .collect(),
                 _ => Vec::new(),
             },
             CompletionTrigger::FileMention { query, .. } => file_candidates
@@ -1127,11 +1370,14 @@ impl AutocompletePopup {
                 "tool" => "Tools",
                 "vfs" => "VFS Schemes",
                 "theme" => "Themes",
+                "tier" => "Harness Tier",
                 "profile" => "Profiles",
                 "login" => "Connect Subscription or API",
                 "effort" => "Reasoning Effort",
                 "mcp-setup" => "MCP Bridge Setup",
                 "copy" => "Copy to Clipboard",
+                "refine" => "Continual Refine",
+                "auto-refine" => "Auto-Refine",
                 _ => "Options",
             },
             Some(CompletionTrigger::FileMention { .. }) => "Workspace Files (@attach)",

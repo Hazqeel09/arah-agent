@@ -494,6 +494,31 @@ fn kill_child_gracefully(child: &mut Child) {
     let _ = child.start_kill();
 }
 
+const MAX_BYOS_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+
+fn format_byos_tool_output(raw: Option<String>) -> (Option<String>, Option<String>, usize) {
+    let Some(full) = raw.filter(|s| !s.is_empty()) else {
+        return (None, None, 0);
+    };
+    let capped = if full.len() <= MAX_BYOS_TOOL_OUTPUT_BYTES {
+        full
+    } else {
+        let mut end = MAX_BYOS_TOOL_OUTPUT_BYTES;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        full[..end].to_string()
+    };
+    let lines = capped.lines().count();
+    let preview = if capped.chars().count() > 240 {
+        let head: String = capped.chars().take(237).collect();
+        format!("{head}...")
+    } else {
+        capped.clone()
+    };
+    (Some(preview), Some(capped), lines)
+}
+
 // ============================================================================
 // 1. Unified ACP Subscription Provider (`agy acp`, `kimi acp`, custom ACP)
 // ============================================================================
@@ -1026,6 +1051,16 @@ impl LlmProvider for AcpSubscriptionProvider {
                                 .or_else(|| upd["name"].as_str())
                                 .unwrap_or("tool")
                                 .to_string();
+                            let raw_out = &upd["rawOutput"];
+                            let raw_text = if let Some(s) = raw_out.as_str() {
+                                Some(s.to_string())
+                            } else if !raw_out.is_null() {
+                                serde_json::to_string(raw_out).ok()
+                            } else {
+                                None
+                            };
+                            let (output_preview, output_full, output_lines) =
+                                format_byos_tool_output(raw_text);
                             sink(StreamEvent::ToolEnd {
                                 call_id,
                                 name,
@@ -1034,7 +1069,9 @@ impl LlmProvider for AcpSubscriptionProvider {
                                 elapsed_ms: 0,
                                 summary: status.to_string(),
                                 diff: None,
-                                output_preview: None,
+                                output_preview,
+                                output_full,
+                                output_lines,
                             });
                         }
                     }
@@ -1494,6 +1531,12 @@ impl LlmProvider for CodexAppServerProvider {
                                 let name = item["type"].as_str().unwrap_or("tool").to_string();
                                 let call_id =
                                     item["id"].as_str().unwrap_or("codex_item").to_string();
+                                let raw_text = item["aggregatedOutput"]
+                                    .as_str()
+                                    .or_else(|| item["output"].as_str())
+                                    .map(ToString::to_string);
+                                let (output_preview, output_full, output_lines) =
+                                    format_byos_tool_output(raw_text);
                                 sink(StreamEvent::ToolEnd {
                                     call_id,
                                     name,
@@ -1505,7 +1548,9 @@ impl LlmProvider for CodexAppServerProvider {
                                         .unwrap_or("completed")
                                         .to_string(),
                                     diff: None,
-                                    output_preview: None,
+                                    output_preview,
+                                    output_full,
+                                    output_lines,
                                 });
                             }
                         }

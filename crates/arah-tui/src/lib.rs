@@ -12,6 +12,7 @@
 
 pub mod autocomplete;
 pub mod editor;
+pub mod inspector;
 pub mod keybinds;
 pub mod markdown;
 pub mod renderer;
@@ -21,18 +22,24 @@ pub mod theme;
 
 pub use autocomplete::{
     AutocompletePopup, CompletionCandidate, CompletionTrigger, SlashCommandEntry,
-    builtin_slash_commands, detect_completion_trigger, fuzzy_score, ghost_arg_hint,
-    is_currency_amount_query, is_path_word,
+    SlashStreamingPolicy, builtin_slash_commands, detect_completion_trigger,
+    find_slash_command_suggestion, fuzzy_score, ghost_arg_hint, is_currency_amount_query,
+    is_path_word, streaming_policy_for,
 };
 pub use editor::{
     ComposerState, LARGE_PASTE_CHARS, LARGE_PASTE_LINES, LineInputState, MAX_HISTORY, MAX_STASH,
     MAX_UNDO, sanitize_paste_text,
 };
+pub use inspector::{
+    InspectableItem, InspectableKind, MAX_INSPECTABLE_BODY_BYTES, OutputInspectorState,
+    TranscriptOutputLedger,
+};
 pub use keybinds::{KNOWN_ACTIONS, KeyDispatch, KeybindAction, KeybindRouter};
 pub use markdown::{
-    BRAILLE_SPINNER, DetailLevel, ProofTier, render_compact_header, render_context_bar,
-    render_markdown, render_thinking_block, render_tool_card, render_unified_diff,
-    render_user_message, render_welcome_header,
+    BRAILLE_SPINNER, DetailLevel, ProofTier, ToolCardData, UserMessageMeta, render_compact_header,
+    render_context_bar, render_markdown, render_refinement_card, render_thinking_block,
+    render_tool_card, render_tool_card_compressed, render_unified_diff, render_user_message,
+    render_user_message_card, render_welcome_header,
 };
 pub use renderer::{
     DEC_2026_BEGIN, DEC_2026_END, DirtyFlags, NonBlockingRenderer, SlotState, SpeculativeSlot,
@@ -431,6 +438,11 @@ mod tests {
             let th = ResolvedTheme::resolve(name);
             let surface = parse_rgb_sgr(&th.surface_bg_sgr);
             let sel = parse_rgb_sgr(&th.selection_bg_sgr);
+            let user_bg = parse_rgb_sgr(&th.user_bg_sgr);
+            assert_ne!(
+                user_bg, surface,
+                "theme '{name}' user_bg must be visually distinct from surface_bg"
+            );
             for (tok_name, sgr) in [
                 ("fg", &th.fg_sgr),
                 ("muted", &th.muted_sgr),
@@ -445,6 +457,7 @@ mod tests {
                 let fg = parse_rgb_sgr(sgr);
                 let r_surf = wcag_contrast_ratio(fg, surface);
                 let r_sel = wcag_contrast_ratio(fg, sel);
+                let r_user = wcag_contrast_ratio(fg, user_bg);
                 assert!(
                     r_surf >= 4.5,
                     "theme '{name}' token '{tok_name}' failed WCAG AA on surface: {r_surf:.2}:1"
@@ -453,11 +466,48 @@ mod tests {
                     r_sel >= 4.5,
                     "theme '{name}' token '{tok_name}' failed WCAG AA on selection: {r_sel:.2}:1"
                 );
+                assert!(
+                    r_user >= 4.5,
+                    "theme '{name}' token '{tok_name}' failed WCAG AA on user_bg: {r_user:.2}:1"
+                );
             }
         }
+        // Verify 5th theme (high-contrast) user_bg against standard ANSI bright fg/accent/semantic colors
+        let hc = ResolvedTheme::resolve("high-contrast");
+        let hc_user_bg = parse_rgb_sgr(&hc.user_bg_sgr);
+        for (tok_name, rgb) in [
+            ("fg", (255u8, 255u8, 255u8)),
+            ("accent", (85, 255, 255)),
+            ("ok", (85, 255, 85)),
+            ("warn", (255, 255, 85)),
+            ("error", (255, 85, 85)),
+            ("muted", (192, 192, 192)),
+            ("dim", (192, 192, 192)),
+        ] {
+            let r_user = wcag_contrast_ratio(rgb, hc_user_bg);
+            assert!(
+                r_user >= 4.5,
+                "theme 'high-contrast' token '{tok_name}' failed WCAG AA on user_bg: {r_user:.2}:1"
+            );
+        }
+
+        // Verify fill_bg_line re-opens bg_sgr after internal resets and no-ops in NO_COLOR
+        let dark = ResolvedTheme::resolve("dark");
+        let filled = dark.fill_bg_line(
+            &dark.user_bg_sgr,
+            &format!("hello {} world", dark.accent("arah")),
+            32,
+        );
+        assert_eq!(visible_width(&filled), 32);
+        assert!(filled.contains(&format!("\x1b[0m{}", dark.user_bg_sgr)));
+        assert!(filled.ends_with("\x1b[0m"));
+
+        let no_color = ResolvedTheme::resolve_for_capability("oled", ColorCapability::None);
+        assert_eq!(no_color.name, "oled");
+        assert!(no_color.user_bg_sgr.is_empty());
         assert_eq!(
-            ResolvedTheme::resolve_for_capability("oled", ColorCapability::None).name,
-            "oled"
+            no_color.fill_bg_line(&no_color.user_bg_sgr, "plain text", 40),
+            "plain text"
         );
         assert_eq!(
             osc52_clipboard_text("hello world"),
@@ -578,5 +628,507 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("├") && l.contains("↑") && l.contains("┤"))
         );
+    }
+
+    #[test]
+    fn iter4_user_message_card_tinted_nocolor_narrow_fold_and_osc133() {
+        let dark = ResolvedTheme::resolve("dark");
+        let meta = UserMessageMeta {
+            turn_number: Some(3),
+            timestamp: Some("14:05"),
+            badge: Some("steered"),
+            emit_osc133: true,
+        };
+        let card = render_user_message_card(
+            &dark,
+            "Inspect @src/lib.rs with $arah-director and #tape://list",
+            80,
+            &meta,
+        );
+        let lines: Vec<&str> = card.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for l in &lines {
+            assert_eq!(visible_width(l), 80);
+            assert!(!l.contains('│'));
+            assert!(!l.contains('▌') && !l.contains('┃'));
+            assert!(!l.contains('—') && !l.contains("--"));
+        }
+        assert!(lines[0].contains("❯ You #3"));
+        assert!(lines[0].contains("14:05"));
+        assert!(lines[0].contains("[steered]"));
+        assert!(lines[1].contains(&dark.ok_sgr));
+        assert!(lines[1].contains(&dark.warn_sgr));
+        assert!(lines[1].contains(&format!("\x1b[0m{}", dark.user_bg_sgr)));
+        assert!(lines[1].starts_with("\x1b]133;A\x07\x1b]133;B\x07"));
+        assert!(lines[1].ends_with("\x1b]133;C\x07\x1b]133;D;0\x07"));
+
+        // NO_COLOR fallback uses exact-width hairlines and zero vertical borders
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+        let plain_meta = UserMessageMeta {
+            turn_number: Some(2),
+            timestamp: Some("09:30"),
+            badge: Some("@2 files"),
+            emit_osc133: false,
+        };
+        let plain_card = render_user_message_card(&plain, "plain prompt body", 80, &plain_meta);
+        let plines: Vec<&str> = plain_card.lines().collect();
+        assert_eq!(plines.len(), 3);
+        assert!(plines[0].starts_with("── ❯ You #2 · 09:30 [@2 files] "));
+        assert_eq!(visible_width(plines[0]), 80);
+        assert_eq!(plines[2], "─".repeat(80));
+        assert!(!plain_card.contains('\x1b'));
+        assert!(!plain_card.contains('│'));
+
+        // Narrow 18-col & 20-col safety in both TrueColor and NO_COLOR
+        for th in [&dark, &plain] {
+            for w in [18usize, 20] {
+                let narrow = render_user_message_card(
+                    th,
+                    "A long prompt containing @crates/arah-tui/src/markdown.rs and 中文字符",
+                    w,
+                    &meta,
+                );
+                for l in narrow.lines() {
+                    assert!(
+                        visible_width(l) <= w,
+                        "user card line overflowed width {w}: {} cols",
+                        visible_width(l)
+                    );
+                    assert!(!l.contains('│'));
+                }
+            }
+        }
+
+        // Auto-folding: 12 lines do NOT fold; 15 lines fold to 10 + hint
+        let twelve = (1..=12)
+            .map(|i| format!("prompt line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card12 = render_user_message_card(&dark, &twelve, 80, &UserMessageMeta::default());
+        assert!(!card12.contains("more lines"));
+        assert!(card12.contains("prompt line 12"));
+
+        let fifteen = (1..=15)
+            .map(|i| format!("prompt line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card15 = render_user_message_card(&dark, &fifteen, 80, &UserMessageMeta::default());
+        assert!(card15.contains("prompt line 10"));
+        assert!(!card15.contains("prompt line 11"));
+        assert!(card15.contains("... +5 more lines (Ctrl+O to inspect full prompt)"));
+
+        // Backwards-compatible render_user_message wrapper
+        let legacy = render_user_message(&dark, "hello world");
+        assert!(legacy.contains("❯ You") && legacy.contains("hello") && legacy.contains("world"));
+    }
+
+    #[test]
+    fn iter4_compressed_tool_cards_and_refinement_card_density_and_narrow_safety() {
+        let theme = ResolvedTheme::resolve("dark");
+
+        // Bash / shell: fixed 1-line header + tail 5 in Details + cap 40 in Expanded
+        let bash_out = (1..=12)
+            .map(|i| format!("out_line_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let make_bash = |detail| ToolCardData {
+            name: "shell_run",
+            ok: true,
+            elapsed_ms: 1200,
+            args_preview: Some("cargo test"),
+            output_text: Some(&bash_out),
+            total_lines: 12,
+            diff: None,
+            detail,
+        };
+        let c_bash = render_tool_card_compressed(&theme, &make_bash(DetailLevel::Compact), 80);
+        let d_bash = render_tool_card_compressed(&theme, &make_bash(DetailLevel::Details), 80);
+        let e_bash = render_tool_card_compressed(&theme, &make_bash(DetailLevel::Expanded), 80);
+        assert_eq!(c_bash.lines().next(), d_bash.lines().next());
+        assert_eq!(d_bash.lines().next(), e_bash.lines().next());
+        let head = c_bash.lines().next().unwrap();
+        assert!(
+            head.contains("✓")
+                && head.contains("shell_run")
+                && head.contains("cargo test")
+                && head.contains("1.2s")
+                && head.contains("↓ 12 lines")
+        );
+        assert!(c_bash.contains("(+12 lines, Ctrl+O to inspect)"));
+        assert!(!c_bash.contains("out_line_12"));
+        assert!(d_bash.contains("... 7 earlier lines (Ctrl+O to inspect)"));
+        assert!(d_bash.contains("out_line_8") && d_bash.contains("out_line_12"));
+        assert!(!d_bash.contains("out_line_7"));
+
+        let big_bash_out = (1..=50)
+            .map(|i| format!("row_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let e_big_bash = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "bash",
+                ok: true,
+                elapsed_ms: 420,
+                args_preview: Some("seq 50"),
+                output_text: Some(&big_bash_out),
+                total_lines: 50,
+                diff: None,
+                detail: DetailLevel::Expanded,
+            },
+            80,
+        );
+        assert!(e_big_bash.contains("row_40"));
+        assert!(!e_big_bash.contains("row_41"));
+        assert!(e_big_bash.contains("... 10 more lines (Ctrl+O for full)"));
+
+        // Read / generic: head 3 in Details + cap 30 in Expanded
+        let read_out = (1..=8)
+            .map(|i| format!("read_row_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let d_read = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "read_file",
+                ok: true,
+                elapsed_ms: 15,
+                args_preview: Some("src/lib.rs"),
+                output_text: Some(&read_out),
+                total_lines: 8,
+                diff: None,
+                detail: DetailLevel::Details,
+            },
+            80,
+        );
+        assert!(d_read.contains("read_row_1") && d_read.contains("read_row_3"));
+        assert!(!d_read.contains("read_row_4"));
+        assert!(d_read.contains("... +5 more lines (Ctrl+O to inspect)"));
+
+        // Edit / write: always 1-line summary, diff hunks capped 18 (Details) & 60 (Expanded)
+        let mut diff_lines = vec!["@@ -1,20 +1,22 @@".to_string()];
+        diff_lines.push("-old_line".to_string());
+        diff_lines.push("+new_line_1".to_string());
+        diff_lines.push("+new_line_2".to_string());
+        for i in 1..=21 {
+            diff_lines.push(format!(" ctx_{i}"));
+        }
+        let diff_str = diff_lines.join("\n");
+        let make_edit = |detail| ToolCardData {
+            name: "hashline_edit",
+            ok: true,
+            elapsed_ms: 28,
+            args_preview: Some("src/lib.rs"),
+            output_text: None,
+            total_lines: 25,
+            diff: Some(&diff_str),
+            detail,
+        };
+        let c_edit = render_tool_card_compressed(&theme, &make_edit(DetailLevel::Compact), 80);
+        let d_edit = render_tool_card_compressed(&theme, &make_edit(DetailLevel::Details), 80);
+        let e_edit = render_tool_card_compressed(&theme, &make_edit(DetailLevel::Expanded), 80);
+        assert!(
+            c_edit.contains("╰─")
+                && c_edit.contains("src/lib.rs")
+                && c_edit.contains("+2")
+                && c_edit.contains("-1")
+        );
+        assert!(!c_edit.contains("@@"));
+        assert!(d_edit.contains("@@") && d_edit.contains("... +7 lines (Ctrl+O to inspect)"));
+        assert!(e_edit.contains("ctx_21") && !e_edit.contains("... +"));
+
+        // Refinement card
+        let ref_compact = render_refinement_card(
+            &theme,
+            "Harness refined",
+            "Tightened timeout handling and verified all unit tests pass cleanly.",
+            Some("rev-42"),
+            true,
+            DetailLevel::Compact,
+            80,
+        );
+        assert!(ref_compact.contains("◆ Harness refined"));
+        assert!(ref_compact.contains("(Ctrl+O for full diff & verifier log)"));
+
+        let ref_expanded = render_refinement_card(
+            &theme,
+            "Refinement rejected",
+            "Verifier detected regression in narrow-width wrapping.",
+            Some("rev-43"),
+            false,
+            DetailLevel::Expanded,
+            80,
+        );
+        assert!(
+            ref_expanded.contains("╰─")
+                && ref_expanded.contains("rev-43")
+                && ref_expanded.contains("verified: fail")
+        );
+
+        // Narrow 20-col safety across all cards
+        for card in [
+            render_tool_card_compressed(&theme, &make_bash(DetailLevel::Details), 20),
+            render_tool_card_compressed(&theme, &make_edit(DetailLevel::Details), 20),
+            render_refinement_card(
+                &theme,
+                "Harness refined with long title",
+                "Detailed multi-word refinement summary",
+                Some("rev-99"),
+                true,
+                DetailLevel::Expanded,
+                20,
+            ),
+        ] {
+            for l in card.lines() {
+                assert!(
+                    visible_width(l) <= 20,
+                    "card overflowed 20 cols: {} cols",
+                    visible_width(l)
+                );
+                assert!(!l.contains('▌') && !l.contains('┃') && !l.contains('—'));
+            }
+        }
+    }
+
+    #[test]
+    fn iter4_output_ledger_and_ctrl_o_inspector_navigation_search_and_20x8_safety() {
+        let mut ledger = TranscriptOutputLedger::new(3);
+        assert!(ledger.is_empty());
+        assert_eq!(ledger.latest_index(), None);
+
+        for i in 1..=5 {
+            let id = ledger.push(
+                InspectableKind::Tool,
+                format!("shell_run #{i}"),
+                "cargo test",
+                "120ms",
+                format!("alpha {i}\nerror: first err on {i}\nmiddle\nsecond ERR on {i}\nomega"),
+                "14:00",
+            );
+            assert_eq!(id, i);
+        }
+        assert_eq!(ledger.len(), 3);
+        assert_eq!(ledger.get(0).unwrap().id, 3);
+        assert_eq!(ledger.get(2).unwrap().id, 5);
+        assert_eq!(ledger.latest_index(), Some(2));
+
+        // UTF-8 body cap at 256 KiB on char boundary
+        let mut cap_ledger = TranscriptOutputLedger::new(2);
+        let huge = "量子\n".repeat(45_000);
+        cap_ledger.push(InspectableKind::Diff, "huge", "", "", huge, "14:01");
+        let stored = &cap_ledger.get(0).unwrap().body;
+        assert!(stored.len() <= MAX_INSPECTABLE_BODY_BYTES);
+        assert!(stored.ends_with("[truncated at 256 KiB]"));
+
+        // Inspector state navigation, scrolling, wrap toggle & live search
+        let theme = ResolvedTheme::resolve("dark");
+        let mut insp = OutputInspectorState::new();
+        assert!(insp.wrap_lines);
+        insp.open_latest(&ledger);
+        assert_eq!(insp.selected_idx, 2);
+        assert!(insp.current_body(&ledger).unwrap().contains("alpha 5"));
+
+        insp.select_prev(&ledger);
+        assert_eq!(insp.selected_idx, 1);
+        insp.select_prev(&ledger);
+        assert_eq!(insp.selected_idx, 0);
+        insp.select_prev(&ledger);
+        assert_eq!(insp.selected_idx, 0);
+        insp.select_next(&ledger);
+        assert_eq!(insp.selected_idx, 1);
+
+        insp.scroll_down(3, 4, 20);
+        assert_eq!(insp.scroll_offset, 3);
+        insp.scroll_up(2);
+        assert_eq!(insp.scroll_offset, 1);
+        insp.scroll_bottom(4, 20);
+        assert_eq!(insp.scroll_offset, 16);
+        insp.scroll_top();
+        assert_eq!(insp.scroll_offset, 0);
+
+        insp.toggle_wrap();
+        assert!(!insp.wrap_lines);
+        insp.toggle_wrap();
+        assert!(insp.wrap_lines);
+
+        insp.start_search();
+        insp.push_search_char('e');
+        insp.push_search_char('r');
+        insp.push_search_char('x');
+        insp.pop_search_char();
+        insp.push_search_char('r');
+        assert_eq!(insp.search_query, "err");
+        insp.commit_search();
+        let frame = insp.render_inspector_screen(&ledger, &theme, DetailLevel::Details, 80, 12);
+        assert_eq!(frame.lines().count(), 12);
+        assert_eq!(insp.match_lines.len(), 2);
+        assert_eq!(insp.match_cursor, 0);
+        insp.next_match(8);
+        assert_eq!(insp.match_cursor, 1);
+        insp.prev_match(8);
+        assert_eq!(insp.match_cursor, 0);
+        insp.cancel_search();
+        assert!(insp.search_query.is_empty() && insp.match_lines.is_empty());
+
+        // Narrow 20x8 safety for populated, empty, TrueColor, and NO_COLOR
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+        let empty = TranscriptOutputLedger::new(4);
+        for th in [&theme, &plain] {
+            for ld in [&ledger, &empty] {
+                let screen = insp.render_inspector_screen(ld, th, DetailLevel::Compact, 20, 8);
+                let rows: Vec<&str> = screen.lines().collect();
+                assert_eq!(rows.len(), 8);
+                for row in rows {
+                    assert!(
+                        visible_width(row) <= 20,
+                        "inspector overflowed 20 cols: {} cols",
+                        visible_width(row)
+                    );
+                    assert!(!row.contains('—') && !row.contains("--"));
+                    assert!(!row.contains('▌') && !row.contains('┃'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iter4_streaming_autocomplete_triggers_policy_and_typo_suggestions() {
+        let cmds = builtin_slash_commands();
+        let tools = Vec::new();
+        let vfs = vec!["file".into()];
+        let files = Vec::new();
+        let theme = ResolvedTheme::resolve("dark");
+
+        // Subcommand completion triggers for /tier, /auto-refine, and /refine
+        assert!(matches!(
+            detect_completion_trigger("/tier ", 6),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "tier" && query.is_empty()
+        ));
+        assert!(matches!(
+            detect_completion_trigger("/auto-refine ", 13),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "auto-refine" && query.is_empty()
+        ));
+        assert!(matches!(
+            detect_completion_trigger("/refine ", 8),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "refine" && query.is_empty()
+        ));
+        assert!(matches!(
+            detect_completion_trigger("/refine auto ", 13),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "refine" && query == "auto "
+        ));
+        assert!(detect_completion_trigger("/tier auto extra", 16).is_none());
+        assert!(detect_completion_trigger("/auto-refine passes 2", 21).is_none());
+        assert!(detect_completion_trigger("/refine rollback rev_1", 22).is_none());
+
+        let mut popup = AutocompletePopup::new(8);
+        popup.update("/tier ", 6, &cmds, &tools, &vfs, &files);
+        let tier_labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(tier_labels, vec!["auto", "frontier", "guided"]);
+        assert!(popup.render_lines(60, &theme)[0].contains("Harness Tier"));
+
+        popup.update("/auto-refine ", 13, &cmds, &tools, &vfs, &files);
+        let ar_labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            ar_labels,
+            vec![
+                "on",
+                "off",
+                "status",
+                "passes",
+                "verifier",
+                "clear-verifiers"
+            ]
+        );
+        assert!(popup.render_lines(60, &theme)[0].contains("Auto-Refine"));
+
+        popup.update("/refine ", 8, &cmds, &tools, &vfs, &files);
+        let ref_labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            ref_labels,
+            vec!["auto on", "auto off", "status", "list", "rollback"]
+        );
+        assert!(popup.render_lines(60, &theme)[0].contains("Continual Refine"));
+
+        // SlashStreamingPolicy routing across all built-in commands
+        for name in [
+            "help",
+            "hotkeys",
+            "theme",
+            "tier",
+            "effort",
+            "guards",
+            "inspect",
+            "verify",
+            "tools",
+            "context",
+            "diff",
+            "copy",
+            "proof",
+            "doctor",
+            "vfs",
+            "auto-refine",
+            "subagents",
+            "goal",
+            "gates",
+            "rollback",
+        ] {
+            assert_eq!(
+                streaming_policy_for(name, &cmds),
+                SlashStreamingPolicy::Immediate,
+                "expected Immediate for /{name}"
+            );
+        }
+        for name in [
+            "refine",
+            "compact",
+            "model",
+            "login",
+            "sessions",
+            "branch",
+            "profile",
+            "reload",
+            "daemon",
+            "mcp-setup",
+            "tool",
+        ] {
+            assert_eq!(
+                streaming_policy_for(name, &cmds),
+                SlashStreamingPolicy::QueueForBoundary,
+                "expected QueueForBoundary for /{name}"
+            );
+        }
+        for name in ["clear", "new"] {
+            assert_eq!(
+                streaming_policy_for(name, &cmds),
+                SlashStreamingPolicy::BlockWhileStreaming,
+                "expected BlockWhileStreaming for /{name}"
+            );
+        }
+        for name in ["quit", "exit"] {
+            assert_eq!(
+                streaming_policy_for(name, &cmds),
+                SlashStreamingPolicy::AbortAndExecute,
+                "expected AbortAndExecute for /{name}"
+            );
+        }
+
+        // Damerau-Levenshtein typo suggestions
+        assert_eq!(
+            find_slash_command_suggestion("/tehme", &cmds),
+            Some("theme")
+        );
+        assert_eq!(find_slash_command_suggestion("/hlp", &cmds), Some("help"));
+        assert_eq!(
+            find_slash_command_suggestion("/auto-refin", &cmds),
+            Some("auto-refine")
+        );
+        assert_eq!(find_slash_command_suggestion("/ab", &cmds), None);
+        assert_eq!(find_slash_command_suggestion("/zzzzzzzz", &cmds), None);
+        assert_eq!(find_slash_command_suggestion("/usr/bin", &cmds), None);
+        assert_eq!(find_slash_command_suggestion("/theme", &cmds), None);
     }
 }

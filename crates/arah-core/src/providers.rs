@@ -454,6 +454,17 @@ pub enum StreamEvent {
         summary: String,
         diff: Option<String>,
         output_preview: Option<String>,
+        output_full: Option<String>,
+        output_lines: usize,
+    },
+    AutoRefine {
+        phase: String,
+        pass: usize,
+        max_passes: usize,
+        verifier_passed: bool,
+        summary: String,
+        revision_id: Option<String>,
+        details: Option<String>,
     },
 }
 

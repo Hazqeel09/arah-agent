@@ -134,6 +134,8 @@ pub struct ResolvedTheme {
     pub border_sgr: String,
     pub surface_bg_sgr: String,
     pub selection_bg_sgr: String,
+    #[serde(default)]
+    pub user_bg_sgr: String,
     pub code_bg_sgr: String,
     pub ins_bg_sgr: String,
     pub del_bg_sgr: String,
@@ -182,6 +184,7 @@ impl ResolvedTheme {
                 border_sgr: String::new(),
                 surface_bg_sgr: String::new(),
                 selection_bg_sgr: String::new(),
+                user_bg_sgr: String::new(),
                 code_bg_sgr: String::new(),
                 ins_bg_sgr: String::new(),
                 del_bg_sgr: String::new(),
@@ -194,8 +197,8 @@ impl ResolvedTheme {
             "light" => Self {
                 name: "light".into(),
                 mode: "light".into(),
-                // All semantic fg tokens mathematically verified >= 4.5:1 WCAG AA on BOTH
-                // surface_bg (243,245,248) AND selection_bg (224,232,244)
+                // All semantic fg tokens mathematically verified >= 4.5:1 WCAG AA on
+                // surface_bg (243,245,248), user_bg (227,232,239), AND selection_bg (224,232,244)
                 accent_sgr: fg_rgb(cap, 11, 92, 194),
                 ok_sgr: fg_rgb(cap, 14, 114, 62),
                 warn_sgr: fg_rgb(cap, 138, 76, 0),
@@ -209,6 +212,7 @@ impl ResolvedTheme {
                 border_sgr: fg_rgb(cap, 190, 199, 212),
                 surface_bg_sgr: bg_rgb(cap, 243, 245, 248),
                 selection_bg_sgr: bg_rgb(cap, 224, 232, 244),
+                user_bg_sgr: bg_rgb(cap, 227, 232, 239),
                 code_bg_sgr: bg_rgb(cap, 236, 239, 245),
                 ins_bg_sgr: bg_rgb(cap, 224, 247, 232),
                 del_bg_sgr: bg_rgb(cap, 253, 230, 232),
@@ -218,8 +222,8 @@ impl ResolvedTheme {
             "solarized-dark" | "solarized" => Self {
                 name: "solarized-dark".into(),
                 mode: "dark".into(),
-                // Solarized-inspired tones lifted to >= 4.5:1 WCAG AA on BOTH
-                // surface_bg (7,54,66) AND selection_bg (18,69,82)
+                // Solarized-inspired tones lifted to >= 4.5:1 WCAG AA on
+                // surface_bg (7,54,66), user_bg (12,62,74), AND selection_bg (18,69,82)
                 accent_sgr: fg_rgb(cap, 110, 190, 245),
                 ok_sgr: fg_rgb(cap, 174, 202, 46),
                 warn_sgr: fg_rgb(cap, 226, 180, 48),
@@ -233,6 +237,7 @@ impl ResolvedTheme {
                 border_sgr: fg_rgb(cap, 34, 92, 106),
                 surface_bg_sgr: bg_rgb(cap, 7, 54, 66),
                 selection_bg_sgr: bg_rgb(cap, 18, 69, 82),
+                user_bg_sgr: bg_rgb(cap, 12, 62, 74),
                 code_bg_sgr: bg_rgb(cap, 0, 43, 54),
                 ins_bg_sgr: bg_rgb(cap, 14, 64, 52),
                 del_bg_sgr: bg_rgb(cap, 74, 26, 26),
@@ -255,6 +260,7 @@ impl ResolvedTheme {
                 border_sgr: "\x1b[97m".into(),
                 surface_bg_sgr: "\x1b[40m".into(),
                 selection_bg_sgr: "\x1b[44m".into(),
+                user_bg_sgr: bg_rgb(cap, 18, 28, 46),
                 code_bg_sgr: "\x1b[40m".into(),
                 ins_bg_sgr: "\x1b[42;30m".into(),
                 del_bg_sgr: "\x1b[41;97m".into(),
@@ -277,6 +283,7 @@ impl ResolvedTheme {
                 border_sgr: fg_rgb(cap, 46, 52, 62),
                 surface_bg_sgr: bg_rgb(cap, 14, 16, 20),
                 selection_bg_sgr: bg_rgb(cap, 28, 34, 46),
+                user_bg_sgr: bg_rgb(cap, 22, 27, 36),
                 code_bg_sgr: bg_rgb(cap, 10, 12, 16),
                 ins_bg_sgr: bg_rgb(cap, 14, 42, 30),
                 del_bg_sgr: bg_rgb(cap, 52, 18, 24),
@@ -300,6 +307,7 @@ impl ResolvedTheme {
                 border_sgr: fg_rgb(cap, 58, 67, 82),
                 surface_bg_sgr: bg_rgb(cap, 22, 26, 34),
                 selection_bg_sgr: bg_rgb(cap, 36, 44, 58),
+                user_bg_sgr: bg_rgb(cap, 30, 38, 52),
                 code_bg_sgr: bg_rgb(cap, 18, 22, 29),
                 ins_bg_sgr: bg_rgb(cap, 18, 49, 36),
                 del_bg_sgr: bg_rgb(cap, 60, 24, 30),
@@ -356,6 +364,32 @@ impl ResolvedTheme {
 
     pub fn error(&self, text: &str) -> String {
         self.paint(&self.error_sgr, text)
+    }
+
+    /// Renders `content` inside `bg_sgr` across exact `width` display columns,
+    /// re-opening `bg_sgr` after any internal `\x1b[0m` / `\x1b[m` reset (`oh-my-pi` `fillRow`
+    /// technique) and padding remaining columns with spaces inside `bg_sgr` before closing
+    /// with `\x1b[0m`. No-op padding when `bg_sgr` is empty (e.g. `ColorCapability::None`).
+    pub fn fill_bg_line(&self, bg_sgr: &str, content: &str, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let clipped = truncate_ansi_to_width(content, width);
+        if bg_sgr.is_empty() || self.is_plain() {
+            return clipped;
+        }
+        let reopen = format!("\x1b[0m{bg_sgr}");
+        let reopened = clipped
+            .replace("\x1b[0m", &reopen)
+            .replace("\x1b[m", &reopen);
+        let vis = visible_width(&clipped);
+        let pad = width.saturating_sub(vis);
+        let reset = if self.reset_sgr.is_empty() {
+            "\x1b[0m"
+        } else {
+            self.reset_sgr.as_str()
+        };
+        format!("{bg_sgr}{reopened}{}{reset}", " ".repeat(pad))
     }
 }
 

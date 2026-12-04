@@ -10,13 +10,13 @@
 //! - Clean deterministic line-buffered fallback (`run_interactive_chat` / `run_login_wizard`) for
 //!   piped non-TTY stdin/stdout and automated tests.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -25,20 +25,23 @@ use tokio::sync::watch;
 
 use arah_config::{LoadOptions, ProviderConfig, load_config, normalize_profile_name};
 use arah_core::{
-    ContextManager, LlmProvider, SessionStore, StreamEvent, build_provider,
+    ContextManager, ContinualHarness, LlmProvider, SessionStore, StreamEvent, build_provider,
     load_saved_credentials_map, probe_all_byos_clis,
 };
 use arah_remote::RunningDaemon;
 use arah_tape::ProofCarryingBundle;
 use arah_tui::{
-    AutocompletePopup, BRAILLE_SPINNER, BannerGroup, CompletionTrigger, ComposerState, DetailLevel,
-    DockBanner, DockFrame, FooterSegment, InlineDock, KeyDispatch, KeybindRouter, LineInputState,
-    NonBlockingRenderer, ProofTier, ResolvedTheme, SelectItem, SelectorState, SemanticTone,
-    TerminalGuard, build_composer_dock_frame_rich, builtin_slash_commands, display_width,
-    emergency_restore_terminal, ghost_arg_hint, normalize_crlf, osc7_cwd, osc8_hyperlink,
-    osc9_4_progress, osc52_clipboard_text, osc7501_program_status, render_compact_header,
-    render_context_bar, render_markdown, render_thinking_block, render_tool_card,
-    render_unified_diff, render_user_message, run_inline_selector, sanitize_paste_text,
+    AutocompletePopup, BRAILLE_SPINNER, BannerGroup, CompletionTrigger, ComposerState,
+    DEC_2026_BEGIN, DEC_2026_END, DetailLevel, DockBanner, FooterSegment, InlineDock,
+    InspectableKind, KeyDispatch, KeybindRouter, NonBlockingRenderer, OutputInspectorState,
+    ProofTier, ResolvedTheme, SelectItem, SelectorState, SemanticTone, SlashCommandEntry,
+    SlashStreamingPolicy, TerminalGuard, ToolCardData, TranscriptOutputLedger, UserMessageMeta,
+    build_composer_dock_frame_rich, builtin_slash_commands, display_width,
+    emergency_restore_terminal, find_slash_command_suggestion, ghost_arg_hint, is_path_word,
+    normalize_crlf, osc7_cwd, osc8_hyperlink, osc9_4_progress, osc52_clipboard_text,
+    osc7501_program_status, render_compact_header, render_context_bar, render_markdown,
+    render_refinement_card, render_thinking_block, render_tool_card_compressed,
+    render_unified_diff, render_user_message_card, run_inline_selector, streaming_policy_for,
     terminal_size_clamped, truncate_to_width,
 };
 
@@ -439,6 +442,2030 @@ fn cycle_effort_level(cur: &str) -> &'static str {
     }
 }
 
+fn hhmm_from_epoch_secs(secs: u64) -> String {
+    let day_secs = secs % 86_400;
+    let hours = day_secs / 3_600;
+    let minutes = (day_secs % 3_600) / 60;
+    format!("{hours:02}:{minutes:02}")
+}
+
+fn current_hhmm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    hhmm_from_epoch_secs(secs)
+}
+
+fn estimate_wrapped_lines(text: &str, width: usize) -> usize {
+    let body_w = width
+        .saturating_sub(4)
+        .max(10)
+        .min(width.saturating_sub(2).max(1));
+    let mut total = 0usize;
+    for l in text.lines() {
+        total += display_width(l).div_ceil(body_w).max(1);
+    }
+    total.max(1)
+}
+
+/// Detects legacy unbracketed multiline paste bursts (`>= 4` rapid keys with an embedded Enter)
+/// so pasting multiline text in either idle or streaming mode stays inside the composer.
+fn extract_burst_paste(batch: &[Event]) -> Option<String> {
+    let enter_positions: Vec<usize> = batch
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, Event::Key(k) if k.code == KeyCode::Enter).then_some(i))
+        .collect();
+    let has_embedded_newline = enter_positions.len() >= 2
+        || enter_positions
+            .first()
+            .is_some_and(|&pos| pos + 1 < batch.len());
+    let is_burst_paste = batch.len() >= 4
+        && has_embedded_newline
+        && batch.iter().all(|e| {
+            matches!(
+                e,
+                Event::Key(k)
+                    if (k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat)
+                        && matches!(k.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
+                        && !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && !k.modifiers.contains(KeyModifiers::ALT)
+            )
+        });
+    if !is_burst_paste {
+        return None;
+    }
+    let mut pasted = String::new();
+    for e in batch {
+        if let Event::Key(k) = e {
+            match k.code {
+                KeyCode::Char(c) => pasted.push(c),
+                KeyCode::Enter => pasted.push('\n'),
+                KeyCode::Tab => pasted.push_str("    "),
+                _ => {}
+            }
+        }
+    }
+    Some(pasted)
+}
+
+/// Returns `true` when `trimmed` looks like a slash command rather than a Unix path
+/// (e.g. `/theme oled` -> `true`, `/home/user/file.rs` -> `false`).
+fn is_slash_command_input(trimmed: &str) -> bool {
+    if trimmed.contains('\n') {
+        return false;
+    }
+    let Some(after_slash) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let first_tok = after_slash.split_whitespace().next().unwrap_or("");
+    !first_tok.is_empty() && !is_path_word(first_tok)
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let plen = prefix.len();
+    if s.len() >= plen && s.is_char_boundary(plen) && s[..plen].eq_ignore_ascii_case(prefix) {
+        Some(&s[plen..])
+    } else {
+        None
+    }
+}
+
+struct UserCardCtx<'a, W: Write> {
+    stdout: &'a mut W,
+    dock: &'a mut InlineDock,
+    theme: &'a ResolvedTheme,
+    output_ledger: &'a mut TranscriptOutputLedger,
+    user_turn_count: &'a mut usize,
+}
+
+fn commit_user_prompt_card<W: Write>(
+    ctx: &mut UserCardCtx<'_, W>,
+    prompt: &str,
+    width: usize,
+    badge: Option<&str>,
+) -> Result<()> {
+    *ctx.user_turn_count += 1;
+    let turn_num = *ctx.user_turn_count;
+    let ts = current_hhmm();
+    let card = render_user_message_card(
+        ctx.theme,
+        prompt,
+        width,
+        &UserMessageMeta {
+            turn_number: Some(turn_num),
+            timestamp: Some(&ts),
+            badge,
+            emit_osc133: true,
+        },
+    );
+    ctx.dock.commit_above(ctx.stdout, &card)?;
+    let logical_lines = prompt.lines().count();
+    if logical_lines > 12 || estimate_wrapped_lines(prompt, width) > 12 {
+        ctx.output_ledger.push(
+            InspectableKind::UserPrompt,
+            format!("You #{turn_num}"),
+            badge.unwrap_or("prompt"),
+            format!("{logical_lines} lines"),
+            prompt.to_string(),
+            ts,
+        );
+    }
+    Ok(())
+}
+
+struct ReplayCtx<'a, W: Write> {
+    app: &'a ArahAgentApp,
+    stdout: &'a mut W,
+    dock: &'a mut InlineDock,
+    theme: &'a ResolvedTheme,
+    detail_level: DetailLevel,
+    width: usize,
+    output_ledger: &'a mut TranscriptOutputLedger,
+    user_turn_count: &'a mut usize,
+    last_assistant_response: &'a mut String,
+    last_diff_text: &'a mut String,
+}
+
+/// Replays up to the last 12 entries of the active session on startup (`--resume`) or after
+/// `/sessions` hot-switch using boxed user cards, rendered Markdown, and compressed tool cards,
+/// while repopulating `output_ledger` for `Ctrl+O` inspection.
+fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result<()> {
+    let (session_id, messages, ts_by_id, kind_by_id) = {
+        let Ok(guard) = ctx.app.session.read() else {
+            return Ok(());
+        };
+        if guard.entries().is_empty() {
+            return Ok(());
+        }
+        let sid = guard.session_id().to_string();
+        let msgs = match guard.derive_messages(None) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let mut ts_map: HashMap<String, u64> = HashMap::new();
+        let mut kind_map: HashMap<String, String> = HashMap::new();
+        for e in guard.entries() {
+            ts_map.insert(e.id.clone(), e.timestamp_ms);
+            kind_map.insert(e.id.clone(), e.kind.clone());
+        }
+        (sid, msgs, ts_map, kind_map)
+    };
+
+    let is_compaction_msg = |m: &arah_core::ChatMessage| -> bool {
+        let by_kind = m
+            .entry_id
+            .as_deref()
+            .and_then(|id| kind_by_id.get(id))
+            .is_some_and(|k| k == "compaction_summary" || k == "compaction");
+        by_kind || m.content.starts_with("[NON-DESTRUCTIVE COMPACTION SUMMARY")
+    };
+
+    let total_count = messages.len();
+    let start = total_count.saturating_sub(12);
+    let mut turn_num = messages[..start]
+        .iter()
+        .filter(|m| m.role == "user" && !is_compaction_msg(m))
+        .count();
+
+    let shown = total_count - start;
+    let suffix = if start > 0 {
+        format!("showing last {shown} of {total_count}")
+    } else {
+        format!("{total_count} message(s)")
+    };
+    ctx.dock.commit_above(
+        ctx.stdout,
+        &format!(
+            "  {} Resumed session {} {}",
+            ctx.theme.accent("↺"),
+            ctx.theme.bold(&session_id),
+            ctx.theme.dim(&format!("({suffix})"))
+        ),
+    )?;
+
+    for msg in &messages[start..] {
+        let ts_str = msg
+            .entry_id
+            .as_deref()
+            .and_then(|id| ts_by_id.get(id))
+            .map(|ms| hhmm_from_epoch_secs(*ms / 1000))
+            .unwrap_or_else(current_hhmm);
+
+        match msg.role.as_str() {
+            "user" => {
+                if is_compaction_msg(msg) {
+                    let first = msg
+                        .content
+                        .lines()
+                        .next()
+                        .unwrap_or("Compaction checkpoint");
+                    ctx.dock.commit_above(
+                        ctx.stdout,
+                        &format!(
+                            "  {} {}",
+                            ctx.theme.dim("·"),
+                            ctx.theme
+                                .dim(&truncate_to_width(first, ctx.width.saturating_sub(6)))
+                        ),
+                    )?;
+                    continue;
+                }
+                turn_num += 1;
+                let (body, badge) = if let Some(rest) = msg.content.strip_prefix("[STEERING] ") {
+                    (rest, Some("steered"))
+                } else {
+                    (msg.content.as_str(), None)
+                };
+                let card = render_user_message_card(
+                    ctx.theme,
+                    body,
+                    ctx.width,
+                    &UserMessageMeta {
+                        turn_number: Some(turn_num),
+                        timestamp: Some(&ts_str),
+                        badge,
+                        emit_osc133: false,
+                    },
+                );
+                ctx.dock.commit_above(ctx.stdout, &card)?;
+                let logical_lines = body.lines().count();
+                if logical_lines > 12 || estimate_wrapped_lines(body, ctx.width) > 12 {
+                    ctx.output_ledger.push(
+                        InspectableKind::UserPrompt,
+                        format!("You #{turn_num}"),
+                        badge.unwrap_or("resumed"),
+                        format!("{logical_lines} lines"),
+                        body.to_string(),
+                        ts_str,
+                    );
+                }
+            }
+            "assistant" => {
+                if let Some(rc) = &msg.reasoning_content
+                    && !rc.trim().is_empty()
+                {
+                    ctx.output_ledger.push(
+                        InspectableKind::Thinking,
+                        "Thinking trace",
+                        "resumed",
+                        format!("{} lines", rc.lines().count()),
+                        rc.clone(),
+                        ts_str.clone(),
+                    );
+                }
+                if !msg.content.trim().is_empty() {
+                    *ctx.last_assistant_response = msg.content.clone();
+                    ctx.dock.commit_above(
+                        ctx.stdout,
+                        &render_markdown(ctx.theme, &msg.content, ctx.width),
+                    )?;
+                }
+            }
+            "tool" => {
+                let tool_name = msg.tool_name.as_deref().unwrap_or("tool");
+                let parsed = serde_json::from_str::<Value>(&msg.content).ok();
+                let ok = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                    .unwrap_or_else(|| {
+                        !parsed
+                            .as_ref()
+                            .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+                    });
+                let diff = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("diff").and_then(Value::as_str))
+                    .map(ToString::to_string);
+                if let Some(ref d) = diff
+                    && !d.trim().is_empty()
+                {
+                    *ctx.last_diff_text = d.clone();
+                }
+                let line_count = msg.content.lines().count();
+                let ledger_body = match &diff {
+                    Some(d) if !d.trim().is_empty() && !msg.content.contains(d.as_str()) => {
+                        format!("{d}\n\n── tool output ──\n{}", msg.content)
+                    }
+                    _ => msg.content.clone(),
+                };
+                ctx.output_ledger.push(
+                    InspectableKind::Tool,
+                    tool_name.to_string(),
+                    "resumed",
+                    format!("{} · {line_count} lines", if ok { "ok" } else { "failed" }),
+                    ledger_body,
+                    ts_str,
+                );
+                let card = render_tool_card_compressed(
+                    ctx.theme,
+                    &ToolCardData {
+                        name: tool_name,
+                        ok,
+                        elapsed_ms: 0,
+                        args_preview: None,
+                        output_text: Some(msg.content.as_str()),
+                        total_lines: line_count,
+                        diff: diff.as_deref(),
+                        detail: ctx.detail_level,
+                    },
+                    ctx.width,
+                );
+                ctx.dock.commit_above(ctx.stdout, &card)?;
+            }
+            _ => {}
+        }
+    }
+    *ctx.user_turn_count = turn_num;
+    Ok(())
+}
+
+enum AutoRefineOutcome {
+    Status(Value),
+    Updated(String),
+    Error(String),
+}
+
+fn apply_auto_refine_command(app: &ArahAgentApp, raw_args: &str) -> AutoRefineOutcome {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        return AutoRefineOutcome::Status(app.auto_refine_status_json());
+    }
+    if trimmed.eq_ignore_ascii_case("off") {
+        app.set_auto_refine_enabled(false);
+        return AutoRefineOutcome::Updated("Auto-refine disabled.".into());
+    }
+    if trimmed.eq_ignore_ascii_case("clear-verifiers") {
+        app.set_auto_refine_verifiers(Vec::new());
+        return AutoRefineOutcome::Updated("Cleared all auto-refine verifier commands.".into());
+    }
+    if trimmed.eq_ignore_ascii_case("on") {
+        app.set_auto_refine_enabled(true);
+        let passes = app.auto_refine_max_passes();
+        let vcount = app.auto_refine_verifiers().len();
+        return AutoRefineOutcome::Updated(format!(
+            "Auto-refine enabled (max_passes={passes}, verifiers={vcount})."
+        ));
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "on ") {
+        let rest_t = rest.trim();
+        let tokens: Vec<&str> = rest_t.split_whitespace().collect();
+        let parsed_passes: Option<usize> = match tokens.as_slice() {
+            [] => None,
+            [flag, val]
+                if flag.eq_ignore_ascii_case("--passes") || flag.eq_ignore_ascii_case("passes") =>
+            {
+                match val.parse::<usize>() {
+                    Ok(n) if (1..=6).contains(&n) => Some(n),
+                    _ => {
+                        return AutoRefineOutcome::Error(
+                            "Passes must be an integer between 1 and 6.".into(),
+                        );
+                    }
+                }
+            }
+            [single] if strip_prefix_ascii_ci(single, "--passes=").is_some() => {
+                let val = strip_prefix_ascii_ci(single, "--passes=").unwrap_or("");
+                match val.parse::<usize>() {
+                    Ok(n) if (1..=6).contains(&n) => Some(n),
+                    _ => {
+                        return AutoRefineOutcome::Error(
+                            "Passes must be an integer between 1 and 6.".into(),
+                        );
+                    }
+                }
+            }
+            _ => {
+                return AutoRefineOutcome::Error("Usage: /auto-refine on [passes <1..6>]".into());
+            }
+        };
+        if let Some(n) = parsed_passes {
+            app.set_auto_refine_max_passes(n);
+        }
+        app.set_auto_refine_enabled(true);
+        let passes = app.auto_refine_max_passes();
+        let vcount = app.auto_refine_verifiers().len();
+        return AutoRefineOutcome::Updated(format!(
+            "Auto-refine enabled (max_passes={passes}, verifiers={vcount})."
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("passes") {
+        return AutoRefineOutcome::Error("Usage: /auto-refine passes <1..6>".into());
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "passes ") {
+        match rest.trim().parse::<usize>() {
+            Ok(n) if (1..=6).contains(&n) => {
+                app.set_auto_refine_max_passes(n);
+                return AutoRefineOutcome::Updated(format!("Auto-refine max_passes set to {n}."));
+            }
+            _ => {
+                return AutoRefineOutcome::Error(
+                    "Passes must be an integer between 1 and 6 (usage: /auto-refine passes <1..6>)."
+                        .into(),
+                );
+            }
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("verifier") {
+        return AutoRefineOutcome::Error("Usage: /auto-refine verifier <cmd>".into());
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "verifier ") {
+        let cmd = rest.trim();
+        if cmd.is_empty() {
+            return AutoRefineOutcome::Error("Usage: /auto-refine verifier <cmd>".into());
+        }
+        let mut verifiers = app.auto_refine_verifiers();
+        if !verifiers.iter().any(|v| v == cmd) {
+            verifiers.push(cmd.to_string());
+        }
+        app.set_auto_refine_verifiers(verifiers.clone());
+        app.set_auto_refine_enabled(true);
+        return AutoRefineOutcome::Updated(format!(
+            "Added verifier `{cmd}` and enabled auto-refine ({} configured).",
+            verifiers.len()
+        ));
+    }
+    AutoRefineOutcome::Error(
+        "Usage: /auto-refine [on|off|status|passes <1..6>|verifier <cmd>|clear-verifiers]".into(),
+    )
+}
+
+fn format_auto_refine_status_tui(app: &ArahAgentApp, theme: &ResolvedTheme, doc: &Value) -> String {
+    let enabled = doc
+        .get("turn_verification")
+        .or_else(|| doc.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| app.auto_refine_enabled());
+    let max_passes = doc
+        .get("max_passes")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| app.auto_refine_max_passes());
+    let verifiers: Vec<String> = doc
+        .get("verifier_commands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_else(|| app.auto_refine_verifiers());
+    let turn_interval = doc
+        .get("turn_interval")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(app.config.loop_cfg.auto_refine_turn_interval);
+    let cooldown_ms = doc
+        .get("cooldown_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(app.config.loop_cfg.auto_refine_cooldown_ms);
+    let revision_count = doc
+        .get("revision_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            app.services
+                .continual
+                .read()
+                .map(|c| c.revisions().len())
+                .unwrap_or(0)
+        });
+    let state_badge = if enabled {
+        theme.ok("on")
+    } else {
+        theme.dim("off")
+    };
+    let verifiers_str = if verifiers.is_empty() {
+        theme.dim("(none configured)")
+    } else {
+        verifiers.join(", ")
+    };
+    let mut out = format!("\n  {}\n", theme.bold("Auto-Refine Configuration"));
+    out.push_str(&format!("  ├── Turn verify:   {state_badge}\n"));
+    out.push_str(&format!("  ├── Max passes:    {max_passes}\n"));
+    out.push_str(&format!("  ├── Verifiers:     {verifiers_str}\n"));
+    out.push_str(&format!("  ├── Turn interval: {turn_interval} turns\n"));
+    out.push_str(&format!("  ├── Cooldown:      {cooldown_ms}ms\n"));
+    out.push_str(&format!("  └── Revisions:     {revision_count}\n"));
+    out
+}
+
+fn write_auto_refine_outcome<W: Write>(writer: &mut W, out: AutoRefineOutcome) -> Result<()> {
+    match out {
+        AutoRefineOutcome::Status(doc) => {
+            writeln!(writer, "{}", serde_json::to_string_pretty(&doc)?)?;
+        }
+        AutoRefineOutcome::Updated(msg) | AutoRefineOutcome::Error(msg) => {
+            writeln!(writer, "{msg}")?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_auto_refine_tui<W: Write>(
+    app: &ArahAgentApp,
+    stdout: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    raw_args: &str,
+) -> Result<()> {
+    match apply_auto_refine_command(app, raw_args) {
+        AutoRefineOutcome::Status(doc) => {
+            dock.commit_above(stdout, &format_auto_refine_status_tui(app, theme, &doc))?;
+        }
+        AutoRefineOutcome::Updated(msg) => {
+            dock.commit_above(stdout, &format!("  {} {msg}", theme.ok("✓")))?;
+        }
+        AutoRefineOutcome::Error(msg) => {
+            dock.commit_above(stdout, &format!("  {} {msg}", theme.warn("!")))?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_rollback_tui<W: Write>(
+    app: &ArahAgentApp,
+    stdout: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    output_ledger: &mut TranscriptOutputLedger,
+    rev_id: &str,
+) -> Result<()> {
+    let rev_id = rev_id.trim();
+    if rev_id.is_empty() {
+        dock.commit_above(
+            stdout,
+            &format!("  {}", theme.muted("Usage: /rollback <revision_id>")),
+        )?;
+        return Ok(());
+    }
+    if let Ok(mut c) = app.services.continual.write() {
+        match c.rollback(rev_id) {
+            Ok(rev) => {
+                let diff_txt = ContinualHarness::render_revision_diff(&rev);
+                output_ledger.push(
+                    InspectableKind::Refinement,
+                    format!("Rollback {}", rev.key),
+                    rev.revision_id.clone(),
+                    "rolled back",
+                    diff_txt,
+                    current_hhmm(),
+                );
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} Rolled back to revision {}",
+                        theme.ok("✓"),
+                        theme.accent(&rev.revision_id)
+                    ),
+                )?;
+            }
+            Err(e) => dock.commit_above(
+                stdout,
+                &format!("  {} Rollback error: {e}", theme.error("✗")),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+fn handle_refine_tui<W: Write>(
+    app: &ArahAgentApp,
+    stdout: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    output_ledger: &mut TranscriptOutputLedger,
+    raw_args: &str,
+) -> Result<()> {
+    let trimmed = raw_args.trim();
+    if trimmed.eq_ignore_ascii_case("auto on") {
+        return handle_auto_refine_tui(app, stdout, dock, theme, "on");
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "auto on ") {
+        return handle_auto_refine_tui(app, stdout, dock, theme, &format!("on {}", rest.trim()));
+    }
+    if trimmed.eq_ignore_ascii_case("auto off") {
+        return handle_auto_refine_tui(app, stdout, dock, theme, "off");
+    }
+    if trimmed.eq_ignore_ascii_case("status") || trimmed.eq_ignore_ascii_case("auto status") {
+        return handle_auto_refine_tui(app, stdout, dock, theme, "status");
+    }
+    if trimmed.eq_ignore_ascii_case("list") {
+        if let Ok(c) = app.services.continual.read() {
+            let revs = c.list_revisions();
+            if revs.is_empty() {
+                dock.commit_above(
+                    stdout,
+                    &format!(
+                        "  {} No ContinualHarness revisions committed yet.",
+                        theme.muted("·")
+                    ),
+                )?;
+            } else {
+                let mut out = format!(
+                    "\n  {} ({})\n",
+                    theme.bold("ContinualHarness Revisions"),
+                    revs.len()
+                );
+                for rev in &revs {
+                    let tag = if rev.rolled_back {
+                        theme.warn("rollback")
+                    } else {
+                        theme.ok("refine")
+                    };
+                    out.push_str(&format!(
+                        "  · {} [{}] {} · {}\n",
+                        theme.accent(&rev.revision_id),
+                        tag,
+                        theme.bold(&rev.key),
+                        theme.muted(&truncate_to_width(&rev.verifier_note, 48))
+                    ));
+                }
+                if let Some(latest) = revs.last() {
+                    let diff_txt = ContinualHarness::render_revision_diff(latest);
+                    output_ledger.push(
+                        InspectableKind::Refinement,
+                        format!("Revision {}", latest.key),
+                        latest.revision_id.clone(),
+                        latest.verifier_note.clone(),
+                        diff_txt,
+                        current_hhmm(),
+                    );
+                    out.push_str(&format!(
+                        "  {}\n",
+                        theme.dim("(Ctrl+O to inspect latest revision diff)")
+                    ));
+                }
+                dock.commit_above(stdout, &out)?;
+            }
+        }
+        return Ok(());
+    }
+    if trimmed.eq_ignore_ascii_case("rollback") {
+        return handle_rollback_tui(app, stdout, dock, theme, output_ledger, "");
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "rollback ") {
+        return handle_rollback_tui(app, stdout, dock, theme, output_ledger, rest.trim());
+    }
+    if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
+        if let Ok(mut c) = app.services.continual.write() {
+            match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
+                Ok(rev) => {
+                    let diff_txt = ContinualHarness::render_revision_diff(&rev);
+                    output_ledger.push(
+                        InspectableKind::Refinement,
+                        format!("Refine {}", rev.key),
+                        rev.revision_id.clone(),
+                        rev.verifier_note.clone(),
+                        diff_txt,
+                        current_hhmm(),
+                    );
+                    dock.commit_above(
+                        stdout,
+                        &format!(
+                            "  {} Committed refinement {} (`{}` = `{}`)",
+                            theme.ok("✓"),
+                            theme.accent(&rev.revision_id),
+                            key.trim(),
+                            truncate_to_width(val.trim(), 56)
+                        ),
+                    )?;
+                }
+                Err(e) => {
+                    dock.commit_above(stdout, &format!("  {} Refine error: {e}", theme.error("✗")))?
+                }
+            }
+        }
+    } else {
+        dock.commit_above(
+            stdout,
+            &format!(
+                "  {}",
+                theme.muted(
+                    "Usage: /refine <key> <value> | auto on | auto off | status | list | rollback <rev_id>"
+                )
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn format_hotkeys_block(
+    theme: &ResolvedTheme,
+    active_leader_key: &str,
+    keybinds: &KeybindRouter,
+) -> String {
+    let mut hk = format!(
+        "\n  {}\n",
+        theme.bold("Active Keyboard Shortcuts & Ghostty Chords")
+    );
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Ctrl+O            "),
+        theme.muted("Open full-output inspector overlay (scroll, search, wrap, copy)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Alt+O             "),
+        theme.muted("Cycle inline detail tier (compact -> details -> expanded)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Shift+Enter/Ctrl+J"),
+        theme.muted("Insert newline in composer (idle & streaming)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Alt+Enter         "),
+        theme.muted("Queue follow-up prompt while streaming (newline when idle)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Ctrl+M            "),
+        theme.muted("Open interactive model switcher")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Shift+Tab         "),
+        theme.muted("Cycle reasoning effort (off -> low -> medium -> high -> max)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Ctrl+S            "),
+        theme.muted("Stash current draft / pop last stashed draft")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Ctrl+Z / Ctrl+Y   "),
+        theme.muted("Undo edit / yank killed text")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("Ctrl+A / Ctrl+E   "),
+        theme.muted("Line start / line end (Emacs)")
+    ));
+    hk.push_str(&format!(
+        "  {}  {}\n",
+        theme.accent("/ @ $ #           "),
+        theme.muted("Live popups: commands, files, Arah/Demotic skills, Tape anchors")
+    ));
+    hk.push_str(&format!(
+        "\n  {} (leader: {})\n",
+        theme.bold("Ghostty Chord Bindings"),
+        theme.accent(active_leader_key)
+    ));
+    for (chord, act) in keybinds.list_bindings() {
+        hk.push_str(&format!(
+            "  {}  {}\n",
+            theme.accent(&format!("{chord:<18}")),
+            theme.muted(&act.action)
+        ));
+    }
+    hk
+}
+
+fn format_help_block(
+    theme: &ResolvedTheme,
+    slash_commands: &[SlashCommandEntry],
+    newline_hint: &str,
+) -> String {
+    let mut help = format!("\n  {}\n", theme.bold("arah-agent Commands"));
+    for cat in ["Auth", "Verify", "Tools", "Session", "Remote", "System"] {
+        let matching: Vec<_> = slash_commands
+            .iter()
+            .filter(|c| c.category == cat)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        help.push_str(&format!(
+            "\n  {}\n",
+            theme.paint(&format!("{}{}", theme.fg_sgr, theme.bold_sgr), cat)
+        ));
+        for cmd in matching {
+            let sig = if cmd.args_hint.is_empty() {
+                format!("/{}", cmd.name)
+            } else {
+                format!("/{} {}", cmd.name, cmd.args_hint)
+            };
+            help.push_str(&format!(
+                "    {}  {}\n",
+                theme.paint(&theme.accent_sgr, &format!("{sig:<34}")),
+                theme.muted(&cmd.description)
+            ));
+        }
+    }
+    help.push_str(&format!(
+        "\n  {}\n",
+        theme.dim(&format!(
+            "Shortcuts: / commands · @ files · $ skills · # tape · Ctrl+O inspect · Alt+O detail · Shift+Tab effort · Ctrl+S stash · /hotkeys · {newline_hint}"
+        ))
+    ));
+    help
+}
+
+fn format_guards_block(theme: &ResolvedTheme, guard_ids: &[String]) -> String {
+    let mut block = format!(
+        "\n  {} ({} locked · append-only)\n",
+        theme.bold("Monotonic Security & Scientific Guards"),
+        guard_ids.len()
+    );
+    if guard_ids.is_empty() {
+        block.push_str(&format!(
+            "  {}\n",
+            theme.muted("No domain guards active in bare core profile.")
+        ));
+    } else {
+        for g in guard_ids {
+            block.push_str(&format!(
+                "  {} {}\n",
+                theme.ok("🔒"),
+                theme.paint(&theme.fg_sgr, g)
+            ));
+        }
+    }
+    block
+}
+
+fn format_context_block(
+    app: &ArahAgentApp,
+    theme: &ResolvedTheme,
+    tool_specs_len: usize,
+    guard_count: usize,
+) -> String {
+    let hist = app
+        .session
+        .read()
+        .ok()
+        .and_then(|s| s.derive_model_messages(None).ok())
+        .unwrap_or_default();
+    let live_uids = app
+        .services
+        .tape
+        .read()
+        .map(|t| t.live_drop_uids())
+        .unwrap_or_default();
+    let cm = ContextManager::new(
+        "arah-agent context inspection",
+        app.config.loop_cfg.context_token_budget,
+        app.config.loop_cfg.compaction_trigger_ratio,
+    );
+    let built = cm.build_context(&hist, None, &live_uids);
+    let bar = render_context_bar(
+        built.estimated_tokens,
+        app.config.loop_cfg.context_token_budget,
+        12,
+    );
+    let mut out = format!("\n  {}\n", theme.bold("Context Window Breakdown"));
+    out.push_str(&format!(
+        "  ├── Budget:   {bar} ({} / {} est tokens)\n",
+        built.estimated_tokens, app.config.loop_cfg.context_token_budget
+    ));
+    out.push_str(&format!(
+        "  ├── Messages: {} active branch entries ({} tool obs masked)\n",
+        built.messages.len(),
+        built.masked_observations
+    ));
+    out.push_str(&format!(
+        "  ├── Tape:     {} preserved live TapeStore UIDs\n",
+        built.preserved_tape_uids.len()
+    ));
+    out.push_str(&format!(
+        "  └── Tools:    {tool_specs_len} registered ({guard_count} monotonic guards)\n"
+    ));
+    out
+}
+
+#[derive(Default)]
+struct StreamTurnState {
+    thinking_buf: String,
+    active_tool: Option<(String, String)>,
+    tool_args_map: HashMap<String, String>,
+    live_line_buf: String,
+    block_buf: String,
+    in_fence: bool,
+    in_table: bool,
+    committed_any_stream_lines: bool,
+    committed_tool_cards: usize,
+    committed_inline_diffs: usize,
+}
+
+struct StreamRenderCtx<'a, W: Write> {
+    stdout: &'a mut W,
+    dock: &'a mut InlineDock,
+    theme: &'a ResolvedTheme,
+    detail_level: DetailLevel,
+    width: usize,
+    output_ledger: &'a mut TranscriptOutputLedger,
+    last_diff_text: &'a mut String,
+}
+
+fn process_stream_event<W: Write>(
+    ev: StreamEvent,
+    st: &mut StreamTurnState,
+    ctx: &mut StreamRenderCtx<'_, W>,
+) -> Result<()> {
+    let w = ctx.width;
+    match ev {
+        StreamEvent::TurnStart { turn } => {
+            if turn > 1 {
+                if !st.live_line_buf.trim().is_empty() {
+                    st.block_buf
+                        .push_str(&std::mem::take(&mut st.live_line_buf));
+                }
+                if !st.block_buf.trim().is_empty() {
+                    let rem = std::mem::take(&mut st.block_buf);
+                    ctx.dock
+                        .commit_above(ctx.stdout, &render_markdown(ctx.theme, &rem, w))?;
+                }
+                st.committed_any_stream_lines = false;
+            }
+            st.live_line_buf.clear();
+            st.block_buf.clear();
+            st.in_fence = false;
+            st.in_table = false;
+            st.active_tool = None;
+        }
+        StreamEvent::ThinkingDelta(t) => {
+            st.thinking_buf.push_str(&t);
+        }
+        StreamEvent::TextDelta(t) => {
+            st.live_line_buf.push_str(&t);
+            while let Some(nl) = st.live_line_buf.find('\n') {
+                let settled_line = st.live_line_buf[..nl].to_string();
+                st.live_line_buf.drain(..=nl);
+                let trimmed_l = settled_line.trim_start();
+                if trimmed_l.starts_with("```") {
+                    if st.in_table && !st.block_buf.is_empty() {
+                        let tbl = std::mem::take(&mut st.block_buf);
+                        st.in_table = false;
+                        ctx.dock
+                            .commit_above(ctx.stdout, &render_markdown(ctx.theme, &tbl, w))?;
+                        st.committed_any_stream_lines = true;
+                    }
+                    st.block_buf.push_str(&settled_line);
+                    st.block_buf.push('\n');
+                    if st.in_fence {
+                        st.in_fence = false;
+                        let blk = std::mem::take(&mut st.block_buf);
+                        ctx.dock
+                            .commit_above(ctx.stdout, &render_markdown(ctx.theme, &blk, w))?;
+                        st.committed_any_stream_lines = true;
+                    } else {
+                        st.in_fence = true;
+                    }
+                    continue;
+                }
+                if st.in_fence {
+                    st.block_buf.push_str(&settled_line);
+                    st.block_buf.push('\n');
+                    continue;
+                }
+                if trimmed_l.starts_with('|') && trimmed_l.contains('|') {
+                    st.in_table = true;
+                    st.block_buf.push_str(&settled_line);
+                    st.block_buf.push('\n');
+                    continue;
+                }
+                if st.in_table && !st.block_buf.is_empty() {
+                    let tbl = std::mem::take(&mut st.block_buf);
+                    st.in_table = false;
+                    ctx.dock
+                        .commit_above(ctx.stdout, &render_markdown(ctx.theme, &tbl, w))?;
+                }
+                let rendered = render_markdown(ctx.theme, &settled_line, w)
+                    .trim_end_matches('\n')
+                    .to_string();
+                ctx.dock.commit_above(ctx.stdout, &rendered)?;
+                st.committed_any_stream_lines = true;
+            }
+        }
+        StreamEvent::ToolCallDelta { name: Some(n), .. } => {
+            if !n.is_empty() {
+                st.active_tool = Some((n, String::new()));
+            }
+        }
+        StreamEvent::ToolCallDelta { .. } => {}
+        StreamEvent::ToolStart {
+            call_id,
+            name,
+            args_preview,
+        } => {
+            if !st.block_buf.is_empty() {
+                let blk = std::mem::take(&mut st.block_buf);
+                st.in_fence = false;
+                st.in_table = false;
+                ctx.dock
+                    .commit_above(ctx.stdout, &render_markdown(ctx.theme, &blk, w))?;
+                st.committed_any_stream_lines = true;
+            }
+            if !st.live_line_buf.trim().is_empty() {
+                let rem = std::mem::take(&mut st.live_line_buf);
+                ctx.dock
+                    .commit_above(ctx.stdout, &render_markdown(ctx.theme, &rem, w))?;
+                st.committed_any_stream_lines = true;
+            }
+            if !args_preview.trim().is_empty() {
+                st.tool_args_map.insert(call_id, args_preview.clone());
+            }
+            st.active_tool = Some((name, args_preview));
+        }
+        StreamEvent::ToolEnd {
+            call_id,
+            name,
+            ok,
+            blocked_by,
+            elapsed_ms,
+            summary,
+            diff,
+            output_preview,
+            output_full,
+            output_lines,
+        } => {
+            st.active_tool = None;
+            let args_prev = st.tool_args_map.remove(&call_id);
+            let best_output = output_full
+                .as_deref()
+                .or(output_preview.as_deref())
+                .unwrap_or(&summary);
+            let effective_lines = if output_lines > 0 {
+                output_lines
+            } else if best_output.trim().is_empty() {
+                0
+            } else {
+                best_output.lines().count()
+            };
+            if let Some(ref d) = diff
+                && !d.trim().is_empty()
+            {
+                *ctx.last_diff_text = d.clone();
+                st.committed_inline_diffs += 1;
+            }
+            let inspect_body = match &diff {
+                Some(d) if !d.trim().is_empty() => {
+                    if best_output.trim().is_empty()
+                        || best_output.trim() == "ok"
+                        || best_output.contains(d.as_str())
+                    {
+                        d.clone()
+                    } else {
+                        format!("{d}\n\n── tool output ──\n{best_output}")
+                    }
+                }
+                _ => best_output.to_string(),
+            };
+            let status_meta = if let Some(ref g) = blocked_by {
+                format!("blocked:{g} · {elapsed_ms}ms")
+            } else if ok {
+                format!("ok · {elapsed_ms}ms · {effective_lines} lines")
+            } else {
+                format!("failed · {elapsed_ms}ms · {effective_lines} lines")
+            };
+            ctx.output_ledger.push(
+                InspectableKind::Tool,
+                name.clone(),
+                args_prev.clone().unwrap_or_default(),
+                status_meta,
+                inspect_body,
+                current_hhmm(),
+            );
+
+            let card_output = output_full
+                .as_deref()
+                .or(output_preview.as_deref())
+                .or(Some(summary.as_str()));
+            let mut card = render_tool_card_compressed(
+                ctx.theme,
+                &ToolCardData {
+                    name: &name,
+                    ok,
+                    elapsed_ms,
+                    args_preview: args_prev.as_deref(),
+                    output_text: card_output,
+                    total_lines: effective_lines,
+                    diff: diff.as_deref(),
+                    detail: ctx.detail_level,
+                },
+                w,
+            );
+            if let Some(guard) = blocked_by.as_deref() {
+                card.push_str(&format!(
+                    "  {} Guard blocked: {}\n",
+                    ctx.theme.warn("⊘"),
+                    ctx.theme.warn(guard)
+                ));
+            }
+            ctx.dock.commit_above(ctx.stdout, &card)?;
+            st.committed_tool_cards += 1;
+        }
+        StreamEvent::AutoRefine {
+            phase,
+            pass,
+            max_passes,
+            verifier_passed,
+            summary,
+            revision_id,
+            details,
+        } => {
+            let title = if max_passes > 0 && pass > 0 {
+                format!("Auto-refine ({phase} {pass}/{max_passes})")
+            } else {
+                format!("Auto-refine ({phase})")
+            };
+            if details.is_some() || revision_id.is_some() {
+                let mut body = summary.clone();
+                if let Some(ref rev) = revision_id {
+                    body.push_str(&format!("\nrevision_id: {rev}"));
+                }
+                if let Some(ref det) = details
+                    && !det.trim().is_empty()
+                {
+                    body.push_str("\n\n");
+                    body.push_str(det);
+                }
+                let meta = format!(
+                    "pass {pass}/{max_passes} · {}",
+                    if verifier_passed {
+                        "verified"
+                    } else {
+                        "failed"
+                    }
+                );
+                ctx.output_ledger.push(
+                    InspectableKind::Refinement,
+                    title.clone(),
+                    revision_id.clone().unwrap_or_else(|| phase.clone()),
+                    meta,
+                    body,
+                    current_hhmm(),
+                );
+            }
+            let card = render_refinement_card(
+                ctx.theme,
+                &title,
+                &summary,
+                revision_id.as_deref(),
+                verifier_passed,
+                ctx.detail_level,
+                w,
+            );
+            ctx.dock.commit_above(ctx.stdout, &card)?;
+        }
+    }
+    Ok(())
+}
+
+struct InspectorOverlayIo<'a, W: Write> {
+    writer: &'a mut W,
+    dock: &'a mut InlineDock,
+    theme: &'a ResolvedTheme,
+    detail_level: &'a mut DetailLevel,
+    term_stop: &'a AtomicBool,
+}
+
+/// Runs the alt-screen `Ctrl+O` full-output inspector overlay. When invoked during an active
+/// streaming turn, drains `active_ev_rx` into `deferred_events` on every poll tick so ZERO
+/// streaming chunks or tool completions are lost while inspecting!
+fn run_output_inspector_overlay<W: Write>(
+    io_ctx: &mut InspectorOverlayIo<'_, W>,
+    ledger: &TranscriptOutputLedger,
+    inspector: &mut OutputInspectorState,
+    mut active_ev_rx: Option<&mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>,
+    deferred_events: &mut Vec<StreamEvent>,
+) -> Result<()> {
+    io_ctx.dock.clear(io_ctx.writer)?;
+    inspector.open_latest(ledger);
+    write!(io_ctx.writer, "\x1b[?1049h\x1b[?25l\x1b[H")?;
+    io_ctx.writer.flush()?;
+
+    let mut last_screen = String::new();
+    let loop_res: Result<()> = (|| {
+        loop {
+            if io_ctx.term_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(rx) = active_ev_rx.as_deref_mut() {
+                while let Ok(ev) = rx.try_recv() {
+                    deferred_events.push(ev);
+                }
+            }
+            let (w, h) = terminal_size_clamped();
+            let screen =
+                inspector.render_inspector_screen(ledger, io_ctx.theme, *io_ctx.detail_level, w, h);
+            if screen != last_screen {
+                let normalized = normalize_crlf(&screen);
+                write!(
+                    io_ctx.writer,
+                    "{DEC_2026_BEGIN}\x1b[?7l\x1b[H\x1b[2J{normalized}\x1b[0m\x1b[?7h{DEC_2026_END}"
+                )?;
+                io_ctx.writer.flush()?;
+                last_screen = screen;
+            }
+
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            let ev = event::read()?;
+            match ev {
+                Event::Resize(new_w, _) => {
+                    io_ctx.dock.handle_resize(new_w as usize);
+                    last_screen.clear();
+                }
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
+                {
+                    let viewport_rows = h.max(4).saturating_sub(4).max(1);
+                    let total_rows = inspector.total_visual_lines(ledger, w);
+                    if inspector.search_active {
+                        match (k.code, k.modifiers) {
+                            (KeyCode::Esc, _) => inspector.cancel_search(),
+                            (KeyCode::Enter, _) => inspector.commit_search(),
+                            (KeyCode::Backspace, _) => inspector.pop_search_char(),
+                            (KeyCode::Char('o'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
+                            (KeyCode::Char(c), m)
+                                if !m.contains(KeyModifiers::CONTROL)
+                                    && !m.contains(KeyModifiers::ALT) =>
+                            {
+                                inspector.push_search_char(c);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match (k.code, k.modifiers) {
+                            (KeyCode::Esc, _)
+                            | (KeyCode::Char('q'), KeyModifiers::NONE)
+                            | (KeyCode::Char('o'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
+                            (KeyCode::Left, _)
+                            | (KeyCode::Char('['), _)
+                            | (KeyCode::BackTab, _) => inspector.select_prev(ledger),
+                            (KeyCode::Right, _) | (KeyCode::Char(']'), _) | (KeyCode::Tab, _) => {
+                                inspector.select_next(ledger)
+                            }
+                            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                                inspector.scroll_up(1);
+                            }
+                            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                                inspector.scroll_down(1, viewport_rows, total_rows);
+                            }
+                            (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                                inspector.scroll_up(viewport_rows);
+                            }
+                            (KeyCode::PageDown, _)
+                            | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                                inspector.scroll_down(viewport_rows, viewport_rows, total_rows);
+                            }
+                            (KeyCode::Home, _) | (KeyCode::Char('g'), KeyModifiers::NONE) => {
+                                inspector.scroll_top();
+                            }
+                            (KeyCode::End, _) | (KeyCode::Char('G'), _) => {
+                                inspector.scroll_bottom(viewport_rows, total_rows);
+                            }
+                            (KeyCode::Char('w'), KeyModifiers::NONE) => inspector.toggle_wrap(),
+                            (KeyCode::Char('/'), KeyModifiers::NONE) => inspector.start_search(),
+                            (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                                inspector.next_match(viewport_rows);
+                            }
+                            (KeyCode::Char('N'), _) => inspector.prev_match(viewport_rows),
+                            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                                if let Some(body) = inspector.current_body(ledger) {
+                                    let seq = osc52_clipboard_text(body);
+                                    let _ = write!(io_ctx.writer, "{seq}");
+                                    let _ = io_ctx.writer.flush();
+                                    inspector.status_toast =
+                                        Some("Copied full output to clipboard".into());
+                                }
+                            }
+                            (KeyCode::Char('d'), KeyModifiers::NONE) => {
+                                *io_ctx.detail_level = io_ctx.detail_level.next();
+                                inspector.status_toast =
+                                    Some(format!("Detail view: {}", io_ctx.detail_level.label()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = write!(io_ctx.writer, "\x1b[?25h\x1b[?1049l");
+    let _ = io_ctx.writer.flush();
+    if let Some(rx) = active_ev_rx {
+        while let Ok(ev) = rx.try_recv() {
+            deferred_events.push(ev);
+        }
+    }
+    loop_res
+}
+
+struct StreamingSlashCtx<'a, W: Write> {
+    app: &'a ArahAgentApp,
+    stdout: &'a mut W,
+    dock: &'a mut InlineDock,
+    theme: &'a mut ResolvedTheme,
+    chrome: &'a mut ChromeSnapshot,
+    active_goal: &'a mut Option<String>,
+    output_ledger: &'a mut TranscriptOutputLedger,
+    last_assistant_response: &'a str,
+    last_diff_text: &'a mut String,
+    slash_commands: &'a [SlashCommandEntry],
+    tool_specs_len: usize,
+    guard_ids: &'a [String],
+    vfs_schemes: &'a [String],
+    active_leader_key: &'a str,
+    keybinds: &'a KeybindRouter,
+    newline_hint: &'a str,
+    width: usize,
+}
+
+/// Executes a `SlashStreamingPolicy::Immediate` command cleanly while a turn is actively streaming,
+/// without aborting the turn or blocking inside an interactive selector.
+async fn exec_immediate_streaming_slash_cmd<W: Write>(
+    ctx: &mut StreamingSlashCtx<'_, W>,
+    line: &str,
+) -> Result<()> {
+    ctx.dock.commit_above(
+        ctx.stdout,
+        &format!("  {} {}", ctx.theme.dim("❯"), ctx.theme.accent(line)),
+    )?;
+
+    if line == "/help" {
+        let help = format_help_block(ctx.theme, ctx.slash_commands, ctx.newline_hint);
+        ctx.dock.commit_above(ctx.stdout, &help)?;
+        return Ok(());
+    }
+    if line == "/hotkeys" {
+        let hk = format_hotkeys_block(ctx.theme, ctx.active_leader_key, ctx.keybinds);
+        ctx.dock.commit_above(ctx.stdout, &hk)?;
+        return Ok(());
+    }
+    if line == "/theme" || line.starts_with("/theme ") {
+        let target = line.strip_prefix("/theme").unwrap_or("").trim();
+        if !target.is_empty() {
+            *ctx.theme = ResolvedTheme::resolve_detected(target);
+            let _ = persist_user_theme(&ctx.theme.name);
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Theme switched to {}",
+                    ctx.theme.ok("✓"),
+                    ctx.theme.accent(&ctx.theme.name)
+                ),
+            )?;
+        } else {
+            let names: Vec<String> = ResolvedTheme::builtin_themes()
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Active theme: {} · available: {} (pass `/theme <name>`)",
+                    ctx.theme.muted("·"),
+                    ctx.theme.accent(&ctx.theme.name),
+                    names.join(", ")
+                ),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/tier" || line.starts_with("/tier ") {
+        let arg = line
+            .strip_prefix("/tier")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            arg.as_str(),
+            "auto" | "frontier" | "freehand" | "guided" | "structured"
+        ) {
+            ctx.app.set_harness_tier(&arg);
+            let (_, norm_tier) = ctx.app.current_harness_tier();
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
+                    ctx.theme.ok("✓"),
+                    ctx.theme.accent(&norm_tier)
+                ),
+            )?;
+        } else {
+            let (mode, tier_cfg) = ctx.app.current_harness_tier();
+            let eff = arah_config::resolve_harness_tier(
+                &mode,
+                &tier_cfg,
+                &ctx.app.current_provider().name,
+                &ctx.app.current_provider().model,
+            );
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
+                    ctx.theme.accent("◆"),
+                    ctx.theme.bold(eff),
+                    tier_cfg,
+                    mode
+                ),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/effort" || line.starts_with("/effort ") {
+        let arg = line
+            .strip_prefix("/effort")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut p = ctx.app.current_provider();
+        if arg.is_empty() {
+            let eff = if p.reasoning_effort.is_empty() {
+                "off"
+            } else {
+                p.reasoning_effort.as_str()
+            };
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Reasoning effort: {} (use `/effort off|low|medium|high|max` or Shift+Tab)",
+                    ctx.theme.muted("·"),
+                    ctx.theme.accent(eff)
+                ),
+            )?;
+        } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
+            p.reasoning_effort = if arg == "off" {
+                String::new()
+            } else {
+                arg.clone()
+            };
+            ctx.app.set_active_provider(p.clone());
+            let _ = persist_provider_config(&p);
+            *ctx.chrome = ChromeSnapshot::capture(ctx.app, ctx.guard_ids.len());
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Reasoning effort set to {}",
+                    ctx.theme.ok("✓"),
+                    ctx.theme.accent(&arg)
+                ),
+            )?;
+        } else {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Effort must be one of: off, low, medium, high, max",
+                    ctx.theme.warn("!")
+                ),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/guards" {
+        let block = format_guards_block(ctx.theme, ctx.guard_ids);
+        ctx.dock.commit_above(ctx.stdout, &block)?;
+        return Ok(());
+    }
+    if line == "/inspect" || line == "/inspect --json" {
+        let summary = ctx.app.inspect_summary().await;
+        if line.ends_with("--json") {
+            ctx.dock
+                .commit_above(ctx.stdout, &serde_json::to_string_pretty(&summary)?)?;
+        } else {
+            let plugins: Vec<&str> = summary["loaded_plugins"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let guards: Vec<&str> = summary["monotonic_guards"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let schemes: Vec<&str> = summary["vfs_schemes"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let tool_n = summary["tools"].as_array().map(Vec::len).unwrap_or(0);
+            let mut out = format!("\n  {}\n", ctx.theme.bold("Workspace Harness Inspection"));
+            out.push_str(&format!(
+                "  ├── Profile:   {} ({})\n",
+                ctx.theme.accent(&ctx.app.config.profile.name),
+                ctx.app.workspace.display()
+            ));
+            out.push_str(&format!(
+                "  ├── Plugins:   {} ({tool_n} tools)\n",
+                plugins.join(", ")
+            ));
+            out.push_str(&format!("  ├── VFS:       {}\n", schemes.join(", ")));
+            out.push_str(&format!(
+                "  └── Guards:    {}\n",
+                if guards.is_empty() {
+                    "none".to_string()
+                } else {
+                    guards.join(", ")
+                }
+            ));
+            ctx.dock.commit_above(ctx.stdout, &out)?;
+        }
+        return Ok(());
+    }
+    if line == "/verify" {
+        let doc = ctx.app.doctor_report().await;
+        let tape_n = ctx
+            .app
+            .services
+            .tape
+            .read()
+            .map(|t| t.live_drop_uids().len())
+            .unwrap_or(0);
+        let tier = detect_workspace_proof_tier(&ctx.app.workspace, ctx.guard_ids.len(), tape_n);
+        let lean_ok = doc
+            .pointer("/lean4/available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let arah_ok = doc
+            .pointer("/venvs/arah/exists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dm_ok = doc
+            .pointer("/venvs/demotic/exists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pending_g = ctx.app.services.dag.unresolved_gate_count().unwrap_or(0);
+        let block = format!(
+            "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates after turn to decide)\n",
+            ctx.theme.bold("Scientific Verification & Provenance"),
+            tier.styled_badge(ctx.theme),
+            ctx.theme.muted("·"),
+            ctx.app.config.profile.name,
+            ctx.guard_ids.len(),
+            tape_n,
+            ctx.theme.muted("·"),
+            if arah_ok {
+                ctx.theme.ok("ready (2-PID sandbox)")
+            } else {
+                ctx.theme.dim("inactive")
+            },
+            if dm_ok {
+                ctx.theme.ok("ready (SHA-256 oracles)")
+            } else {
+                ctx.theme.dim("inactive")
+            },
+            if lean_ok {
+                ctx.theme.ok("ready (#print axioms)")
+            } else {
+                ctx.theme.dim("absent")
+            },
+            ctx.theme.muted("·"),
+            pending_g,
+        );
+        ctx.dock.commit_above(ctx.stdout, &block)?;
+        return Ok(());
+    }
+    if line == "/tools" || line.starts_with("/tools ") {
+        let q = line
+            .strip_prefix("/tools")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let all = ctx.app.services.pipeline.list_specs();
+        let matching: Vec<_> = all
+            .iter()
+            .filter(|t| {
+                q.is_empty()
+                    || t.name.to_ascii_lowercase().contains(&q)
+                    || t.owner_plugin.to_ascii_lowercase().contains(&q)
+                    || t.description.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        let mut out = format!(
+            "\n  {} ({}/{})\n",
+            ctx.theme.bold("Registered Tools"),
+            matching.len(),
+            all.len()
+        );
+        for t in matching.iter().take(20) {
+            out.push_str(&format!(
+                "  · {:<28} [{}] {}\n",
+                ctx.theme.accent(&t.name),
+                ctx.theme.dim(&t.owner_plugin),
+                ctx.theme.muted(&truncate_to_width(&t.description, 44))
+            ));
+        }
+        if matching.len() > 20 {
+            out.push_str(&format!(
+                "  {}\n",
+                ctx.theme.dim(&format!(
+                    "... +{} more tools (pass `/tools <filter>` to narrow)",
+                    matching.len() - 20
+                ))
+            ));
+        }
+        ctx.dock.commit_above(ctx.stdout, &out)?;
+        return Ok(());
+    }
+    if line == "/context" {
+        let out = format_context_block(ctx.app, ctx.theme, ctx.tool_specs_len, ctx.guard_ids.len());
+        ctx.dock.commit_above(ctx.stdout, &out)?;
+        return Ok(());
+    }
+    if line == "/diff" || line.starts_with("/diff ") {
+        let path = line.strip_prefix("/diff").unwrap_or("").trim();
+        let diff = ctx
+            .app
+            .workspace_git_diff(if path.is_empty() { None } else { Some(path) });
+        if diff.trim().is_empty() {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Working tree clean (no uncommitted diff).",
+                    ctx.theme.muted("·")
+                ),
+            )?;
+        } else {
+            *ctx.last_diff_text = diff.clone();
+            let label = if path.is_empty() {
+                "workspace (git diff)"
+            } else {
+                path
+            };
+            ctx.output_ledger.push(
+                InspectableKind::Diff,
+                label.to_string(),
+                "git diff",
+                format!("{} lines", diff.lines().count()),
+                diff.clone(),
+                current_hhmm(),
+            );
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &render_unified_diff(ctx.theme, label, &diff, ctx.width),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/copy" || line.starts_with("/copy ") {
+        let what = line
+            .strip_prefix("/copy")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let payload = match what.as_str() {
+            "code" => extract_last_code_block(ctx.last_assistant_response),
+            "diff" => {
+                if !ctx.last_diff_text.trim().is_empty() {
+                    Some(ctx.last_diff_text.clone())
+                } else {
+                    let d = ctx.app.workspace_git_diff(None);
+                    if d.trim().is_empty() { None } else { Some(d) }
+                }
+            }
+            _ => {
+                if ctx.last_assistant_response.trim().is_empty() {
+                    None
+                } else {
+                    Some(ctx.last_assistant_response.to_string())
+                }
+            }
+        };
+        if let Some(txt) = payload {
+            let via = copy_text_to_clipboard(ctx.stdout, &txt);
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Copied {} chars via {via}",
+                    ctx.theme.ok("✓"),
+                    txt.chars().count()
+                ),
+            )?;
+        } else {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Nothing to copy yet (try `/copy last`, `/copy code`, or `/copy diff`).",
+                    ctx.theme.warn("!")
+                ),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/proof" || line.starts_with("/proof ") {
+        let arg = line.strip_prefix("/proof").unwrap_or("").trim();
+        if !arg.is_empty() {
+            match fs::read_to_string(arg)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
+            {
+                Ok(bundle) => {
+                    let rep = bundle.verify_offline(None);
+                    let badge = if rep.valid {
+                        ctx.theme.ok("✓ FORMALLY VERIFIED OFFLINE")
+                    } else {
+                        ctx.theme.error("✗ INTEGRITY VIOLATION DETECTED")
+                    };
+                    let mut out = format!(
+                        "\n  {badge} · {} ({})\n  {} {} · {} receipt links · 3-PID isolated: {}\n",
+                        ctx.theme.bold(&bundle.bundle_id),
+                        bundle.schema_version,
+                        ctx.theme.muted("claim:"),
+                        bundle.statement,
+                        bundle.links.len(),
+                        bundle.process_isolation.all_distinct
+                    );
+                    for v in &rep.violations {
+                        out.push_str(&format!("    {} {v}\n", ctx.theme.error("!")));
+                    }
+                    ctx.output_ledger.push(
+                        InspectableKind::Proof,
+                        bundle.bundle_id.clone(),
+                        bundle.schema_version.clone(),
+                        if rep.valid { "verified" } else { "violation" },
+                        serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                        current_hhmm(),
+                    );
+                    ctx.dock.commit_above(ctx.stdout, &out)?;
+                }
+                Err(e) => ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!("  {} Failed reading bundle: {e}", ctx.theme.error("✗")),
+                )?,
+            }
+        } else {
+            let bundles = ctx.app.list_proof_bundles();
+            if bundles.is_empty() {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} No proof bundles recorded yet. Pass `/proof <path>` to audit a bundle.",
+                        ctx.theme.muted("◌")
+                    ),
+                )?;
+            } else {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Proof bundles ({}): {} (run `/proof <path>` to audit)",
+                        ctx.theme.ok("✓"),
+                        bundles.len(),
+                        bundles.join(", ")
+                    ),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    if line == "/doctor" {
+        let report = ctx.app.doctor_report().await;
+        ctx.dock
+            .commit_above(ctx.stdout, &format_doctor_summary(ctx.theme, &report))?;
+        return Ok(());
+    }
+    if line == "/vfs" || line.starts_with("/vfs ") {
+        let uri = line.strip_prefix("/vfs").unwrap_or("").trim();
+        if uri.is_empty() {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Usage: /vfs <uri> (schemes: {})",
+                    ctx.theme.muted("·"),
+                    ctx.vfs_schemes.join(", ")
+                ),
+            )?;
+            return Ok(());
+        }
+        match ctx.app.services.vfs.read(uri).await {
+            Ok(content) => {
+                let lines = content.lines().count();
+                if lines > 16 {
+                    ctx.output_ledger.push(
+                        InspectableKind::Tool,
+                        format!("vfs {uri}"),
+                        "vfs_read",
+                        format!("{lines} lines"),
+                        content.clone(),
+                        current_hhmm(),
+                    );
+                }
+                ctx.dock.commit_above(ctx.stdout, &content)?;
+            }
+            Err(e) => ctx.dock.commit_above(
+                ctx.stdout,
+                &format!("  {} VFS error: {e}", ctx.theme.error("✗")),
+            )?,
+        }
+        return Ok(());
+    }
+    if line == "/auto-refine" || line.starts_with("/auto-refine ") {
+        let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
+        handle_auto_refine_tui(ctx.app, ctx.stdout, ctx.dock, ctx.theme, args)?;
+        return Ok(());
+    }
+    if line == "/subagents" {
+        let list = ctx.app.services.subagents.list().await;
+        let inbox = ctx.app.services.subagents.drain_coalesced_inbox().await;
+        if list.is_empty() && inbox.is_none() {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} No active subagents or pending inbox messages.",
+                    ctx.theme.muted("·")
+                ),
+            )?;
+        } else {
+            let mut out = format!("\n  {}\n", ctx.theme.bold("Subagents & Coalesced Inbox"));
+            for sa in &list {
+                out.push_str(&format!(
+                    "  · {} [{:?}] {}\n",
+                    ctx.theme.accent(&sa.subagent_id),
+                    sa.state,
+                    ctx.theme.muted(&sa.role)
+                ));
+            }
+            if let Some(msg) = inbox {
+                out.push_str(&format!(
+                    "  {} inbox: {}\n",
+                    ctx.theme.ok("✓"),
+                    truncate_to_width(&msg, 72)
+                ));
+            }
+            ctx.dock.commit_above(ctx.stdout, &out)?;
+        }
+        return Ok(());
+    }
+    if line == "/goal" || line.starts_with("/goal ") {
+        let g = line.strip_prefix("/goal").unwrap_or("").trim();
+        if g.is_empty() {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Active goal: {:?}",
+                    ctx.theme.accent("·"),
+                    ctx.active_goal
+                ),
+            )?;
+        } else if g.eq_ignore_ascii_case("clear") {
+            *ctx.active_goal = None;
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!("  {} Cleared active goal", ctx.theme.ok("✓")),
+            )?;
+        } else {
+            *ctx.active_goal = Some(g.to_string());
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!("  {} Goal set: {g}", ctx.theme.ok("✓")),
+            )?;
+        }
+        return Ok(());
+    }
+    if line == "/gates" {
+        match ctx.app.services.dag.list_gates(None) {
+            Ok(gates) if gates.is_empty() => {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} No SQLite WAL Decision Gates recorded yet.",
+                        ctx.theme.muted("·")
+                    ),
+                )?;
+            }
+            Ok(gates) => {
+                let mut out = format!(
+                    "\n  {} ({})\n",
+                    ctx.theme.bold("Decision Gates"),
+                    gates.len()
+                );
+                for g in &gates {
+                    let st = g
+                        .winner
+                        .as_deref()
+                        .map(|w| ctx.theme.ok(&format!("✓ {w}")))
+                        .unwrap_or_else(|| ctx.theme.warn("pending"));
+                    out.push_str(&format!(
+                        "  · {} [{}] {}\n",
+                        ctx.theme.accent(&g.gate_id),
+                        st,
+                        ctx.theme.muted(&truncate_to_width(&g.prompt, 52))
+                    ));
+                }
+                out.push_str(&format!(
+                    "  {}\n",
+                    ctx.theme
+                        .dim("Run /gates after this turn to approve/reject interactively.")
+                ));
+                ctx.dock.commit_above(ctx.stdout, &out)?;
+            }
+            Err(e) => ctx.dock.commit_above(
+                ctx.stdout,
+                &format!("  {} Gates error: {e}", ctx.theme.error("✗")),
+            )?,
+        }
+        return Ok(());
+    }
+    if line == "/rollback" || line.starts_with("/rollback ") {
+        let rev_id = line.strip_prefix("/rollback").unwrap_or("").trim();
+        handle_rollback_tui(
+            ctx.app,
+            ctx.stdout,
+            ctx.dock,
+            ctx.theme,
+            ctx.output_ledger,
+            rev_id,
+        )?;
+        return Ok(());
+    }
+    ctx.dock.commit_above(
+        ctx.stdout,
+        &format!(
+            "  {} Command '{line}' is not available mid-stream.",
+            ctx.theme.dim("·")
+        ),
+    )?;
+    Ok(())
+}
+
+enum StreamingSlashOutcome {
+    Handled,
+    AbortTurn,
+}
+
+async fn route_streaming_slash_cmd<W: Write>(
+    draft_trimmed: &str,
+    composer: &mut ComposerState,
+    popup: &mut AutocompletePopup,
+    pending_post_turn_cmd: &mut Option<String>,
+    toast: &mut Option<(String, Instant)>,
+    sctx: &mut StreamingSlashCtx<'_, W>,
+) -> Result<StreamingSlashOutcome> {
+    let cmd_name = draft_trimmed
+        .trim_start_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let is_known = cmd_name.eq_ignore_ascii_case("exit")
+        || sctx
+            .slash_commands
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(cmd_name));
+    if !is_known {
+        let msg = if let Some(sug) = find_slash_command_suggestion(cmd_name, sctx.slash_commands) {
+            format!("Unknown command '/{cmd_name}'. Did you mean '/{sug}'?")
+        } else {
+            format!("Unknown command '/{cmd_name}'. Type /help.")
+        };
+        sctx.dock
+            .commit_above(sctx.stdout, &format!("  {} {msg}", sctx.theme.warn("·")))?;
+        *toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        return Ok(StreamingSlashOutcome::Handled);
+    }
+
+    match streaming_policy_for(cmd_name, sctx.slash_commands) {
+        SlashStreamingPolicy::Immediate => {
+            popup.close();
+            let full = composer.submit();
+            exec_immediate_streaming_slash_cmd(sctx, full.trim()).await?;
+            Ok(StreamingSlashOutcome::Handled)
+        }
+        SlashStreamingPolicy::QueueForBoundary => {
+            popup.close();
+            let full = composer.submit();
+            let cmd_str = full.trim().to_string();
+            *pending_post_turn_cmd = Some(cmd_str.clone());
+            sctx.dock.commit_above(
+                sctx.stdout,
+                &format!(
+                    "  {} Queued '{cmd_str}' to run when this turn finishes.",
+                    sctx.theme.dim("·")
+                ),
+            )?;
+            *toast = Some((
+                format!("Queued '{cmd_str}' for turn boundary"),
+                Instant::now() + Duration::from_secs(3),
+            ));
+            Ok(StreamingSlashOutcome::Handled)
+        }
+        SlashStreamingPolicy::BlockWhileStreaming => {
+            let msg = format!("Finish or cancel the active turn before running /{cmd_name}.");
+            sctx.dock
+                .commit_above(sctx.stdout, &format!("  {} {msg}", sctx.theme.warn("·")))?;
+            *toast = Some((msg, Instant::now() + Duration::from_secs(3)));
+            Ok(StreamingSlashOutcome::Handled)
+        }
+        SlashStreamingPolicy::AbortAndExecute => {
+            popup.close();
+            let full = composer.submit();
+            *pending_post_turn_cmd = Some(full.trim().to_string());
+            Ok(StreamingSlashOutcome::AbortTurn)
+        }
+    }
+}
+
 /// Full raw-mode inline-viewport interactive TUI session (`arah-agent` / `arah-agent chat`).
 pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     let guard = TerminalGuard::enter()?;
@@ -454,8 +2481,11 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     let mut last_ctrl_c: Option<Instant> = None;
     let mut detail_level = DetailLevel::Details;
     let mut last_assistant_response = String::new();
-    let mut last_thinking_trace = String::new();
     let mut last_diff_text = String::new();
+    let mut output_ledger = TranscriptOutputLedger::new(200);
+    let mut inspector = OutputInspectorState::new();
+    let mut user_turn_count: usize = 0;
+    let mut pending_post_turn_cmd: Option<String> = None;
 
     // Wire Ghostty chord KeybindRouter from user config (leader default: `ctrl+x`, zero Ctrl+A clash!)
     let mut active_leader_key = app.config.tui.leader_key.clone();
@@ -549,6 +2579,19 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         )?;
     }
 
+    replay_recent_session_history(&mut ReplayCtx {
+        app: &app,
+        stdout: &mut stdout,
+        dock: &mut dock,
+        theme: &theme,
+        detail_level,
+        width: init_w,
+        output_ledger: &mut output_ledger,
+        user_turn_count: &mut user_turn_count,
+        last_assistant_response: &mut last_assistant_response,
+        last_diff_text: &mut last_diff_text,
+    })?;
+
     let mut composer = ComposerState::new();
     let mut popup = AutocompletePopup::new(8);
     let newline_hint = if kitty_on {
@@ -564,628 +2607,534 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             dock.clear(&mut stdout)?;
             break;
         }
-        if let Some((_, exp)) = &toast
-            && Instant::now() >= *exp
-        {
-            toast = None;
-        }
-        // Refresh cached ChromeSnapshot at most once every 4 seconds when idle (ZERO I/O on keystrokes!)
-        if chrome.refreshed_at.elapsed() >= Duration::from_secs(4) {
-            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-        }
-
         let (width, term_rows) = terminal_size_clamped();
-        let text_w = width.saturating_sub(4).max(1);
-        let wrapped = composer.wrapped_lines(text_w);
-        let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
 
-        // Attached Priority Banner Stack (t3code ComposerBannerStack: Environment above Attention!)
-        let mut banners: Vec<DockBanner> = Vec::new();
-        if let Some(prefix) = &pending_chord_prefix {
-            banners.push(DockBanner {
-                group: BannerGroup::Environment,
-                tone: SemanticTone::Accent,
-                badge: "CHORD".into(),
-                text: format!("{prefix}> … (i inspector · t tape · c compact · Shift+R reload · q quit · Esc cancel)"),
-            });
-        }
-        if let Some((gid, gprompt)) = &chrome.top_pending_gate {
-            banners.push(DockBanner {
-                group: BannerGroup::Attention,
-                tone: SemanticTone::Warn,
-                badge: format!("GATE {}", chrome.pending_gates),
-                text: format!(
-                    "{gid}: {} (run /gates to approve/reject)",
-                    truncate_to_width(gprompt, 44)
-                ),
-            });
-        }
-        if let Some((t_msg, _)) = &toast {
-            banners.push(DockBanner {
-                group: BannerGroup::Attention,
-                tone: SemanticTone::Accent,
-                badge: String::new(),
-                text: t_msg.clone(),
-            });
-        }
-
-        // Exact popup height budget BEFORE rendering so selected row is NEVER clipped!
-        let max_dock_rows = term_rows.saturating_sub(1).max(4);
-        let max_comp_rows = max_dock_rows.saturating_sub(4).clamp(1, 8);
-        let vis_comp = if composer.is_empty() {
-            1
+        let submitted_line: Option<String> = if let Some(queued_cmd) = pending_post_turn_cmd.take()
+        {
+            Some(queued_cmd)
         } else {
-            wrapped.len().max(1).min(max_comp_rows)
-        };
-        let used_chrome = 3 + vis_comp + banners.len().min(3);
-        let popup_row_budget = max_dock_rows.saturating_sub(used_chrome);
-        popup.set_max_visible(popup_row_budget.saturating_sub(2).clamp(2, 10));
-        // Seamless fused popup edge (zero double horizontal border!)
-        let popup_lines = popup.render_lines_fused(width, &theme, true);
-        // Gate ghost hint strictly to cursor-at-EOL (fixes P2-3!)
-        let ghost = if !popup.is_open() && composer.cursor_char() == composer.char_len() {
-            ghost_arg_hint(composer.text(), &slash_commands)
-        } else {
-            None
-        };
+            if let Some((_, exp)) = &toast
+                && Instant::now() >= *exp
+            {
+                toast = None;
+            }
+            // Refresh cached ChromeSnapshot at most once every 4 seconds when idle (ZERO I/O on keystrokes!)
+            if chrome.refreshed_at.elapsed() >= Duration::from_secs(4) {
+                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+            }
 
-        // Priority-ordered semantically colored footer segments (right side never starved!)
-        let mut footer_left = vec![
-            FooterSegment::new(app.config.profile.name.clone(), SemanticTone::Muted, 2),
-            FooterSegment::new(
-                chrome.proof_tier.plain_badge(),
-                match chrome.proof_tier {
-                    ProofTier::Certified => SemanticTone::Ok,
-                    ProofTier::Structural => SemanticTone::Accent,
-                    ProofTier::Unverified => SemanticTone::Dim,
-                },
-                3,
-            ),
-        ];
-        if chrome.provider_ready {
-            let eff = if chrome.provider.reasoning_effort.is_empty() {
-                String::new()
+            let text_w = width.saturating_sub(4).max(1);
+            let wrapped = composer.wrapped_lines(text_w);
+            let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
+
+            // Attached Priority Banner Stack (t3code ComposerBannerStack: Environment above Attention!)
+            let mut banners: Vec<DockBanner> = Vec::new();
+            if let Some(prefix) = &pending_chord_prefix {
+                banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: SemanticTone::Accent,
+                    badge: "CHORD".into(),
+                    text: format!(
+                        "{prefix}> … (i inspector · t tape · c compact · Shift+R reload · q quit · Esc cancel)"
+                    ),
+                });
+            }
+            if let Some((gid, gprompt)) = &chrome.top_pending_gate {
+                banners.push(DockBanner {
+                    group: BannerGroup::Attention,
+                    tone: SemanticTone::Warn,
+                    badge: format!("GATE {}", chrome.pending_gates),
+                    text: format!(
+                        "{gid}: {} (run /gates to approve/reject)",
+                        truncate_to_width(gprompt, 44)
+                    ),
+                });
+            }
+            if let Some((t_msg, _)) = &toast {
+                banners.push(DockBanner {
+                    group: BannerGroup::Attention,
+                    tone: SemanticTone::Accent,
+                    badge: String::new(),
+                    text: t_msg.clone(),
+                });
+            }
+
+            // Exact popup height budget BEFORE rendering so selected row is NEVER clipped!
+            let max_dock_rows = term_rows.saturating_sub(1).max(4);
+            let max_comp_rows = max_dock_rows.saturating_sub(4).clamp(1, 8);
+            let vis_comp = if composer.is_empty() {
+                1
             } else {
-                format!(":{}", chrome.provider.reasoning_effort)
+                wrapped.len().max(1).min(max_comp_rows)
             };
-            footer_left.push(FooterSegment::new(
-                format!("{} / {}{eff}", chrome.provider.name, chrome.provider.model),
-                SemanticTone::Muted,
-                0,
-            ));
-        } else {
-            footer_left.push(FooterSegment::new(
-                "unconfigured · /login",
-                SemanticTone::Warn,
-                0,
-            ));
-        }
-        if chrome.tape_drops > 0 {
-            footer_left.push(FooterSegment::new(
-                format!("{} tape", chrome.tape_drops),
+            let used_chrome = 3 + vis_comp + banners.len().min(3);
+            let popup_row_budget = max_dock_rows.saturating_sub(used_chrome);
+            popup.set_max_visible(popup_row_budget.saturating_sub(2).clamp(2, 10));
+            // Seamless fused popup edge (zero double horizontal border!)
+            let popup_lines = popup.render_lines_fused(width, &theme, true);
+            // Gate ghost hint strictly to cursor-at-EOL (fixes P2-3!)
+            let ghost = if !popup.is_open() && composer.cursor_char() == composer.char_len() {
+                ghost_arg_hint(composer.text(), &slash_commands)
+            } else {
+                None
+            };
+
+            // Priority-ordered semantically colored footer segments (right side never starved!)
+            let mut footer_left = vec![
+                FooterSegment::new(app.config.profile.name.clone(), SemanticTone::Muted, 2),
+                FooterSegment::new(
+                    chrome.proof_tier.plain_badge(),
+                    match chrome.proof_tier {
+                        ProofTier::Certified => SemanticTone::Ok,
+                        ProofTier::Structural => SemanticTone::Accent,
+                        ProofTier::Unverified => SemanticTone::Dim,
+                    },
+                    3,
+                ),
+            ];
+            if chrome.provider_ready {
+                let eff = if chrome.provider.reasoning_effort.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", chrome.provider.reasoning_effort)
+                };
+                footer_left.push(FooterSegment::new(
+                    format!("{} / {}{eff}", chrome.provider.name, chrome.provider.model),
+                    SemanticTone::Muted,
+                    0,
+                ));
+            } else {
+                footer_left.push(FooterSegment::new(
+                    "unconfigured · /login",
+                    SemanticTone::Warn,
+                    0,
+                ));
+            }
+            if app.auto_refine_enabled() {
+                footer_left.push(FooterSegment::new("auto-refine:on", SemanticTone::Ok, 2));
+            }
+            if chrome.tape_drops > 0 {
+                footer_left.push(FooterSegment::new(
+                    format!("{} tape", chrome.tape_drops),
+                    SemanticTone::Dim,
+                    4,
+                ));
+            }
+            if chrome.pending_gates > 0 {
+                footer_left.push(FooterSegment::new(
+                    format!("{} gate(s)", chrome.pending_gates),
+                    SemanticTone::Warn,
+                    1,
+                ));
+            }
+            if composer.stash_count() > 0 {
+                footer_left.push(FooterSegment::new(
+                    format!("{} stash", composer.stash_count()),
+                    SemanticTone::Dim,
+                    4,
+                ));
+            }
+            if let Some(g) = &active_goal {
+                footer_left.push(FooterSegment::new(
+                    format!("goal:{}", truncate_to_width(g, 18)),
+                    SemanticTone::Accent,
+                    3,
+                ));
+            }
+
+            let mut footer_right = Vec::new();
+            if !last_tokens_label.is_empty() {
+                let ratio = last_used_tokens as f64
+                    / app.config.loop_cfg.context_token_budget.max(1) as f64;
+                let ctx_tone = if ratio >= 0.90 {
+                    SemanticTone::Error
+                } else if ratio >= 0.75 {
+                    SemanticTone::Warn
+                } else {
+                    SemanticTone::Dim
+                };
+                let ctx_bar = render_context_bar(
+                    last_used_tokens,
+                    app.config.loop_cfg.context_token_budget,
+                    6,
+                );
+                footer_right.push(FooterSegment::new(ctx_bar, ctx_tone, 0));
+                footer_right.push(FooterSegment::new(
+                    last_tokens_label.clone(),
+                    SemanticTone::Dim,
+                    2,
+                ));
+            } else {
+                footer_right.push(FooterSegment::new(
+                    format!("{newline_hint} · Shift+Tab effort"),
+                    SemanticTone::Dim,
+                    2,
+                ));
+            }
+            footer_right.push(FooterSegment::new(
+                format!("Ctrl+O inspect · Alt+O:{}", detail_level.label()),
                 SemanticTone::Dim,
-                4,
-            ));
-        }
-        if chrome.pending_gates > 0 {
-            footer_left.push(FooterSegment::new(
-                format!("{} gate(s)", chrome.pending_gates),
-                SemanticTone::Warn,
                 1,
             ));
-        }
-        if composer.stash_count() > 0 {
-            footer_left.push(FooterSegment::new(
-                format!("{} stash", composer.stash_count()),
-                SemanticTone::Dim,
-                4,
-            ));
-        }
-        if let Some(g) = &active_goal {
-            footer_left.push(FooterSegment::new(
-                format!("goal:{}", truncate_to_width(g, 18)),
-                SemanticTone::Accent,
-                3,
-            ));
-        }
 
-        let mut footer_right = Vec::new();
-        if !last_tokens_label.is_empty() {
-            let ratio =
-                last_used_tokens as f64 / app.config.loop_cfg.context_token_budget.max(1) as f64;
-            let ctx_tone = if ratio >= 0.90 {
-                SemanticTone::Error
-            } else if ratio >= 0.75 {
-                SemanticTone::Warn
+            let placeholder = if !chrome.provider_ready {
+                "Type /login for Antigravity/Codex/Kimi subscription or API key, or / for commands..."
             } else {
-                SemanticTone::Dim
+                "Ask anything · / commands · @ files · $ skills · # tape"
             };
-            let ctx_bar = render_context_bar(
-                last_used_tokens,
-                app.config.loop_cfg.context_token_budget,
-                6,
+
+            let frame = build_composer_dock_frame_rich(
+                width,
+                term_rows,
+                &theme,
+                &wrapped,
+                cv_row,
+                cv_col,
+                composer.is_empty(),
+                placeholder,
+                ghost.as_deref(),
+                &popup_lines,
+                &banners,
+                &footer_left,
+                &footer_right,
             );
-            footer_right.push(FooterSegment::new(ctx_bar, ctx_tone, 0));
-            footer_right.push(FooterSegment::new(
-                last_tokens_label.clone(),
-                SemanticTone::Dim,
-                2,
-            ));
-        } else {
-            footer_right.push(FooterSegment::new(
-                format!("{newline_hint} · Shift+Tab effort"),
-                SemanticTone::Dim,
-                2,
-            ));
-        }
-        footer_right.push(FooterSegment::new(
-            format!("Ctrl+O:{}", detail_level.label()),
-            SemanticTone::Dim,
-            1,
-        ));
+            dock.paint(&mut stdout, &frame)?;
 
-        let placeholder = if !chrome.provider_ready {
-            "Type /login for Antigravity/Codex/Kimi subscription or API key, or / for commands..."
-        } else {
-            "Ask anything · / commands · @ files · $ skills · # tape"
-        };
-
-        let frame = build_composer_dock_frame_rich(
-            width,
-            term_rows,
-            &theme,
-            &wrapped,
-            cv_row,
-            cv_col,
-            composer.is_empty(),
-            placeholder,
-            ghost.as_deref(),
-            &popup_lines,
-            &banners,
-            &footer_left,
-            &footer_right,
-        );
-        dock.paint(&mut stdout, &frame)?;
-
-        if !event::poll(Duration::from_millis(120))? {
-            continue;
-        }
-        let first_ev = event::read()?;
-        // Coalesce legacy unbracketed multiline paste bursts (multiple instant key events queued)
-        let mut batch = vec![first_ev];
-        while batch.len() < 256 && event::poll(Duration::ZERO)? {
-            batch.push(event::read()?);
-        }
-
-        let mut submitted_line: Option<String> = None;
-
-        // Detect unbracketed multiline paste burst: >= 4 rapid keys with an EMBEDDED Enter
-        // (either >= 2 Enters, or an Enter followed by additional chars — never a single trailing Enter!).
-        let enter_positions: Vec<usize> = batch
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                matches!(e, Event::Key(k) if k.code == KeyCode::Enter).then_some(i)
-            })
-            .collect();
-        let has_embedded_newline = enter_positions.len() >= 2
-            || enter_positions
-                .first()
-                .is_some_and(|&pos| pos + 1 < batch.len());
-        let is_burst_paste =
-            batch.len() >= 4 && has_embedded_newline && batch.iter().all(|e| {
-                matches!(
-                    e,
-                    Event::Key(k)
-                        if (k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat)
-                            && (matches!(k.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab))
-                            && !k.modifiers.contains(KeyModifiers::CONTROL)
-                            && !k.modifiers.contains(KeyModifiers::ALT)
-                )
-            });
-
-        if is_burst_paste {
-            let mut pasted = String::new();
-            for e in batch {
-                if let Event::Key(k) = e {
-                    match k.code {
-                        KeyCode::Char(c) => pasted.push(c),
-                        KeyCode::Enter => pasted.push('\n'),
-                        KeyCode::Tab => pasted.push_str("    "),
-                        _ => {}
-                    }
-                }
+            if !event::poll(Duration::from_millis(120))? {
+                continue;
             }
-            composer.handle_paste(&pasted);
-            popup.update(
-                composer.text(),
-                composer.cursor_char(),
-                &slash_commands,
-                &tool_tuples,
-                &vfs_schemes,
-                &workspace_files,
-            );
-            continue;
-        }
+            let first_ev = event::read()?;
+            // Coalesce legacy unbracketed multiline paste bursts (multiple instant key events queued)
+            let mut batch = vec![first_ev];
+            while batch.len() < 256 && event::poll(Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
 
-        let mut should_exit = false;
-        let mut chord_dispatched_command: Option<String> = None;
-        for ev in batch {
-            match ev {
-                Event::Key(k)
-                    if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
-                {
-                    // Ghostty chord KeybindRouter check (active leader + any custom non-leader `[tui.keybinds]`)
-                    if let Some(tok) = key_event_to_chord_token(k.code, k.modifiers)
-                        && (pending_chord_prefix.is_some()
-                            || tok == active_leader_key.trim().to_ascii_lowercase()
-                            || keybinds.has_binding_starting_with(&tok))
+            if let Some(pasted) = extract_burst_paste(&batch) {
+                composer.handle_paste(&pasted);
+                popup.update(
+                    composer.text(),
+                    composer.cursor_char(),
+                    &slash_commands,
+                    &tool_tuples,
+                    &vfs_schemes,
+                    &workspace_files,
+                );
+                continue;
+            }
+
+            let mut local_submitted: Option<String> = None;
+            let mut should_exit = false;
+            let mut chord_dispatched_command: Option<String> = None;
+            for ev in batch {
+                match ev {
+                    Event::Key(k)
+                        if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                     {
-                        if k.code == KeyCode::Esc {
-                            pending_chord_prefix = None;
-                            continue;
-                        }
-                        match keybinds.feed(&tok, |_| true) {
-                            KeyDispatch::PendingChord { prefix } => {
-                                pending_chord_prefix = Some(prefix);
+                        // Ghostty chord KeybindRouter check (active leader + any custom non-leader `[tui.keybinds]`)
+                        if let Some(tok) = key_event_to_chord_token(k.code, k.modifiers)
+                            && (pending_chord_prefix.is_some()
+                                || tok == active_leader_key.trim().to_ascii_lowercase()
+                                || keybinds.has_binding_starting_with(&tok))
+                        {
+                            if k.code == KeyCode::Esc {
+                                pending_chord_prefix = None;
                                 continue;
                             }
-                            KeyDispatch::Triggered { actions, .. } => {
-                                pending_chord_prefix = None;
-                                for act in actions {
-                                    match act.as_str() {
-                                        "quit" => {
-                                            dock.clear(&mut stdout)?;
-                                            should_exit = true;
+                            match keybinds.feed(&tok, |_| true) {
+                                KeyDispatch::PendingChord { prefix } => {
+                                    pending_chord_prefix = Some(prefix);
+                                    continue;
+                                }
+                                KeyDispatch::Triggered { actions, .. } => {
+                                    pending_chord_prefix = None;
+                                    for act in actions {
+                                        match act.as_str() {
+                                            "quit" => {
+                                                dock.clear(&mut stdout)?;
+                                                should_exit = true;
+                                            }
+                                            "toggle_inspector" => {
+                                                chord_dispatched_command = Some("/verify".into());
+                                            }
+                                            "show_tape_graph" => {
+                                                chord_dispatched_command =
+                                                    Some("/vfs tape://list".into());
+                                            }
+                                            "show_remote_status" => {
+                                                chord_dispatched_command = Some("/doctor".into());
+                                            }
+                                            "compact_context" => {
+                                                chord_dispatched_command = Some("/compact".into());
+                                            }
+                                            "reload_config" => {
+                                                chord_dispatched_command = Some("/reload".into());
+                                            }
+                                            "save_state" => {
+                                                toast = Some((
+                                                    "Session & SQLite WAL state synced.".into(),
+                                                    Instant::now() + Duration::from_secs(2),
+                                                ));
+                                            }
+                                            _ => {}
                                         }
-                                        "toggle_inspector" => {
-                                            chord_dispatched_command = Some("/verify".into());
-                                        }
-                                        "show_tape_graph" => {
-                                            chord_dispatched_command =
-                                                Some("/vfs tape://list".into());
-                                        }
-                                        "show_remote_status" => {
-                                            chord_dispatched_command = Some("/doctor".into());
-                                        }
-                                        "compact_context" => {
-                                            chord_dispatched_command = Some("/compact".into());
-                                        }
-                                        "reload_config" => {
-                                            chord_dispatched_command = Some("/reload".into());
-                                        }
-                                        "save_state" => {
-                                            toast = Some((
-                                                "Session & SQLite WAL state synced.".into(),
-                                                Instant::now() + Duration::from_secs(2),
-                                            ));
-                                        }
-                                        _ => {}
                                     }
+                                    if should_exit || chord_dispatched_command.is_some() {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                if should_exit || chord_dispatched_command.is_some() {
-                                    break;
+                                KeyDispatch::Ignored => {
+                                    pending_chord_prefix = None;
                                 }
-                                continue;
-                            }
-                            KeyDispatch::Ignored => {
-                                pending_chord_prefix = None;
                             }
                         }
-                    }
 
-                    match (k.code, k.modifiers) {
-                        // Direct TUI accelerators (Ctrl+O detail tier, Ctrl+M model, Shift+Tab effort, Ctrl+S stash, Ctrl+Z undo, Ctrl+Y yank)
-                        (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
-                            detail_level = detail_level.next();
-                            if detail_level != DetailLevel::Compact
-                                && !last_thinking_trace.is_empty()
-                            {
-                                let max_l = if detail_level == DetailLevel::Expanded {
-                                    40
-                                } else {
-                                    8
-                                };
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &render_thinking_block(
-                                        &theme,
-                                        &last_thinking_trace,
-                                        max_l,
-                                        width,
-                                    ),
-                                )?;
-                            }
-                            toast = Some((
-                                format!("Detail view: {} (Ctrl+O to cycle)", detail_level.label()),
-                                Instant::now() + Duration::from_secs(2),
-                            ));
-                        }
-                        (KeyCode::Char('m'), KeyModifiers::CONTROL)
-                        | (KeyCode::Char('m'), KeyModifiers::ALT) => {
-                            chord_dispatched_command = Some("/model".into());
-                            break;
-                        }
-                        (KeyCode::BackTab, _) => {
-                            let mut p = app.current_provider();
-                            let next = cycle_effort_level(&p.reasoning_effort);
-                            p.reasoning_effort = if next == "off" {
-                                String::new()
-                            } else {
-                                next.to_string()
-                            };
-                            app.set_active_provider(p.clone());
-                            let _ = persist_provider_config(&p);
-                            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                            toast = Some((
-                                format!("Reasoning effort: {next} (Shift+Tab to cycle)"),
-                                Instant::now() + Duration::from_secs(2),
-                            ));
-                        }
-                        (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                            if let Some(stashed) = composer.toggle_stash() {
-                                popup.close();
-                                toast = Some((
-                                    if stashed {
+                        match (k.code, k.modifiers) {
+                            // Direct TUI accelerators (Ctrl+O full inspector, Alt+O detail cycle, Ctrl+M model, Shift+Tab effort, Ctrl+S stash, Ctrl+Z undo, Ctrl+Y yank)
+                            (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
+                                if output_ledger.is_empty() {
+                                    toast = Some((
                                         format!(
-                                            "Draft stashed ({} in stash · Ctrl+S to pop)",
-                                            composer.stash_count()
-                                        )
-                                    } else {
-                                        "Restored stashed draft".into()
-                                    },
-                                    Instant::now() + Duration::from_secs(2),
-                                ));
+                                            "No tool outputs or traces to inspect yet · Detail view: {} (Alt+O)",
+                                            detail_level.label()
+                                        ),
+                                        Instant::now() + Duration::from_secs(3),
+                                    ));
+                                } else {
+                                    let mut deferred = Vec::new();
+                                    run_output_inspector_overlay(
+                                        &mut InspectorOverlayIo {
+                                            writer: &mut stdout,
+                                            dock: &mut dock,
+                                            theme: &theme,
+                                            detail_level: &mut detail_level,
+                                            term_stop: &term_stop,
+                                        },
+                                        &output_ledger,
+                                        &mut inspector,
+                                        None,
+                                        &mut deferred,
+                                    )?;
+                                }
                             }
-                        }
-                        (KeyCode::Char('z'), KeyModifiers::CONTROL)
-                        | (KeyCode::Char('_'), KeyModifiers::CONTROL) => {
-                            if composer.undo() {
-                                popup.update(
-                                    composer.text(),
-                                    composer.cursor_char(),
-                                    &slash_commands,
-                                    &tool_tuples,
-                                    &vfs_schemes,
-                                    &workspace_files,
-                                );
-                            }
-                        }
-                        (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
-                            if composer.yank() {
-                                popup.update(
-                                    composer.text(),
-                                    composer.cursor_char(),
-                                    &slash_commands,
-                                    &tool_tuples,
-                                    &vfs_schemes,
-                                    &workspace_files,
-                                );
-                            }
-                        }
-                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            if popup.is_open() {
-                                popup.dismiss(composer.text());
-                            } else if !composer.is_empty() {
-                                composer.clear();
-                                popup.close();
+                            (KeyCode::Char('o'), KeyModifiers::ALT) => {
+                                detail_level = detail_level.next();
                                 toast = Some((
-                                    "Cleared draft · press Ctrl+C again to exit".into(),
+                                    format!(
+                                        "Detail view: {} (Alt+O to cycle)",
+                                        detail_level.label()
+                                    ),
                                     Instant::now() + Duration::from_secs(2),
                                 ));
-                                last_ctrl_c = Some(Instant::now());
-                            } else if last_ctrl_c
-                                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                            {
+                            }
+                            (KeyCode::Char('m'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('m'), KeyModifiers::ALT) => {
+                                chord_dispatched_command = Some("/model".into());
+                                break;
+                            }
+                            (KeyCode::BackTab, _) => {
+                                let mut p = app.current_provider();
+                                let next = cycle_effort_level(&p.reasoning_effort);
+                                p.reasoning_effort = if next == "off" {
+                                    String::new()
+                                } else {
+                                    next.to_string()
+                                };
+                                app.set_active_provider(p.clone());
+                                let _ = persist_provider_config(&p);
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                                toast = Some((
+                                    format!("Reasoning effort: {next} (Shift+Tab to cycle)"),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                                if let Some(stashed) = composer.toggle_stash() {
+                                    popup.close();
+                                    toast = Some((
+                                        if stashed {
+                                            format!(
+                                                "Draft stashed ({} in stash · Ctrl+S to pop)",
+                                                composer.stash_count()
+                                            )
+                                        } else {
+                                            "Restored stashed draft".into()
+                                        },
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+                            }
+                            (KeyCode::Char('z'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('_'), KeyModifiers::CONTROL) => {
+                                if composer.undo() {
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
+                                if composer.yank() {
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() {
+                                    popup.dismiss(composer.text());
+                                } else if !composer.is_empty() {
+                                    composer.clear();
+                                    popup.close();
+                                    toast = Some((
+                                        "Cleared draft · press Ctrl+C again to exit".into(),
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                    last_ctrl_c = Some(Instant::now());
+                                } else if last_ctrl_c
+                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                                {
+                                    dock.clear(&mut stdout)?;
+                                    should_exit = true;
+                                    break;
+                                } else {
+                                    last_ctrl_c = Some(Instant::now());
+                                    toast = Some((
+                                        "Press Ctrl+C again within 2s to exit (or type /quit)"
+                                            .into(),
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+                            }
+                            (KeyCode::Char('d'), KeyModifiers::CONTROL) if composer.is_empty() => {
                                 dock.clear(&mut stdout)?;
                                 should_exit = true;
                                 break;
-                            } else {
-                                last_ctrl_c = Some(Instant::now());
-                                toast = Some((
-                                    "Press Ctrl+C again within 2s to exit (or type /quit)".into(),
-                                    Instant::now() + Duration::from_secs(2),
-                                ));
                             }
-                        }
-                        (KeyCode::Char('d'), KeyModifiers::CONTROL) if composer.is_empty() => {
-                            dock.clear(&mut stdout)?;
-                            should_exit = true;
-                            break;
-                        }
-                        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
-                            dock.clear(&mut stdout)?;
-                            let _ = write!(stdout, "\x1b[2J\x1b[H");
-                            let _ = stdout.flush();
-                        }
-                        (KeyCode::Esc, _) => {
-                            if popup.is_open() {
-                                popup.dismiss(composer.text());
+                            (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                                dock.clear(&mut stdout)?;
+                                let _ = write!(stdout, "\x1b[2J\x1b[H");
+                                let _ = stdout.flush();
                             }
-                        }
-                        (KeyCode::PageUp, _) if popup.is_open() => popup.page_up(),
-                        (KeyCode::PageDown, _) if popup.is_open() => popup.page_down(),
-                        (KeyCode::Up, KeyModifiers::NONE) => {
-                            if popup.is_open() {
-                                popup.move_up();
-                            } else {
-                                composer.move_up_visual_or_history(text_w);
+                            (KeyCode::Esc, _) => {
+                                if popup.is_open() {
+                                    popup.dismiss(composer.text());
+                                }
                             }
-                        }
-                        (KeyCode::Down, KeyModifiers::NONE) => {
-                            if popup.is_open() {
-                                popup.move_down();
-                            } else {
-                                composer.move_down_visual_or_history(text_w);
-                            }
-                        }
-                        (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                            if popup.is_open() {
-                                popup.move_up();
-                            } else {
-                                composer.history_prev();
-                            }
-                        }
-                        (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-                            if popup.is_open() {
-                                popup.move_down();
-                            } else {
-                                composer.history_next();
-                            }
-                        }
-                        (KeyCode::Tab, _) => {
-                            if popup.is_open()
-                                && let Some(cand) = popup.selected_item().cloned()
-                            {
-                                apply_completion(&mut composer, &popup.trigger, &cand.insert_text);
-                                popup.update(
-                                    composer.text(),
-                                    composer.cursor_char(),
-                                    &slash_commands,
-                                    &tool_tuples,
-                                    &vfs_schemes,
-                                    &workspace_files,
-                                );
-                            }
-                        }
-                        (KeyCode::Enter, m)
-                            if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
-                        {
-                            popup.close();
-                            composer.insert_newline();
-                        }
-                        (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
-                            popup.close();
-                            composer.insert_newline();
-                        }
-                        (KeyCode::Enter, KeyModifiers::NONE) => {
-                            if popup.is_open()
-                                && let Some(cand) = popup.selected_item().cloned()
-                            {
-                                // If the exact selected tool/command is already typed, run it in 1 Enter!
-                                if popup.exact_query_matches_selected() {
-                                    popup.close();
-                                    submitted_line = Some(composer.submit());
+                            (KeyCode::PageUp, _) if popup.is_open() => popup.page_up(),
+                            (KeyCode::PageDown, _) if popup.is_open() => popup.page_down(),
+                            (KeyCode::Up, KeyModifiers::NONE) => {
+                                if popup.is_open() {
+                                    popup.move_up();
                                 } else {
-                                    let is_slash_trigger = matches!(
-                                        popup.trigger,
-                                        Some(CompletionTrigger::SlashCommand { .. })
-                                            | Some(CompletionTrigger::SlashArg { .. })
-                                    );
+                                    composer.move_up_visual_or_history(text_w);
+                                }
+                            }
+                            (KeyCode::Down, KeyModifiers::NONE) => {
+                                if popup.is_open() {
+                                    popup.move_down();
+                                } else {
+                                    composer.move_down_visual_or_history(text_w);
+                                }
+                            }
+                            (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() {
+                                    popup.move_up();
+                                } else {
+                                    composer.history_prev();
+                                }
+                            }
+                            (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() {
+                                    popup.move_down();
+                                } else {
+                                    composer.history_next();
+                                }
+                            }
+                            (KeyCode::Tab, _) => {
+                                if popup.is_open()
+                                    && let Some(cand) = popup.selected_item().cloned()
+                                {
                                     apply_completion(
                                         &mut composer,
                                         &popup.trigger,
                                         &cand.insert_text,
                                     );
-                                    if is_slash_trigger && cand.execute_immediately {
-                                        popup.close();
-                                        submitted_line = Some(composer.submit());
-                                    } else {
-                                        popup.update(
-                                            composer.text(),
-                                            composer.cursor_char(),
-                                            &slash_commands,
-                                            &tool_tuples,
-                                            &vfs_schemes,
-                                            &workspace_files,
-                                        );
-                                    }
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
                                 }
-                            } else if composer.has_backslash_before_cursor() {
-                                composer.backspace();
-                                composer.insert_newline();
-                            } else if !composer.text().trim().is_empty() {
+                            }
+                            (KeyCode::Enter, m)
+                                if m.contains(KeyModifiers::SHIFT)
+                                    || m.contains(KeyModifiers::ALT) =>
+                            {
                                 popup.close();
-                                submitted_line = Some(composer.submit());
+                                composer.insert_newline();
                             }
-                        }
-                        (KeyCode::Backspace, KeyModifiers::ALT)
-                        | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                            composer.delete_word_backward();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Backspace, _) => {
-                            composer.backspace();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Delete, _) => {
-                            composer.delete_forward();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Left, KeyModifiers::ALT)
-                        | (KeyCode::Left, KeyModifiers::CONTROL)
-                        | (KeyCode::Char('b'), KeyModifiers::ALT) => {
-                            composer.move_word_left();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Right, KeyModifiers::ALT)
-                        | (KeyCode::Right, KeyModifiers::CONTROL)
-                        | (KeyCode::Char('f'), KeyModifiers::ALT) => {
-                            composer.move_word_right();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Left, _) => {
-                            composer.move_left();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Right, _) => {
-                            composer.move_right();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
-                            if popup.is_open() && k.code == KeyCode::Home {
-                                popup.move_home();
-                            } else {
-                                composer.move_line_start();
+                            (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                                popup.close();
+                                composer.insert_newline();
+                            }
+                            (KeyCode::Enter, KeyModifiers::NONE) => {
+                                if popup.is_open()
+                                    && let Some(cand) = popup.selected_item().cloned()
+                                {
+                                    // If the exact selected tool/command is already typed, run it in 1 Enter!
+                                    if popup.exact_query_matches_selected() {
+                                        popup.close();
+                                        local_submitted = Some(composer.submit());
+                                    } else {
+                                        let is_slash_trigger = matches!(
+                                            popup.trigger,
+                                            Some(CompletionTrigger::SlashCommand { .. })
+                                                | Some(CompletionTrigger::SlashArg { .. })
+                                        );
+                                        apply_completion(
+                                            &mut composer,
+                                            &popup.trigger,
+                                            &cand.insert_text,
+                                        );
+                                        if is_slash_trigger && cand.execute_immediately {
+                                            popup.close();
+                                            local_submitted = Some(composer.submit());
+                                        } else {
+                                            popup.update(
+                                                composer.text(),
+                                                composer.cursor_char(),
+                                                &slash_commands,
+                                                &tool_tuples,
+                                                &vfs_schemes,
+                                                &workspace_files,
+                                            );
+                                        }
+                                    }
+                                } else if composer.has_backslash_before_cursor() {
+                                    composer.backspace();
+                                    composer.insert_newline();
+                                } else if !composer.text().trim().is_empty() {
+                                    popup.close();
+                                    local_submitted = Some(composer.submit());
+                                }
+                            }
+                            (KeyCode::Backspace, KeyModifiers::ALT)
+                            | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                                composer.delete_word_backward();
                                 popup.update(
                                     composer.text(),
                                     composer.cursor_char(),
@@ -1195,12 +3144,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     &workspace_files,
                                 );
                             }
-                        }
-                        (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-                            if popup.is_open() && k.code == KeyCode::End {
-                                popup.move_end();
-                            } else {
-                                composer.move_line_end();
+                            (KeyCode::Backspace, _) => {
+                                composer.backspace();
                                 popup.update(
                                     composer.text(),
                                     composer.cursor_char(),
@@ -1210,79 +3155,169 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     &workspace_files,
                                 );
                             }
-                        }
-                        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                            composer.kill_to_line_start();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
-                            composer.kill_to_line_end();
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                        (KeyCode::Char(c), m)
-                            if !m.contains(KeyModifiers::CONTROL)
-                                && !m.contains(KeyModifiers::ALT) =>
-                        {
-                            last_ctrl_c = None;
-                            // Refresh workspace file index lazily if stale when user types `@`
-                            if c == '@' && last_file_scan.elapsed() > Duration::from_secs(10) {
-                                workspace_files =
-                                    scan_workspace_files_for_completion(&app.workspace, 1200);
-                                last_file_scan = Instant::now();
+                            (KeyCode::Delete, _) => {
+                                composer.delete_forward();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
                             }
-                            composer.insert_char(c);
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
+                            (KeyCode::Left, KeyModifiers::ALT)
+                            | (KeyCode::Left, KeyModifiers::CONTROL)
+                            | (KeyCode::Char('b'), KeyModifiers::ALT) => {
+                                composer.move_word_left();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Right, KeyModifiers::ALT)
+                            | (KeyCode::Right, KeyModifiers::CONTROL)
+                            | (KeyCode::Char('f'), KeyModifiers::ALT) => {
+                                composer.move_word_right();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Left, _) => {
+                                composer.move_left();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Right, _) => {
+                                composer.move_right();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() && k.code == KeyCode::Home {
+                                    popup.move_home();
+                                } else {
+                                    composer.move_line_start();
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() && k.code == KeyCode::End {
+                                    popup.move_end();
+                                } else {
+                                    composer.move_line_end();
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                                composer.kill_to_line_start();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
+                                composer.kill_to_line_end();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Char(c), m)
+                                if !m.contains(KeyModifiers::CONTROL)
+                                    && !m.contains(KeyModifiers::ALT) =>
+                            {
+                                last_ctrl_c = None;
+                                // Refresh workspace file index lazily if stale when user types `@`
+                                if c == '@' && last_file_scan.elapsed() > Duration::from_secs(10) {
+                                    workspace_files =
+                                        scan_workspace_files_for_completion(&app.workspace, 1200);
+                                    last_file_scan = Instant::now();
+                                }
+                                composer.insert_char(c);
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    Event::Paste(raw) => {
+                        composer.handle_paste(&raw);
+                        popup.update(
+                            composer.text(),
+                            composer.cursor_char(),
+                            &slash_commands,
+                            &tool_tuples,
+                            &vfs_schemes,
+                            &workspace_files,
+                        );
+                    }
+                    Event::Resize(new_w, _) => {
+                        dock.handle_resize(new_w as usize);
+                    }
+                    _ => {}
                 }
-                Event::Paste(raw) => {
-                    composer.handle_paste(&raw);
-                    popup.update(
-                        composer.text(),
-                        composer.cursor_char(),
-                        &slash_commands,
-                        &tool_tuples,
-                        &vfs_schemes,
-                        &workspace_files,
-                    );
+                if local_submitted.is_some() {
+                    break;
                 }
-                Event::Resize(new_w, _) => {
-                    dock.handle_resize(new_w as usize);
-                }
-                _ => {}
             }
-            if submitted_line.is_some() {
+            if should_exit {
                 break;
             }
-        }
-        if should_exit {
-            break;
-        }
-        if let Some(chord_cmd) = chord_dispatched_command {
-            submitted_line = Some(chord_cmd);
-        }
+            if let Some(chord_cmd) = chord_dispatched_command {
+                local_submitted = Some(chord_cmd);
+            }
+            local_submitted
+        };
 
         let Some(raw_submitted) = submitted_line else {
             continue;
@@ -1307,6 +3342,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             dock.clear(&mut stdout)?;
             let _ = write!(stdout, "\x1b[2J\x1b[H");
             let _ = stdout.flush();
+            output_ledger.clear();
             toast = Some((
                 "Cleared viewport · session context retained (/new for fresh session)".into(),
                 Instant::now() + Duration::from_secs(3),
@@ -1322,7 +3358,9 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     last_used_tokens = 0;
                     last_tokens_label.clear();
                     last_assistant_response.clear();
-                    last_thinking_trace.clear();
+                    last_diff_text.clear();
+                    output_ledger.clear();
+                    user_turn_count = 0;
                     dock.commit_above(
                         &mut stdout,
                         &format!(
@@ -1341,57 +3379,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
         if line == "/hotkeys" {
-            let mut hk = format!(
-                "\n  {}\n",
-                theme.bold("Active Keyboard Shortcuts & Ghostty Chords")
-            );
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Ctrl+O            "),
-                theme.muted("Cycle detail tier (compact -> details -> expanded)")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Ctrl+M            "),
-                theme.muted("Open interactive model switcher")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Shift+Tab         "),
-                theme.muted("Cycle reasoning effort (off -> low -> medium -> high -> max)")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Ctrl+S            "),
-                theme.muted("Stash current draft / pop last stashed draft")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Ctrl+Z / Ctrl+Y   "),
-                theme.muted("Undo edit / yank killed text")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("Ctrl+A / Ctrl+E   "),
-                theme.muted("Line start / line end (Emacs)")
-            ));
-            hk.push_str(&format!(
-                "  {}  {}\n",
-                theme.accent("/ @ $ #           "),
-                theme.muted("Live popups: commands, files, Arah/Demotic skills, Tape anchors")
-            ));
-            hk.push_str(&format!(
-                "\n  {} (leader: {})\n",
-                theme.bold("Ghostty Chord Bindings"),
-                theme.accent(&active_leader_key)
-            ));
-            for (chord, act) in keybinds.list_bindings() {
-                hk.push_str(&format!(
-                    "  {}  {}\n",
-                    theme.accent(&format!("{chord:<18}")),
-                    theme.muted(&act.action)
-                ));
-            }
+            let hk = format_hotkeys_block(&theme, &active_leader_key, &keybinds);
             dock.commit_above(&mut stdout, &hk)?;
             continue;
         }
@@ -1574,6 +3562,14 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 } else {
                     path
                 };
+                output_ledger.push(
+                    InspectableKind::Diff,
+                    label.to_string(),
+                    "git diff",
+                    format!("{} lines", diff.lines().count()),
+                    diff.clone(),
+                    current_hhmm(),
+                );
                 dock.commit_above(
                     &mut stdout,
                     &render_unified_diff(&theme, label, &diff, width),
@@ -1624,84 +3620,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
         if line == "/context" {
-            let hist = app
-                .session
-                .read()
-                .ok()
-                .and_then(|s| s.derive_model_messages(None).ok())
-                .unwrap_or_default();
-            let live_uids = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids())
-                .unwrap_or_default();
-            let cm = ContextManager::new(
-                "arah-agent context inspection",
-                app.config.loop_cfg.context_token_budget,
-                app.config.loop_cfg.compaction_trigger_ratio,
-            );
-            let built = cm.build_context(&hist, None, &live_uids);
-            let bar = render_context_bar(
-                built.estimated_tokens,
-                app.config.loop_cfg.context_token_budget,
-                12,
-            );
-            let mut out = format!("\n  {}\n", theme.bold("Context Window Breakdown"));
-            out.push_str(&format!(
-                "  ├── Budget:   {bar} ({} / {} est tokens)\n",
-                built.estimated_tokens, app.config.loop_cfg.context_token_budget
-            ));
-            out.push_str(&format!(
-                "  ├── Messages: {} active branch entries ({} tool obs masked)\n",
-                built.messages.len(),
-                built.masked_observations
-            ));
-            out.push_str(&format!(
-                "  ├── Tape:     {} preserved live TapeStore UIDs\n",
-                built.preserved_tape_uids.len()
-            ));
-            out.push_str(&format!(
-                "  └── Tools:    {} registered ({} monotonic guards)\n",
-                tool_specs.len(),
-                guard_ids.len()
-            ));
+            let out = format_context_block(&app, &theme, tool_specs.len(), guard_ids.len());
             dock.commit_above(&mut stdout, &out)?;
             continue;
         }
         if line == "/help" {
-            let mut help = format!("\n  {}\n", theme.bold("arah-agent Commands"));
-            for cat in ["Auth", "Verify", "Tools", "Session", "Remote", "System"] {
-                let matching: Vec<_> = slash_commands
-                    .iter()
-                    .filter(|c| c.category == cat)
-                    .collect();
-                if matching.is_empty() {
-                    continue;
-                }
-                help.push_str(&format!(
-                    "\n  {}\n",
-                    theme.paint(&format!("{}{}", theme.fg_sgr, theme.bold_sgr), cat)
-                ));
-                for cmd in matching {
-                    let sig = if cmd.args_hint.is_empty() {
-                        format!("/{}", cmd.name)
-                    } else {
-                        format!("/{} {}", cmd.name, cmd.args_hint)
-                    };
-                    help.push_str(&format!(
-                        "    {}  {}\n",
-                        theme.paint(&theme.accent_sgr, &format!("{sig:<34}")),
-                        theme.muted(&cmd.description)
-                    ));
-                }
-            }
-            help.push_str(&format!(
-                "\n  {}\n",
-                theme.dim(&format!(
-                    "Shortcuts: / commands · @ files · $ skills · # tape · Ctrl+O detail · Shift+Tab effort · Ctrl+S stash · /hotkeys · {newline_hint}"
-                ))
-            ));
+            let help = format_help_block(&theme, &slash_commands, newline_hint);
             dock.commit_above(&mut stdout, &help)?;
             continue;
         }
@@ -2132,25 +4056,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
         if line == "/guards" {
-            let mut block = format!(
-                "\n  {} ({} locked · append-only)\n",
-                theme.bold("Monotonic Security & Scientific Guards"),
-                guard_ids.len()
-            );
-            if guard_ids.is_empty() {
-                block.push_str(&format!(
-                    "  {}\n",
-                    theme.muted("No domain guards active in bare core profile.")
-                ));
-            } else {
-                for g in &guard_ids {
-                    block.push_str(&format!(
-                        "  {} {}\n",
-                        theme.ok("🔒"),
-                        theme.paint(&theme.fg_sgr, g)
-                    ));
-                }
-            }
+            let block = format_guards_block(&theme, &guard_ids);
             dock.commit_above(&mut stdout, &block)?;
             continue;
         }
@@ -2248,6 +4154,14 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         for v in &rep.violations {
                             out.push_str(&format!("    {} {v}\n", theme.error("!")));
                         }
+                        output_ledger.push(
+                            InspectableKind::Proof,
+                            bundle.bundle_id.clone(),
+                            bundle.schema_version.clone(),
+                            if rep.valid { "verified" } else { "violation" },
+                            serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                            current_hhmm(),
+                        );
                         dock.commit_above(&mut stdout, &out)?;
                     }
                     Err(e) => dock.commit_above(
@@ -2370,8 +4284,9 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 last_used_tokens = 0;
                                 last_tokens_label.clear();
                                 last_assistant_response.clear();
-                                last_thinking_trace.clear();
                                 last_diff_text.clear();
+                                output_ledger.clear();
+                                user_turn_count = 0;
                                 chrome = ChromeSnapshot::capture(&app, guard_ids.len());
                                 dock.commit_above(
                                     &mut stdout,
@@ -2381,6 +4296,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                         theme.accent(&new_id)
                                     ),
                                 )?;
+                                replay_recent_session_history(&mut ReplayCtx {
+                                    app: &app,
+                                    stdout: &mut stdout,
+                                    dock: &mut dock,
+                                    theme: &theme,
+                                    detail_level,
+                                    width,
+                                    output_ledger: &mut output_ledger,
+                                    user_turn_count: &mut user_turn_count,
+                                    last_assistant_response: &mut last_assistant_response,
+                                    last_diff_text: &mut last_diff_text,
+                                })?;
                             }
                             Err(e) => dock.commit_above(
                                 &mut stdout,
@@ -2480,27 +4407,56 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 };
             let out = app.call_tool(name, parsed_args).await;
             let (w, _) = terminal_size_clamped();
-            let card = render_tool_card(
+            let pretty_out = serde_json::to_string_pretty(&out.output)?;
+            let diff_opt = out
+                .output
+                .get("diff")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if let Some(ref d) = diff_opt {
+                last_diff_text = d.clone();
+            }
+            let total_lines = pretty_out.lines().count();
+            let ledger_body = match &diff_opt {
+                Some(d) if !d.trim().is_empty() => {
+                    format!("{d}\n\n── tool output ──\n{pretty_out}")
+                }
+                _ => pretty_out.clone(),
+            };
+            output_ledger.push(
+                InspectableKind::Tool,
+                name.to_string(),
+                if args_raw == "{}" { "" } else { args_raw },
+                format!(
+                    "{} · {}ms · {total_lines} lines",
+                    if out.ok { "ok" } else { "failed" },
+                    out.elapsed_ms
+                ),
+                ledger_body,
+                current_hhmm(),
+            );
+            let mut card = render_tool_card_compressed(
                 &theme,
-                name,
-                out.ok,
-                out.blocked_by.as_deref(),
-                out.elapsed_ms,
-                out.error.as_deref().unwrap_or("ok"),
+                &ToolCardData {
+                    name,
+                    ok: out.ok,
+                    elapsed_ms: out.elapsed_ms,
+                    args_preview: (args_raw != "{}").then_some(args_raw),
+                    output_text: Some(out.error.as_deref().unwrap_or(&pretty_out)),
+                    total_lines,
+                    diff: diff_opt.as_deref(),
+                    detail: detail_level,
+                },
                 w,
             );
-            dock.commit_above(&mut stdout, &card)?;
-            if let Some(diff) = out.output.get("diff").and_then(Value::as_str) {
-                let p = out
-                    .output
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("file");
-                last_diff_text = diff.to_string();
-                dock.commit_above(&mut stdout, &render_unified_diff(&theme, p, diff, w))?;
-            } else {
-                dock.commit_above(&mut stdout, &serde_json::to_string_pretty(&out.output)?)?;
+            if let Some(guard) = out.blocked_by.as_deref() {
+                card.push_str(&format!(
+                    "  {} Guard blocked: {}\n",
+                    theme.warn("⊘"),
+                    theme.warn(guard)
+                ));
             }
+            dock.commit_above(&mut stdout, &card)?;
             chrome = ChromeSnapshot::capture(&app, guard_ids.len());
             continue;
         }
@@ -2671,60 +4627,33 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             )?;
             continue;
         }
+        if line == "/auto-refine" || line.starts_with("/auto-refine ") {
+            let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
+            handle_auto_refine_tui(&app, &mut stdout, &mut dock, &theme, args)?;
+            continue;
+        }
         if line == "/refine" || line.starts_with("/refine ") {
             let trimmed = line.strip_prefix("/refine").unwrap_or("").trim();
-            if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
-                if let Ok(mut c) = app.services.continual.write() {
-                    match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
-                        Ok(rev) => dock.commit_above(
-                            &mut stdout,
-                            &format!(
-                                "  {} Committed refinement {} (`{}` = `{}`)",
-                                theme.ok("✓"),
-                                theme.accent(&rev.revision_id),
-                                key.trim(),
-                                truncate_to_width(val.trim(), 56)
-                            ),
-                        )?,
-                        Err(e) => dock.commit_above(
-                            &mut stdout,
-                            &format!("  {} Refine error: {e}", theme.error("✗")),
-                        )?,
-                    }
-                }
-            } else {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {}", theme.muted("Usage: /refine <key> <value>")),
-                )?;
-            }
+            handle_refine_tui(
+                &app,
+                &mut stdout,
+                &mut dock,
+                &theme,
+                &mut output_ledger,
+                trimmed,
+            )?;
             continue;
         }
         if line == "/rollback" || line.starts_with("/rollback ") {
             let rev_id = line.strip_prefix("/rollback").unwrap_or("").trim();
-            if rev_id.is_empty() {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {}", theme.muted("Usage: /rollback <revision_id>")),
-                )?;
-                continue;
-            }
-            if let Ok(mut c) = app.services.continual.write() {
-                match c.rollback(rev_id) {
-                    Ok(rev) => dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} Rolled back to revision {}",
-                            theme.ok("✓"),
-                            theme.accent(&rev.revision_id)
-                        ),
-                    )?,
-                    Err(e) => dock.commit_above(
-                        &mut stdout,
-                        &format!("  {} Rollback error: {e}", theme.error("✗")),
-                    )?,
-                }
-            }
+            handle_rollback_tui(
+                &app,
+                &mut stdout,
+                &mut dock,
+                &theme,
+                &mut output_ledger,
+                rev_id,
+            )?;
             continue;
         }
         if line == "/subagents" {
@@ -2860,13 +4789,23 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
         if line.starts_with('/') {
-            dock.commit_above(
-                &mut stdout,
-                &format!(
+            let cmd_tok = line
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let msg = if let Some(sug) = find_slash_command_suggestion(cmd_tok, &slash_commands) {
+                format!(
+                    "  {} Unknown command '{line}'. Did you mean '/{sug}'?",
+                    theme.warn("!")
+                )
+            } else {
+                format!(
                     "  {} Unknown command '{line}'. Type / to browse available commands.",
                     theme.warn("!")
-                ),
-            )?;
+                )
+            };
+            dock.commit_above(&mut stdout, &msg)?;
             continue;
         }
 
@@ -2886,9 +4825,24 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         }
 
         // Single canonical `@file` / `$skill` / `#anchor` expansion (banners always match payload 100%!)
-        dock.commit_above(&mut stdout, &render_user_message(&theme, line))?;
-
         let (augmented_prompt, attached_files) = app.expand_prompt_mentions_with_meta(line).await;
+        let attach_badge = match attached_files.len() {
+            0 => None,
+            1 => Some("@1 file".to_string()),
+            n => Some(format!("@{n} files")),
+        };
+        commit_user_prompt_card(
+            &mut UserCardCtx {
+                stdout: &mut stdout,
+                dock: &mut dock,
+                theme: &theme,
+                output_ledger: &mut output_ledger,
+                user_turn_count: &mut user_turn_count,
+            },
+            line,
+            width,
+            attach_badge.as_deref(),
+        )?;
         for (path, lines_n) in &attached_files {
             dock.commit_above(
                 &mut stdout,
@@ -2950,185 +4904,45 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
 
         let started = Instant::now();
         let mut spin_i = 0usize;
-        let mut thinking_buf = String::new();
-        let mut active_tool: Option<(String, String)> = None;
-        let mut live_line_buf = String::new();
-        let mut block_buf = String::new();
-        let mut in_fence = false;
-        let mut in_table = false;
-        let mut committed_any_stream_lines = false;
-        let mut committed_tool_cards = 0usize;
-        let mut committed_inline_diffs = 0usize;
+        let mut stream_state = StreamTurnState::default();
         let mut cancel_requested = false;
         let mut cancelled = false;
-        let mut mid_composer = LineInputState::new("");
 
-        let turn_res = loop {
+        let turn_res = 'stream_loop: loop {
             if term_stop.load(Ordering::SeqCst) {
                 let _ = abort_tx.send(true);
                 handle.abort();
                 cancelled = true;
                 break handle.await;
             }
-            let (w, _) = terminal_size_clamped();
+            if let Some((_, exp)) = &toast
+                && Instant::now() >= *exp
+            {
+                toast = None;
+            }
+            let (w, term_rows) = terminal_size_clamped();
             while let Ok(ev) = ev_rx.try_recv() {
-                match ev {
-                    StreamEvent::TurnStart { turn } => {
-                        // Flush any trailing partial text from the previous turn before resetting buffers!
-                        if turn > 1 {
-                            if !live_line_buf.trim().is_empty() {
-                                block_buf.push_str(&std::mem::take(&mut live_line_buf));
-                            }
-                            if !block_buf.trim().is_empty() {
-                                let rem = std::mem::take(&mut block_buf);
-                                dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
-                            }
-                            committed_any_stream_lines = false;
-                        }
-                        live_line_buf.clear();
-                        block_buf.clear();
-                        in_fence = false;
-                        in_table = false;
-                        active_tool = None;
-                    }
-                    StreamEvent::ThinkingDelta(t) => {
-                        thinking_buf.push_str(&t);
-                    }
-                    StreamEvent::TextDelta(t) => {
-                        live_line_buf.push_str(&t);
-                        while let Some(nl) = live_line_buf.find('\n') {
-                            let settled_line = live_line_buf[..nl].to_string();
-                            live_line_buf.drain(..=nl);
-                            let trimmed_l = settled_line.trim_start();
-                            if trimmed_l.starts_with("```") {
-                                if in_table && !block_buf.is_empty() {
-                                    let tbl = std::mem::take(&mut block_buf);
-                                    in_table = false;
-                                    dock.commit_above(
-                                        &mut stdout,
-                                        &render_markdown(&theme, &tbl, w),
-                                    )?;
-                                    committed_any_stream_lines = true;
-                                }
-                                block_buf.push_str(&settled_line);
-                                block_buf.push('\n');
-                                if in_fence {
-                                    in_fence = false;
-                                    let blk = std::mem::take(&mut block_buf);
-                                    dock.commit_above(
-                                        &mut stdout,
-                                        &render_markdown(&theme, &blk, w),
-                                    )?;
-                                    committed_any_stream_lines = true;
-                                } else {
-                                    in_fence = true;
-                                }
-                                continue;
-                            }
-                            if in_fence {
-                                block_buf.push_str(&settled_line);
-                                block_buf.push('\n');
-                                continue;
-                            }
-                            if trimmed_l.starts_with('|') && trimmed_l.contains('|') {
-                                in_table = true;
-                                block_buf.push_str(&settled_line);
-                                block_buf.push('\n');
-                                continue;
-                            }
-                            if in_table && !block_buf.is_empty() {
-                                let tbl = std::mem::take(&mut block_buf);
-                                in_table = false;
-                                dock.commit_above(&mut stdout, &render_markdown(&theme, &tbl, w))?;
-                            }
-                            let rendered = render_markdown(&theme, &settled_line, w)
-                                .trim_end_matches('\n')
-                                .to_string();
-                            dock.commit_above(&mut stdout, &rendered)?;
-                            committed_any_stream_lines = true;
-                        }
-                    }
-                    StreamEvent::ToolCallDelta { name: Some(n), .. } => {
-                        if !n.is_empty() {
-                            active_tool = Some((n, String::new()));
-                        }
-                    }
-                    StreamEvent::ToolCallDelta { .. } => {}
-                    StreamEvent::ToolStart {
-                        name, args_preview, ..
-                    } => {
-                        if !block_buf.is_empty() {
-                            let blk = std::mem::take(&mut block_buf);
-                            in_fence = false;
-                            in_table = false;
-                            dock.commit_above(&mut stdout, &render_markdown(&theme, &blk, w))?;
-                            committed_any_stream_lines = true;
-                        }
-                        if !live_line_buf.trim().is_empty() {
-                            let rem = std::mem::take(&mut live_line_buf);
-                            dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
-                            committed_any_stream_lines = true;
-                        }
-                        active_tool = Some((name, args_preview));
-                    }
-                    StreamEvent::ToolEnd {
-                        name,
-                        ok,
-                        blocked_by,
-                        elapsed_ms,
-                        summary,
-                        diff,
-                        output_preview,
-                        ..
-                    } => {
-                        active_tool = None;
-                        let card = render_tool_card(
-                            &theme,
-                            &name,
-                            ok,
-                            blocked_by.as_deref(),
-                            elapsed_ms,
-                            &summary,
-                            w,
-                        );
-                        dock.commit_above(&mut stdout, &card)?;
-                        committed_tool_cards += 1;
-                        if detail_level != DetailLevel::Compact
-                            && let Some(d) = diff
-                        {
-                            last_diff_text = d.clone();
-                            dock.commit_above(
-                                &mut stdout,
-                                &render_unified_diff(&theme, &name, &d, w),
-                            )?;
-                            committed_inline_diffs += 1;
-                        }
-                        if detail_level == DetailLevel::Expanded
-                            && let Some(op) = output_preview
-                        {
-                            dock.commit_above(
-                                &mut stdout,
-                                &format!(
-                                    "    {} {}",
-                                    theme.dim("out:"),
-                                    theme.muted(&truncate_to_width(&op, w.saturating_sub(10)))
-                                ),
-                            )?;
-                        }
-                    }
-                }
+                process_stream_event(
+                    ev,
+                    &mut stream_state,
+                    &mut StreamRenderCtx {
+                        stdout: &mut stdout,
+                        dock: &mut dock,
+                        theme: &theme,
+                        detail_level,
+                        width: w,
+                        output_ledger: &mut output_ledger,
+                        last_diff_text: &mut last_diff_text,
+                    },
+                )?;
             }
             if handle.is_finished() {
                 break handle.await;
             }
+
             let sp = BRAILLE_SPINNER[spin_i % BRAILLE_SPINNER.len()];
             spin_i += 1;
             let secs = started.elapsed().as_secs_f32();
-            let mut status_lines = Vec::new();
-            if !live_line_buf.trim().is_empty() {
-                let tail = truncate_to_width(live_line_buf.trim(), w.saturating_sub(4));
-                status_lines.push(format!("  {}", theme.paint(&theme.fg_sgr, &tail)));
-            }
             let steer_n = live_steer.lock().map(|q| q.len()).unwrap_or(0);
             let follow_n = live_follow.lock().map(|q| q.len()).unwrap_or(0);
             let queue_tag = match (steer_n, follow_n) {
@@ -3137,224 +4951,792 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 (0, f) => format!(" · {f} follow-up queued"),
                 (s, f) => format!(" · {s} steer · {f} queued"),
             };
-            let detail = if cancel_requested {
-                format!("Cancelling cleanly… · {secs:.1}s  (Ctrl+C again to force stop)")
-            } else if let Some((tname, targs)) = &active_tool {
+            let auto_refine_on = app.auto_refine_enabled();
+            let refine_tag = if auto_refine_on {
+                " · auto-refine:on"
+            } else {
+                ""
+            };
+            let status_detail = if cancel_requested {
+                format!("Cancelling cleanly… · {secs:.1}s (Ctrl+C again to force stop)")
+            } else if let Some((tname, targs)) = &stream_state.active_tool {
                 if targs.is_empty() {
-                    format!("Running {tname} · {secs:.1}s{queue_tag}  (Ctrl+O view · Esc cancel)")
+                    format!("Running {tname} · {secs:.1}s{queue_tag}{refine_tag}")
                 } else {
                     format!(
-                        "Running {tname} {} · {secs:.1}s{queue_tag}  (Ctrl+O view · Esc cancel)",
+                        "Running {tname} {} · {secs:.1}s{queue_tag}{refine_tag}",
                         truncate_to_width(targs, 32)
                     )
                 }
-            } else if !thinking_buf.is_empty()
-                && !committed_any_stream_lines
-                && live_line_buf.is_empty()
+            } else if !stream_state.thinking_buf.is_empty()
+                && !stream_state.committed_any_stream_lines
+                && stream_state.live_line_buf.is_empty()
             {
                 format!(
-                    "Thinking ({} chars) · {secs:.1}s{queue_tag}  (Ctrl+O {} · Esc cancel)",
-                    thinking_buf.chars().count(),
-                    detail_level.label()
+                    "Thinking ({} chars) · {secs:.1}s{queue_tag}{refine_tag}",
+                    stream_state.thinking_buf.chars().count(),
                 )
             } else {
-                format!(
-                    "Working · {secs:.1}s{queue_tag}  (Ctrl+O {} · Esc cancel)",
-                    detail_level.label()
-                )
+                format!("Working · {secs:.1}s{queue_tag}{refine_tag}")
             };
-            let status_row = truncate_to_width(&detail, w.saturating_sub(6));
-            status_lines.push(format!(
-                "  {} {}",
-                theme.accent(sp),
-                theme.muted(&status_row)
-            ));
 
-            // Live mid-turn composer row: Enter steers active turn, Alt+Enter/Ctrl+J queues follow-up!
-            let steer_prefix = "  steer ❯ ";
-            let prefix_w = display_width(steer_prefix);
-            let max_in_w = w.saturating_sub(prefix_w + 2).max(4);
-            let input_row_idx = status_lines.len();
-            let (shown_in, caret_off) = if mid_composer.is_empty() {
-                (
-                    truncate_to_width(
-                        "type to steer live (Enter steer · Alt+Enter queue follow-up)",
-                        max_in_w,
-                    ),
-                    0,
-                )
-            } else {
-                mid_composer.visible_window(mid_composer.text(), max_in_w)
-            };
-            let in_sgr = if mid_composer.is_empty() {
-                &theme.dim_sgr
-            } else {
-                &theme.fg_sgr
-            };
-            status_lines.push(format!(
-                "{}{}",
-                theme.paint(&theme.accent_sgr, steer_prefix),
-                theme.paint(in_sgr, &shown_in)
-            ));
-            let caret_col = (prefix_w + caret_off).min(w.saturating_sub(1));
-            dock.paint(
-                &mut stdout,
-                &DockFrame {
-                    lines: status_lines,
-                    cursor: Some((input_row_idx, caret_col)),
+            let mut stream_banners = vec![DockBanner {
+                group: BannerGroup::Environment,
+                tone: if cancel_requested {
+                    SemanticTone::Warn
+                } else {
+                    SemanticTone::Accent
                 },
-            )?;
-            if event::poll(Duration::from_millis(30))? {
-                match event::read()? {
+                badge: if cancel_requested {
+                    "STOP".into()
+                } else {
+                    sp.to_string()
+                },
+                text: status_detail,
+            }];
+            if !stream_state.live_line_buf.trim().is_empty() {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: SemanticTone::Muted,
+                    badge: String::new(),
+                    text: truncate_to_width(stream_state.live_line_buf.trim(), w.saturating_sub(6)),
+                });
+            }
+            if let Some((t_msg, _)) = &toast {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Attention,
+                    tone: SemanticTone::Accent,
+                    badge: String::new(),
+                    text: t_msg.clone(),
+                });
+            }
+
+            let text_w = w.saturating_sub(4).max(1);
+            let wrapped = composer.wrapped_lines(text_w);
+            let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
+            let max_dock_rows = term_rows.saturating_sub(1).max(4);
+            let max_comp_rows = max_dock_rows.saturating_sub(4).clamp(1, 8);
+            let vis_comp = if composer.is_empty() {
+                1
+            } else {
+                wrapped.len().max(1).min(max_comp_rows)
+            };
+            let fixed_rows = 3 + vis_comp + stream_banners.len().min(3);
+            let popup_cap = term_rows.saturating_sub(fixed_rows + 2).clamp(3, 6);
+            popup.set_max_visible(popup_cap);
+            let popup_lines = popup.render_lines_fused(w, &theme, true);
+            let ghost = if !popup.is_open() && composer.cursor_char() == composer.char_len() {
+                ghost_arg_hint(composer.text(), &slash_commands)
+            } else {
+                None
+            };
+
+            let mut s_footer_left = vec![FooterSegment::new(
+                app.config.profile.name.clone(),
+                SemanticTone::Muted,
+                2,
+            )];
+            if chrome.provider_ready {
+                let eff = if chrome.provider.reasoning_effort.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", chrome.provider.reasoning_effort)
+                };
+                s_footer_left.push(FooterSegment::new(
+                    format!("{} / {}{eff}", chrome.provider.name, chrome.provider.model),
+                    SemanticTone::Muted,
+                    0,
+                ));
+            }
+            if auto_refine_on {
+                s_footer_left.push(FooterSegment::new("auto-refine:on", SemanticTone::Ok, 1));
+            }
+            if composer.stash_count() > 0 {
+                s_footer_left.push(FooterSegment::new(
+                    format!("{} stash", composer.stash_count()),
+                    SemanticTone::Dim,
+                    4,
+                ));
+            }
+            if let Some(g) = &active_goal {
+                s_footer_left.push(FooterSegment::new(
+                    format!("goal:{}", truncate_to_width(g, 18)),
+                    SemanticTone::Accent,
+                    3,
+                ));
+            }
+            let s_footer_right = vec![
+                FooterSegment::new(
+                    "Enter steer · Alt+Enter queue · Shift+Enter newline · Esc cancel",
+                    SemanticTone::Dim,
+                    2,
+                ),
+                FooterSegment::new(
+                    format!("Ctrl+O inspect · Alt+O:{}", detail_level.label()),
+                    SemanticTone::Dim,
+                    1,
+                ),
+            ];
+            let s_placeholder =
+                "Type to steer live · / commands · @ files · $ skills · Alt+Enter queue";
+            let s_frame = build_composer_dock_frame_rich(
+                w,
+                term_rows,
+                &theme,
+                &wrapped,
+                cv_row,
+                cv_col,
+                composer.is_empty(),
+                s_placeholder,
+                ghost.as_deref(),
+                &popup_lines,
+                &stream_banners,
+                &s_footer_left,
+                &s_footer_right,
+            );
+            dock.paint(&mut stdout, &s_frame)?;
+
+            if !event::poll(Duration::from_millis(30))? {
+                continue;
+            }
+            let first_ev = event::read()?;
+            let mut batch = vec![first_ev];
+            while batch.len() < 256 && event::poll(Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
+
+            if let Some(pasted) = extract_burst_paste(&batch) {
+                composer.handle_paste(&pasted);
+                popup.update(
+                    composer.text(),
+                    composer.cursor_char(),
+                    &slash_commands,
+                    &tool_tuples,
+                    &vfs_schemes,
+                    &workspace_files,
+                );
+                continue;
+            }
+
+            for ev in batch {
+                match ev {
                     Event::Key(k)
                         if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                     {
                         match (k.code, k.modifiers) {
                             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
-                                detail_level = detail_level.next();
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &format!(
-                                        "  {} Detail view: {} (live)",
-                                        theme.accent("·"),
-                                        detail_level.label()
-                                    ),
-                                )?;
-                                if detail_level != DetailLevel::Compact && !thinking_buf.is_empty()
-                                {
-                                    let max_l = if detail_level == DetailLevel::Expanded {
-                                        24
-                                    } else {
-                                        6
-                                    };
-                                    dock.commit_above(
-                                        &mut stdout,
-                                        &render_thinking_block(&theme, &thinking_buf, max_l, w),
+                                if output_ledger.is_empty() {
+                                    toast = Some((
+                                        format!(
+                                            "No tool outputs or traces to inspect yet · Detail view: {} (Alt+O)",
+                                            detail_level.label()
+                                        ),
+                                        Instant::now() + Duration::from_secs(3),
+                                    ));
+                                } else {
+                                    let mut deferred_events = Vec::new();
+                                    run_output_inspector_overlay(
+                                        &mut InspectorOverlayIo {
+                                            writer: &mut stdout,
+                                            dock: &mut dock,
+                                            theme: &theme,
+                                            detail_level: &mut detail_level,
+                                            term_stop: &term_stop,
+                                        },
+                                        &output_ledger,
+                                        &mut inspector,
+                                        Some(&mut ev_rx),
+                                        &mut deferred_events,
                                     )?;
+                                    let (fw, _) = terminal_size_clamped();
+                                    for dev in deferred_events {
+                                        process_stream_event(
+                                            dev,
+                                            &mut stream_state,
+                                            &mut StreamRenderCtx {
+                                                stdout: &mut stdout,
+                                                dock: &mut dock,
+                                                theme: &theme,
+                                                detail_level,
+                                                width: fw,
+                                                output_ledger: &mut output_ledger,
+                                                last_diff_text: &mut last_diff_text,
+                                            },
+                                        )?;
+                                    }
                                 }
                             }
-                            (KeyCode::Esc, _) if !mid_composer.is_empty() => {
-                                mid_composer.clear();
+                            (KeyCode::Char('o'), KeyModifiers::ALT) => {
+                                detail_level = detail_level.next();
+                                toast = Some((
+                                    format!(
+                                        "Detail view: {} (Alt+O to cycle)",
+                                        detail_level.label()
+                                    ),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
                             }
-                            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                                if !cancel_requested {
-                                    // Stage 1: cooperative cancel (never freezes UI!)
+                            (KeyCode::BackTab, _) => {
+                                let mut p = app.current_provider();
+                                let next = cycle_effort_level(&p.reasoning_effort);
+                                p.reasoning_effort = if next == "off" {
+                                    String::new()
+                                } else {
+                                    next.to_string()
+                                };
+                                app.set_active_provider(p.clone());
+                                let _ = persist_provider_config(&p);
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                                toast = Some((
+                                    format!("Reasoning effort: {next} (Shift+Tab to cycle)"),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                                if let Some(stashed) = composer.toggle_stash() {
+                                    popup.close();
+                                    toast = Some((
+                                        if stashed {
+                                            format!(
+                                                "Draft stashed ({} in stash · Ctrl+S to pop)",
+                                                composer.stash_count()
+                                            )
+                                        } else {
+                                            "Restored stashed draft".into()
+                                        },
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+                            }
+                            (KeyCode::Char('z'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('_'), KeyModifiers::CONTROL) => {
+                                if composer.undo() {
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
+                                if composer.yank() {
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            // 3-stage Esc cascade: dismiss popup -> clear draft -> cancel turn
+                            (KeyCode::Esc, _) => {
+                                if popup.is_open() {
+                                    popup.dismiss(composer.text());
+                                } else if !composer.is_empty() {
+                                    composer.clear();
+                                } else if !cancel_requested {
                                     let _ = abort_tx.send(true);
                                     cancel_requested = true;
                                     cancelled = true;
                                 } else {
-                                    // Stage 2: force-abort stalled subprocess immediately!
                                     handle.abort();
                                     cancelled = true;
-                                    break handle.await;
+                                    break 'stream_loop handle.await;
                                 }
                             }
-                            (KeyCode::Enter, m)
-                                if (m.contains(KeyModifiers::ALT)
-                                    || m.contains(KeyModifiers::SHIFT))
-                                    && !mid_composer.text().trim().is_empty() =>
-                            {
-                                let msg = mid_composer.text().trim().to_string();
-                                mid_composer.clear();
-                                if let Ok(mut q) = live_follow.lock() {
-                                    q.push_back(msg.clone());
+                            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                if !cancel_requested {
+                                    let _ = abort_tx.send(true);
+                                    cancel_requested = true;
+                                    cancelled = true;
+                                } else {
+                                    handle.abort();
+                                    cancelled = true;
+                                    break 'stream_loop handle.await;
                                 }
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &format!(
-                                        "  {} {}",
-                                        theme.accent("↪ queued:"),
-                                        theme.muted(&truncate_to_width(&msg, w.saturating_sub(14)))
-                                    ),
-                                )?;
                             }
-                            (KeyCode::Char('j'), KeyModifiers::CONTROL)
-                                if !mid_composer.text().trim().is_empty() =>
-                            {
-                                let msg = mid_composer.text().trim().to_string();
-                                mid_composer.clear();
-                                if let Ok(mut q) = live_follow.lock() {
-                                    q.push_back(msg.clone());
+                            (KeyCode::PageUp, _) if popup.is_open() => popup.page_up(),
+                            (KeyCode::PageDown, _) if popup.is_open() => popup.page_down(),
+                            (KeyCode::Up, KeyModifiers::NONE) => {
+                                if popup.is_open() {
+                                    popup.move_up();
+                                } else {
+                                    composer.move_up_visual_or_history(text_w);
                                 }
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &format!(
-                                        "  {} {}",
-                                        theme.accent("↪ queued:"),
-                                        theme.muted(&truncate_to_width(&msg, w.saturating_sub(14)))
-                                    ),
-                                )?;
                             }
-                            (KeyCode::Enter, KeyModifiers::NONE)
-                                if !mid_composer.text().trim().is_empty() =>
-                            {
-                                let msg = mid_composer.text().trim().to_string();
-                                mid_composer.clear();
-                                if let Ok(mut q) = live_steer.lock() {
-                                    q.push_back(msg.clone());
+                            (KeyCode::Down, KeyModifiers::NONE) => {
+                                if popup.is_open() {
+                                    popup.move_down();
+                                } else {
+                                    composer.move_down_visual_or_history(text_w);
                                 }
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &format!(
-                                        "  {} {}",
-                                        theme.warn("↪ steer:"),
-                                        theme.muted(&truncate_to_width(&msg, w.saturating_sub(14)))
-                                    ),
-                                )?;
                             }
-                            (KeyCode::Left, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
-                                mid_composer.move_left();
+                            (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() {
+                                    popup.move_up();
+                                } else {
+                                    composer.history_prev();
+                                }
                             }
-                            (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                                mid_composer.move_right();
+                            (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                                if popup.is_open() {
+                                    popup.move_down();
+                                } else {
+                                    composer.history_next();
+                                }
+                            }
+                            (KeyCode::Tab, _) => {
+                                if popup.is_open()
+                                    && let Some(cand) = popup.selected_item().cloned()
+                                {
+                                    apply_completion(
+                                        &mut composer,
+                                        &popup.trigger,
+                                        &cand.insert_text,
+                                    );
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
+                            }
+                            // Shift+Enter and Ctrl+J ALWAYS insert newline during streaming!
+                            (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => {
+                                popup.close();
+                                composer.insert_newline();
+                            }
+                            (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                                popup.close();
+                                composer.insert_newline();
+                            }
+                            // Alt+Enter queues a follow-up (or routes slash commands cleanly)
+                            (KeyCode::Enter, m) if m.contains(KeyModifiers::ALT) => {
+                                let draft_trimmed = composer.text().trim().to_string();
+                                if !draft_trimmed.is_empty() {
+                                    if is_slash_command_input(&draft_trimmed) {
+                                        let mut sctx = StreamingSlashCtx {
+                                            app: &app,
+                                            stdout: &mut stdout,
+                                            dock: &mut dock,
+                                            theme: &mut theme,
+                                            chrome: &mut chrome,
+                                            active_goal: &mut active_goal,
+                                            output_ledger: &mut output_ledger,
+                                            last_assistant_response: &last_assistant_response,
+                                            last_diff_text: &mut last_diff_text,
+                                            slash_commands: &slash_commands,
+                                            tool_specs_len: tool_specs.len(),
+                                            guard_ids: &guard_ids,
+                                            vfs_schemes: &vfs_schemes,
+                                            active_leader_key: &active_leader_key,
+                                            keybinds: &keybinds,
+                                            newline_hint,
+                                            width: w,
+                                        };
+                                        if matches!(
+                                            route_streaming_slash_cmd(
+                                                &draft_trimmed,
+                                                &mut composer,
+                                                &mut popup,
+                                                &mut pending_post_turn_cmd,
+                                                &mut toast,
+                                                &mut sctx,
+                                            )
+                                            .await?,
+                                            StreamingSlashOutcome::AbortTurn
+                                        ) {
+                                            let _ = abort_tx.send(true);
+                                            cancel_requested = true;
+                                            cancelled = true;
+                                        }
+                                    } else if draft_trimmed == "/" {
+                                        toast = Some((
+                                            "Type a command after / (or /help)".into(),
+                                            Instant::now() + Duration::from_secs(2),
+                                        ));
+                                    } else {
+                                        popup.close();
+                                        let raw = composer.submit();
+                                        let msg = raw.trim();
+                                        if !msg.is_empty() {
+                                            let (expanded, attached_files) =
+                                                app.expand_prompt_mentions_with_meta(msg).await;
+                                            commit_user_prompt_card(
+                                                &mut UserCardCtx {
+                                                    stdout: &mut stdout,
+                                                    dock: &mut dock,
+                                                    theme: &theme,
+                                                    output_ledger: &mut output_ledger,
+                                                    user_turn_count: &mut user_turn_count,
+                                                },
+                                                msg,
+                                                w,
+                                                Some("queued"),
+                                            )?;
+                                            for (path, lines_n) in &attached_files {
+                                                dock.commit_above(
+                                                    &mut stdout,
+                                                    &format!(
+                                                        "  {} {}",
+                                                        theme.accent("📎"),
+                                                        theme.muted(&format!(
+                                                            "attached {path} ({lines_n} lines)"
+                                                        ))
+                                                    ),
+                                                )?;
+                                            }
+                                            if let Ok(mut q) = live_follow.lock() {
+                                                q.push_back(expanded);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Unmodified Enter: accept popup / route slash command / steer live
+                            (KeyCode::Enter, KeyModifiers::NONE) => {
+                                let mut submit_now = false;
+                                if popup.is_open()
+                                    && let Some(cand) = popup.selected_item().cloned()
+                                {
+                                    if popup.exact_query_matches_selected() {
+                                        popup.close();
+                                        submit_now = true;
+                                    } else {
+                                        let is_slash_trigger = matches!(
+                                            popup.trigger,
+                                            Some(CompletionTrigger::SlashCommand { .. })
+                                                | Some(CompletionTrigger::SlashArg { .. })
+                                        );
+                                        apply_completion(
+                                            &mut composer,
+                                            &popup.trigger,
+                                            &cand.insert_text,
+                                        );
+                                        if is_slash_trigger && cand.execute_immediately {
+                                            popup.close();
+                                            submit_now = true;
+                                        } else {
+                                            popup.update(
+                                                composer.text(),
+                                                composer.cursor_char(),
+                                                &slash_commands,
+                                                &tool_tuples,
+                                                &vfs_schemes,
+                                                &workspace_files,
+                                            );
+                                        }
+                                    }
+                                } else if composer.has_backslash_before_cursor() {
+                                    composer.backspace();
+                                    composer.insert_newline();
+                                } else if !composer.text().trim().is_empty() {
+                                    submit_now = true;
+                                }
+
+                                if submit_now {
+                                    let draft_trimmed = composer.text().trim().to_string();
+                                    if is_slash_command_input(&draft_trimmed) {
+                                        let mut sctx = StreamingSlashCtx {
+                                            app: &app,
+                                            stdout: &mut stdout,
+                                            dock: &mut dock,
+                                            theme: &mut theme,
+                                            chrome: &mut chrome,
+                                            active_goal: &mut active_goal,
+                                            output_ledger: &mut output_ledger,
+                                            last_assistant_response: &last_assistant_response,
+                                            last_diff_text: &mut last_diff_text,
+                                            slash_commands: &slash_commands,
+                                            tool_specs_len: tool_specs.len(),
+                                            guard_ids: &guard_ids,
+                                            vfs_schemes: &vfs_schemes,
+                                            active_leader_key: &active_leader_key,
+                                            keybinds: &keybinds,
+                                            newline_hint,
+                                            width: w,
+                                        };
+                                        if matches!(
+                                            route_streaming_slash_cmd(
+                                                &draft_trimmed,
+                                                &mut composer,
+                                                &mut popup,
+                                                &mut pending_post_turn_cmd,
+                                                &mut toast,
+                                                &mut sctx,
+                                            )
+                                            .await?,
+                                            StreamingSlashOutcome::AbortTurn
+                                        ) {
+                                            let _ = abort_tx.send(true);
+                                            cancel_requested = true;
+                                            cancelled = true;
+                                        }
+                                    } else if draft_trimmed == "/" {
+                                        toast = Some((
+                                            "Type a command after / (or /help)".into(),
+                                            Instant::now() + Duration::from_secs(2),
+                                        ));
+                                    } else if !draft_trimmed.is_empty() {
+                                        popup.close();
+                                        let raw = composer.submit();
+                                        let msg = raw.trim();
+                                        if !msg.is_empty() {
+                                            let (expanded, attached_files) =
+                                                app.expand_prompt_mentions_with_meta(msg).await;
+                                            commit_user_prompt_card(
+                                                &mut UserCardCtx {
+                                                    stdout: &mut stdout,
+                                                    dock: &mut dock,
+                                                    theme: &theme,
+                                                    output_ledger: &mut output_ledger,
+                                                    user_turn_count: &mut user_turn_count,
+                                                },
+                                                msg,
+                                                w,
+                                                Some("steered"),
+                                            )?;
+                                            for (path, lines_n) in &attached_files {
+                                                dock.commit_above(
+                                                    &mut stdout,
+                                                    &format!(
+                                                        "  {} {}",
+                                                        theme.accent("📎"),
+                                                        theme.muted(&format!(
+                                                            "attached {path} ({lines_n} lines)"
+                                                        ))
+                                                    ),
+                                                )?;
+                                            }
+                                            if let Ok(mut q) = live_steer.lock() {
+                                                q.push_back(expanded);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (KeyCode::Backspace, KeyModifiers::ALT)
+                            | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                                composer.delete_word_backward();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Backspace, _) => {
+                                composer.backspace();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Delete, _) => {
+                                composer.delete_forward();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Left, KeyModifiers::ALT)
+                            | (KeyCode::Left, KeyModifiers::CONTROL)
+                            | (KeyCode::Char('b'), KeyModifiers::ALT) => {
+                                composer.move_word_left();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Right, KeyModifiers::ALT)
+                            | (KeyCode::Right, KeyModifiers::CONTROL)
+                            | (KeyCode::Char('f'), KeyModifiers::ALT) => {
+                                composer.move_word_right();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Left, _) => {
+                                composer.move_left();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
+                            }
+                            (KeyCode::Right, _) => {
+                                composer.move_right();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
                             }
                             (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
-                                mid_composer.move_home();
+                                if popup.is_open() && k.code == KeyCode::Home {
+                                    popup.move_home();
+                                } else {
+                                    composer.move_line_start();
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
                             }
                             (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-                                mid_composer.move_end();
+                                if popup.is_open() && k.code == KeyCode::End {
+                                    popup.move_end();
+                                } else {
+                                    composer.move_line_end();
+                                    popup.update(
+                                        composer.text(),
+                                        composer.cursor_char(),
+                                        &slash_commands,
+                                        &tool_tuples,
+                                        &vfs_schemes,
+                                        &workspace_files,
+                                    );
+                                }
                             }
-                            (KeyCode::Backspace, _) => mid_composer.backspace(),
-                            (KeyCode::Delete, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                                mid_composer.delete_forward();
+                            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                                composer.kill_to_line_start();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
                             }
-                            (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                                mid_composer.delete_word_backward();
-                            }
-                            (KeyCode::Char('u'), KeyModifiers::CONTROL) => mid_composer.clear(),
                             (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
-                                mid_composer.kill_to_end();
+                                composer.kill_to_line_end();
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
                             }
                             (KeyCode::Char(c), m)
                                 if !m.contains(KeyModifiers::CONTROL)
                                     && !m.contains(KeyModifiers::ALT) =>
                             {
-                                mid_composer.insert_char(c);
+                                if c == '@' && last_file_scan.elapsed() > Duration::from_secs(10) {
+                                    workspace_files =
+                                        scan_workspace_files_for_completion(&app.workspace, 1200);
+                                    last_file_scan = Instant::now();
+                                }
+                                composer.insert_char(c);
+                                popup.update(
+                                    composer.text(),
+                                    composer.cursor_char(),
+                                    &slash_commands,
+                                    &tool_tuples,
+                                    &vfs_schemes,
+                                    &workspace_files,
+                                );
                             }
                             _ => {}
                         }
                     }
                     Event::Paste(raw) => {
-                        let clean = sanitize_paste_text(&raw)
-                            .lines()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        mid_composer.insert_str(&clean);
+                        composer.handle_paste(&raw);
+                        popup.update(
+                            composer.text(),
+                            composer.cursor_char(),
+                            &slash_commands,
+                            &tool_tuples,
+                            &vfs_schemes,
+                            &workspace_files,
+                        );
                     }
                     Event::Resize(nw, _) => dock.handle_resize(nw as usize),
                     _ => {}
                 }
             }
         };
-        // Preserve any unsent text typed in mid_composer into the main composer so zero keystrokes are lost!
-        if !mid_composer.is_empty() && composer.is_empty() {
-            composer.set_text(mid_composer.text());
+
+        // Final drain of any trailing StreamEvents (e.g. post-turn AutoRefine cards)
+        let (w, _) = terminal_size_clamped();
+        while let Ok(ev) = ev_rx.try_recv() {
+            process_stream_event(
+                ev,
+                &mut stream_state,
+                &mut StreamRenderCtx {
+                    stdout: &mut stdout,
+                    dock: &mut dock,
+                    theme: &theme,
+                    detail_level,
+                    width: w,
+                    output_ledger: &mut output_ledger,
+                    last_diff_text: &mut last_diff_text,
+                },
+            )?;
         }
 
-        // Save thinking trace for Ctrl+O inspection & emit excerpt in Details/Expanded mode
-        let (w, _) = terminal_size_clamped();
-        if !thinking_buf.is_empty() {
-            last_thinking_trace = thinking_buf.clone();
+        // Keep any in-progress draft popup seamlessly alive when returning to idle mode!
+        if !composer.is_empty() {
+            popup.update(
+                composer.text(),
+                composer.cursor_char(),
+                &slash_commands,
+                &tool_tuples,
+                &vfs_schemes,
+                &workspace_files,
+            );
+        }
+
+        // Save thinking trace into Ctrl+O ledger & emit excerpt in Details/Expanded mode
+        if !stream_state.thinking_buf.is_empty() {
+            let t_lines = stream_state.thinking_buf.lines().count();
+            output_ledger.push(
+                InspectableKind::Thinking,
+                "Thinking trace",
+                format!("{t_lines} lines"),
+                format!("{} chars", stream_state.thinking_buf.chars().count()),
+                stream_state.thinking_buf.clone(),
+                current_hhmm(),
+            );
             if !cancelled && detail_level != DetailLevel::Compact {
                 let max_l = if detail_level == DetailLevel::Expanded {
                     24
@@ -3363,20 +5745,22 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 };
                 dock.commit_above(
                     &mut stdout,
-                    &render_thinking_block(&theme, &thinking_buf, max_l, w),
+                    &render_thinking_block(&theme, &stream_state.thinking_buf, max_l, w),
                 )?;
             }
         }
 
         // Drain any remaining buffered stream block/line (e.g. final table row without trailing newline)
         if !cancelled {
-            if !live_line_buf.trim().is_empty() {
-                block_buf.push_str(&std::mem::take(&mut live_line_buf));
+            if !stream_state.live_line_buf.trim().is_empty() {
+                stream_state
+                    .block_buf
+                    .push_str(&std::mem::take(&mut stream_state.live_line_buf));
             }
-            if !block_buf.trim().is_empty() {
-                let rem = std::mem::take(&mut block_buf);
+            if !stream_state.block_buf.trim().is_empty() {
+                let rem = std::mem::take(&mut stream_state.block_buf);
                 dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
-                committed_any_stream_lines = true;
+                stream_state.committed_any_stream_lines = true;
             }
         }
         dock.clear(&mut stdout)?;
@@ -3412,26 +5796,62 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
 
                 // Show any tool cards/diffs that didn't already commit live
                 for tr in &out.tool_results {
-                    if committed_tool_cards == 0 {
-                        let summary =
-                            tr.error
-                                .as_deref()
-                                .unwrap_or(if tr.ok { "ok" } else { "error" });
-                        let card = render_tool_card(
+                    let diff_opt = tr
+                        .output
+                        .get("diff")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    if let Some(ref d) = diff_opt {
+                        last_diff_text = d.clone();
+                    }
+                    if stream_state.committed_tool_cards == 0 {
+                        let pretty_out =
+                            serde_json::to_string_pretty(&tr.output).unwrap_or_default();
+                        let output_body = tr.error.as_deref().unwrap_or(&pretty_out);
+                        let line_count = output_body.lines().count();
+                        let ledger_body = match &diff_opt {
+                            Some(d) if !d.trim().is_empty() => {
+                                format!("{d}\n\n── tool output ──\n{output_body}")
+                            }
+                            _ => output_body.to_string(),
+                        };
+                        output_ledger.push(
+                            InspectableKind::Tool,
+                            tr.name.clone(),
+                            String::new(),
+                            format!(
+                                "{} · {}ms · {line_count} lines",
+                                if tr.ok { "ok" } else { "failed" },
+                                tr.elapsed_ms
+                            ),
+                            ledger_body,
+                            current_hhmm(),
+                        );
+                        let mut card = render_tool_card_compressed(
                             &theme,
-                            &tr.name,
-                            tr.ok,
-                            tr.blocked_by.as_deref(),
-                            tr.elapsed_ms,
-                            summary,
+                            &ToolCardData {
+                                name: &tr.name,
+                                ok: tr.ok,
+                                elapsed_ms: tr.elapsed_ms,
+                                args_preview: None,
+                                output_text: Some(output_body),
+                                total_lines: line_count,
+                                diff: diff_opt.as_deref(),
+                                detail: detail_level,
+                            },
                             w,
                         );
+                        if let Some(guard) = tr.blocked_by.as_deref() {
+                            card.push_str(&format!(
+                                "  {} Guard blocked: {}\n",
+                                theme.warn("⊘"),
+                                theme.warn(guard)
+                            ));
+                        }
                         dock.commit_above(&mut stdout, &card)?;
-                    }
-                    if committed_inline_diffs == 0
-                        && let Some(diff) = tr.output.get("diff").and_then(Value::as_str)
+                    } else if stream_state.committed_inline_diffs == 0
+                        && let Some(ref diff) = diff_opt
                     {
-                        last_diff_text = diff.to_string();
                         let p = tr
                             .output
                             .get("path")
@@ -3440,7 +5860,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         dock.commit_above(&mut stdout, &render_unified_diff(&theme, p, diff, w))?;
                     }
                 }
-                if !committed_any_stream_lines && !out.final_response.trim().is_empty() {
+                if !stream_state.committed_any_stream_lines && !out.final_response.trim().is_empty()
+                {
                     let rendered = render_markdown(&theme, &out.final_response, w);
                     dock.commit_above(&mut stdout, &rendered)?;
                 }
@@ -4136,10 +6557,67 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             )?;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/refine") {
-            let trimmed = rest.trim();
+        if line == "/auto-refine" || line.starts_with("/auto-refine ") {
+            let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
+            write_auto_refine_outcome(writer, apply_auto_refine_command(&app, args))?;
+            continue;
+        }
+        if line == "/refine" || line.starts_with("/refine ") {
+            let trimmed = line.strip_prefix("/refine").unwrap_or("").trim();
+            if trimmed.eq_ignore_ascii_case("auto on") {
+                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "on"))?;
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ascii_ci(trimmed, "auto on ") {
+                write_auto_refine_outcome(
+                    writer,
+                    apply_auto_refine_command(&app, &format!("on {}", rest.trim())),
+                )?;
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("auto off") {
+                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "off"))?;
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("status") || trimmed.eq_ignore_ascii_case("auto status")
+            {
+                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "status"))?;
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("list") {
+                match app.services.continual.read() {
+                    Ok(c) => {
+                        let revs = c.list_revisions();
+                        writeln!(writer, "{}", serde_json::to_string_pretty(&revs)?)?;
+                    }
+                    Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                }
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("rollback") {
+                writeln!(writer, "Usage: /refine rollback <revision_id>")?;
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ascii_ci(trimmed, "rollback ") {
+                let rev_id = rest.trim();
+                if rev_id.is_empty() {
+                    writeln!(writer, "Usage: /refine rollback <revision_id>")?;
+                    continue;
+                }
+                match app.services.continual.write() {
+                    Ok(mut c) => match c.rollback(rev_id) {
+                        Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
+                        Err(e) => writeln!(writer, "Rollback error: {e}")?,
+                    },
+                    Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                }
+                continue;
+            }
             let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
-                writeln!(writer, "Usage: /refine <key> <value>")?;
+                writeln!(
+                    writer,
+                    "Usage: /refine <key> <value> | auto on | auto off | status | list | rollback <rev_id>"
+                )?;
                 continue;
             };
             match app.services.continual.write() {

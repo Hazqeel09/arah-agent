@@ -7,10 +7,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
 use uuid::Uuid;
 
 use arah_types::{ArahError, Result};
@@ -45,6 +48,253 @@ pub struct HarnessRevision {
     pub after: Option<String>,
     pub verifier_note: String,
     pub rolled_back: bool,
+}
+
+/// Telemetry & inspector payload emitted during dual verifier-gated auto-refine passes
+/// and continual harness memory distillation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRefineEvent {
+    pub phase: String,
+    pub pass: usize,
+    pub max_passes: usize,
+    pub verifier_passed: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+/// Cooldown, turn-interval, branch-version, and SHA-256 content deduplication tracker
+/// preventing redundant automatic continual harness distillations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRefineTriggerState {
+    pub last_distill_ms: u64,
+    pub settled_turns: usize,
+    pub branch_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_distilled_digest: Option<String>,
+}
+
+impl AutoRefineTriggerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes a deterministic lowercase SHA-256 hex digest for deduplicating distilled lessons.
+    pub fn content_digest(content: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(content.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Returns `true` when `content_digest` matches the most recently distilled revision.
+    pub fn is_duplicate_digest(&self, content_digest: &str) -> bool {
+        self.last_distilled_digest.as_deref() == Some(content_digest)
+    }
+
+    /// Returns `true` if distillation is allowed at `now_ms` under `cooldown_ms`,
+    /// or unconditionally when a non-empty `force_reason` is supplied.
+    pub fn should_distill_now(
+        &self,
+        now_ms: u64,
+        cooldown_ms: u64,
+        force_reason: Option<&str>,
+    ) -> bool {
+        if force_reason.is_some_and(|r| !r.trim().is_empty()) {
+            return true;
+        }
+        if self.last_distill_ms == 0 && self.last_distilled_digest.is_none() {
+            return true;
+        }
+        now_ms.saturating_sub(self.last_distill_ms) >= cooldown_ms
+    }
+
+    /// Records a completed distillation timestamp and content digest.
+    pub fn mark_distilled(&mut self, now_ms: u64, content_digest: impl Into<String>) {
+        self.last_distill_ms = now_ms;
+        self.last_distilled_digest = Some(content_digest.into());
+    }
+
+    /// Increments the logical session branch version (clearing the last digest cache so
+    /// post-branch lessons are evaluated freshly).
+    pub fn bump_branch_version(&mut self) -> u64 {
+        self.branch_version = self.branch_version.saturating_add(1);
+        self.last_distilled_digest = None;
+        self.branch_version
+    }
+
+    /// Increments the settled-turn counter and returns `true` every `interval` settled turns.
+    pub fn record_settled_turn(&mut self, interval: usize) -> bool {
+        self.settled_turns = self.settled_turns.saturating_add(1);
+        let eff = interval.max(1);
+        self.settled_turns.is_multiple_of(eff)
+    }
+}
+
+fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn is_ignored_worktree_path(rel: &str) -> bool {
+    let cleaned = rel.trim().trim_matches('"');
+    cleaned
+        .split(['/', '\\'])
+        .any(|seg| seg == ".arah-agent" || seg == "target")
+}
+
+/// Captures a read-only, zero-side-effect SHA-256 fingerprint of a git worktree
+/// (`status --porcelain=v1` + `diff --no-ext-diff` + staged diff + up to 64 untracked files),
+/// ignoring `.arah-agent/` and `target/`. Returns `None` if `workspace` is not inside a git
+/// repository or if `git` is unavailable.
+pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
+    const MAX_UNTRACKED_FILES: usize = 64;
+    const MAX_UNTRACKED_CONTENT_BYTES: u64 = 64 * 1024;
+
+    let resolved = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let git_root = find_git_root(&resolved)?;
+
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(&resolved)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "-c",
+            "core.quotepath=false",
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude).arah-agent",
+            ":(exclude)target",
+        ])
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(&resolved)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "--no-optional-locks",
+            "diff",
+            "--no-ext-diff",
+            "--",
+            ".",
+            ":(exclude).arah-agent",
+            ":(exclude)target",
+        ])
+        .output()
+        .ok()?;
+    if !diff_out.status.success() {
+        return None;
+    }
+
+    let cached_diff_out = Command::new("git")
+        .arg("-C")
+        .arg(&resolved)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "--no-optional-locks",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--",
+            ".",
+            ":(exclude).arah-agent",
+            ":(exclude)target",
+        ])
+        .output()
+        .ok();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"status:\n");
+
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut untracked: Vec<String> = Vec::new();
+    for line in status_text.lines() {
+        if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
+            continue;
+        }
+        let xy = &line[..2];
+        let path_part = &line[3..];
+        if path_part.split(" -> ").any(is_ignored_worktree_path) {
+            continue;
+        }
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+        if xy == "??" {
+            let clean = path_part.trim().trim_matches('"').to_string();
+            if !clean.is_empty() {
+                untracked.push(clean);
+            }
+        }
+    }
+
+    untracked.sort();
+    hasher.update(b"\0untracked:\n");
+    for rel in untracked.into_iter().take(MAX_UNTRACKED_FILES) {
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+        {
+            continue;
+        }
+        let abs = git_root.join(rel_path);
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(meta) = fs::symlink_metadata(&abs) {
+            hasher.update(meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                hasher.update(dur.as_secs().to_le_bytes());
+                hasher.update(dur.subsec_nanos().to_le_bytes());
+            }
+            if meta.is_file()
+                && meta.len() <= MAX_UNTRACKED_CONTENT_BYTES
+                && let Ok(bytes) = fs::read(&abs)
+            {
+                hasher.update(b"\0body:");
+                hasher.update(&bytes);
+            }
+        }
+        hasher.update(b"\n");
+    }
+
+    hasher.update(b"\0diff:\n");
+    hasher.update(&diff_out.stdout);
+    if let Some(cached) = cached_diff_out
+        && cached.status.success()
+    {
+        hasher.update(b"\0cached_diff:\n");
+        hasher.update(&cached.stdout);
+    }
+
+    Some(hex::encode(hasher.finalize()))
 }
 
 #[derive(Debug)]
@@ -259,6 +509,78 @@ impl ContinualHarness {
 
     pub fn revisions(&self) -> &[HarnessRevision] {
         &self.revisions
+    }
+
+    /// Returns all persisted revisions in chronological order for `/refine list` and inspectors.
+    pub fn list_revisions(&self) -> Vec<&HarnessRevision> {
+        self.revisions.iter().collect()
+    }
+
+    /// Returns the most recently persisted revision, if any.
+    pub fn latest_revision(&self) -> Option<&HarnessRevision> {
+        self.revisions.last()
+    }
+
+    /// Renders a unified textual diff for a revision (used by `/refine list` and `Ctrl+O`).
+    pub fn render_revision_diff(rev: &HarnessRevision) -> String {
+        let mut before = rev.before.clone().unwrap_or_default();
+        let mut after = rev.after.clone().unwrap_or_default();
+        if !before.is_empty() && !before.ends_with('\n') {
+            before.push('\n');
+        }
+        if !after.is_empty() && !after.ends_with('\n') {
+            after.push('\n');
+        }
+        let body = TextDiff::from_lines(&before, &after)
+            .unified_diff()
+            .header(&format!("a/{}", rev.key), &format!("b/{}", rev.key))
+            .to_string();
+        let kind_label = match rev.kind {
+            EntryKind::Prompt => "prompt",
+            EntryKind::Memory => "memory",
+            EntryKind::Skill => "skill",
+            EntryKind::Subagent => "subagent",
+        };
+        let scope_label = match rev.scope {
+            EntryScope::Local => "local",
+            EntryScope::Global => "global",
+        };
+        let action = if rev.rolled_back {
+            "rollback"
+        } else {
+            "refine"
+        };
+        let header = format!(
+            "[{action}] {} ({kind_label}/{scope_label}) key={} note={}",
+            rev.revision_id, rev.key, rev.verifier_note
+        );
+        if body.trim().is_empty() {
+            format!("{header}\n(no textual diff)")
+        } else {
+            format!("{header}\n{body}")
+        }
+    }
+
+    /// Deduplicates `value` against the active entry for `key`, returning `Ok(None)` when an
+    /// identical value is already stored so automatic distillation never spams no-op revisions.
+    pub fn distill_verified_lesson(
+        &mut self,
+        key: &str,
+        value: &str,
+        kind: EntryKind,
+        scope: EntryScope,
+        verifier_note: &str,
+    ) -> Result<Option<HarnessRevision>> {
+        let trimmed_key = key.trim();
+        let trimmed_val = value.trim();
+        if trimmed_key.is_empty() || trimmed_val.is_empty() {
+            return Ok(None);
+        }
+        if self.entries.get(trimmed_key).map(String::as_str) == Some(trimmed_val) {
+            return Ok(None);
+        }
+        let rev = self.refine_typed(trimmed_key, trimmed_val, kind, scope, true, verifier_note)?;
+        Ok(Some(rev))
     }
 
     /// Renders a compact IDF-ranked `[harness-digest]` block tailored to `query`

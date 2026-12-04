@@ -70,6 +70,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
           <span class="thread-sub mono" id="active-thread-id"></span>
         </div>
         <div class="canvas-controls">
+          <button id="toggle-outputs-btn" class="btn sm" type="button" aria-pressed="false" title="Toggle all tool and verifier outputs (Ctrl+O)">Expand outputs (Ctrl+O)</button>
           <button id="refresh-all-btn" class="btn sm" type="button">Sync</button>
         </div>
       </div>
@@ -167,6 +168,9 @@ pub const WEB_CONSOLE_CSS: &str = r###":root {
   --code-bg: oklch(0.11 0.008 250);
   --ins-bg: oklch(0.20 0.05 155);
   --del-bg: oklch(0.21 0.06 18);
+  --user-bg: oklch(0.19 0.018 242);
+  --user-border: oklch(0.76 0.09 235 / 0.34);
+  --user-badge-bg: oklch(0.25 0.032 240);
   --radius: 8px;
   --text-xs: 11px;
   --text-sm: 12px;
@@ -194,6 +198,9 @@ pub const WEB_CONSOLE_CSS: &str = r###":root {
   --code-bg: oklch(0.954 0.006 245);
   --ins-bg: oklch(0.93 0.04 155);
   --del-bg: oklch(0.93 0.04 20);
+  --user-bg: oklch(0.945 0.016 242);
+  --user-border: oklch(0.45 0.11 245 / 0.32);
+  --user-badge-bg: oklch(0.89 0.028 242);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -470,6 +477,12 @@ kbd {
   text-overflow: ellipsis;
 }
 .thread-sub { font-size: var(--text-xs); color: var(--dim); }
+.canvas-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 
 .timeline-wrap {
   flex: 1 1 auto;
@@ -529,8 +542,13 @@ kbd {
   background: var(--surface);
 }
 .msg.user {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
+  background: var(--user-bg);
+  border: 1px solid var(--user-border);
+  padding: 11px 14px;
+}
+.msg.user .msg-body {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .msg.tool {
   background: var(--code-bg);
@@ -542,11 +560,59 @@ kbd {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   font-size: var(--text-xs);
   color: var(--dim);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+.msg-head-left, .msg-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.msg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+.msg.user .msg-badge.you {
+  background: var(--user-badge-bg);
+  border-color: var(--user-border);
+  color: var(--accent);
+}
+.msg-badge.steered {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: transparent;
+}
+.msg-badge.queued {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: transparent;
+}
+.msg-badge.pending {
+  color: var(--muted);
+  border-color: var(--border-strong);
+  background: transparent;
+}
+.msg-ts {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--dim);
+  text-transform: none;
+  letter-spacing: 0;
 }
 .msg-body {
   word-break: break-word;
@@ -621,18 +687,34 @@ kbd {
   padding: 5px 9px;
   font-size: var(--text-sm);
 }
+.tool-details.auto-refine-details {
+  border-color: var(--user-border);
+  background: var(--surface);
+}
 .tool-details summary {
   cursor: pointer;
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--muted);
 }
+.tool-details summary .t-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-details summary .t-meta {
+  flex-shrink: 0;
+  color: var(--dim);
+}
 .tool-details .t-ok { color: var(--ok); }
 .tool-details .t-err { color: var(--err); }
 .tool-details .t-run { color: var(--accent); }
+.tool-details .t-refine { color: var(--accent); font-weight: 600; }
 
 .msg.streaming .stream-body::after {
   content: "▍";
@@ -673,6 +755,7 @@ kbd {
   background: var(--surface-2);
   font-size: var(--text-sm);
 }
+.banner-card.ok { border-color: var(--ok); }
 .banner-card.warn { border-color: var(--warn); }
 .banner-card.err { border-color: var(--err); }
 .banner-actions { display: flex; gap: 6px; align-items: center; }
@@ -1157,7 +1240,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
               );
               this.lastRecvSeq = raw.seq;
               const msg = JSON.parse(TD.decode(new Uint8Array(ptBuf)));
-              if (msg.event) {
+              if (msg.event || msg.type === 'auto_refine') {
                 // Isolate UI event callbacks so a DOM bug NEVER tears down the E2EE transport!
                 try { this.handlers.onEvent(msg); } catch (_) {}
               } else if (msg.id !== undefined && this.pending.has(String(msg.id))) {
@@ -1277,9 +1360,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['/diff', 'Refresh workspace git diff in right inspector'],
     ['/gates', 'Focus pending SQLite WAL Decision Gates'],
     ['/agents', 'Inspect live managed multi-harness agents'],
-    ['/new', 'Create and switch to a fresh JSONL session'],
-    ['/byos', 'Inspect Antigravity, Codex, Kimi, Claude CLIs'],
+    ['/expand', 'Toggle all tool and verifier outputs (Ctrl+O)'],
+    ['/auto-refine', 'Configure or check auto-refine [on|off|status]'],
     ['/doctor', 'Run full environment health check'],
+    ['/byos', 'Inspect Antigravity, Codex, Kimi, Claude CLIs'],
+    ['/help', 'Show available slash commands and shortcuts'],
+    ['/clear', 'Clear timeline viewport (idle only)'],
+    ['/new', 'Create and switch to a fresh JSONL session (idle only)'],
   ];
 
   const RPCS = [
@@ -1311,6 +1398,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     sessions: [],
     activeSessionId: '',
     entries: [],
+    optimisticUserMsg: null,
+    optimisticSteers: [],
+    autoRefineCards: [],
+    outputsExpanded: false,
     gates: [],
     agents: [],
     agentInspect: null,
@@ -1325,6 +1416,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     turnRunning: false,
     effort: 'off',
     noticeBanner: '',
+    noticeTone: '',
     rpcMethod: 'doctor',
     rpcParams: '{}',
     rpcOutput: '',
@@ -1340,7 +1432,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   // Ephemeral streaming leaf state kept outside structural store (zero whole-timeline re-renders)
   let activeStreamText = '';
   let activeThinkingText = '';
-  let activeTools = []; // { call_id, name, args_preview, ok, elapsed_ms, summary, done }
+  let activeTools = []; // { call_id, name, args_preview, ok, elapsed_ms, summary, diff, output_preview, output_full, output_lines, done }
+  let activeRefines = []; // normalized auto_refine items emitted during active stream
   let activeClient = null;
   let connectingClient = null;
   let lastFocusedBeforePalette = null;
@@ -1378,6 +1471,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       { id: 'act:diffs', name: 'Open Diffs Tab', desc: 'Inspect live workspace unified diff', run: () => selectTab('diffs') },
       { id: 'act:proofs', name: 'Open Proofs Tab', desc: 'Audit arah-pce-v1 bundles & monotonic guards', run: () => selectTab('proofs') },
       { id: 'act:byos', name: 'Open BYOS Subscriptions', desc: 'Antigravity, Codex, Kimi, Claude CLI status', run: () => selectTab('byos') },
+      { id: 'act:expand', name: s.outputsExpanded ? 'Collapse Tool Outputs' : 'Expand Tool Outputs', desc: 'Toggle all tool and verifier outputs (Ctrl+O)', run: () => toggleOutputsExpanded() },
       { id: 'act:theme', name: 'Toggle Theme', desc: 'Switch between OKLCH Dark and Light', run: () => toggleTheme() },
       ...(s.sessions || []).map((sess) => ({
         id: 'sess:' + sess.session_id,
@@ -1408,6 +1502,220 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (cls) n.className = cls;
     if (text !== undefined) n.textContent = text;
     return n;
+  }
+
+  function countLines(text) {
+    const raw = String(text || '');
+    if (!raw) return 0;
+    const trimmed = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+    return trimmed ? trimmed.split('\n').length : 0;
+  }
+
+  function formatLineCount(n) {
+    return n === 1 ? '1 line' : `${n} lines`;
+  }
+
+  function formatMsgTime(tsMs) {
+    const n = Number(tsMs);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    if (Number.isNaN(d.getTime())) return '';
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function levenshtein(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    let prev = new Array(n + 1);
+    let curr = new Array(n + 1);
+    for (let j = 0; j <= n; j++) prev[j] = j;
+    for (let i = 1; i <= m; i++) {
+      curr[0] = i;
+      const ca = a.charCodeAt(i - 1);
+      for (let j = 1; j <= n; j++) {
+        const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+        curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    return prev[n];
+  }
+
+  function suggestSlashCommand(token) {
+    const q = String(token || '').toLowerCase();
+    if (q.length >= 2) {
+      const prefix = SLASH_COMMANDS.find(([cmd]) => cmd.startsWith(q));
+      if (prefix) return prefix[0];
+    }
+    let bestCmd = '';
+    let bestDist = Infinity;
+    for (const [cmd] of SLASH_COMMANDS) {
+      const d = levenshtein(q, cmd);
+      if (d < bestDist) {
+        bestDist = d;
+        bestCmd = cmd;
+      }
+    }
+    const maxAllowed = Math.max(2, Math.floor(bestCmd.length / 2));
+    return bestDist <= maxAllowed ? bestCmd : '';
+  }
+
+  function normalizeUserContent(raw) {
+    const s = String(raw || '').trim();
+    return s.startsWith('[STEERING] ') ? s.slice('[STEERING] '.length).trim() : s;
+  }
+
+  function isOptimisticMatched(entries, opt) {
+    if (!opt || !Array.isArray(entries) || !entries.length) return false;
+    let start = 0;
+    if (opt.afterEntryId) {
+      const idx = entries.findIndex((e) => e.id === opt.afterEntryId);
+      start = idx >= 0 ? idx + 1 : Math.max(0, entries.length - 10);
+    }
+    const target = normalizeUserContent(opt.content);
+    for (let i = start; i < entries.length; i++) {
+      const e = entries[i];
+      if ((e.role || 'assistant') !== 'user') continue;
+      const norm = normalizeUserContent(e.content);
+      if (norm === target || (target.includes('@') && norm.startsWith(target))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isAutoRefineEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    return entry.role === 'auto_refine' ||
+      entry.kind === 'auto_refine' ||
+      Boolean(entry.meta && entry.meta.auto_refine);
+  }
+
+  function normalizeAutoRefinePayload(p, fallbackId) {
+    const src = (p && typeof p === 'object') ? p : {};
+    const iteration = typeof src.iteration === 'number' ? src.iteration
+      : (typeof src.round === 'number' ? src.round
+      : (typeof src.attempt === 'number' ? src.attempt : null));
+    const maxIterations = typeof src.max_iterations === 'number' ? src.max_iterations
+      : (typeof src.max_rounds === 'number' ? src.max_rounds : null);
+    const verifier = String(src.verifier || src.command || src.name || '').trim();
+    const rawStatus = String(src.status || src.phase || src.outcome || '').trim();
+    const ok = typeof src.ok === 'boolean' ? src.ok
+      : (typeof src.passed === 'boolean' ? src.passed : null);
+    const status = rawStatus || (ok === true ? 'passed' : (ok === false ? 'failed' : 'running'));
+    const summary = String(src.summary || src.message || src.reason || '').trim();
+    const verifierOutput = String(
+      src.output_full || src.verifier_output || src.output || src.output_preview || ''
+    );
+    const diff = String(src.diff || src.patch || '');
+    const outputLines = typeof src.output_lines === 'number' ? src.output_lines : null;
+    const elapsedMs = typeof src.elapsed_ms === 'number' ? src.elapsed_ms : null;
+    const key = String(
+      src.refine_id || src.call_id || src.id || (iteration !== null ? 'iter_' + iteration : fallbackId)
+    );
+    const ts = typeof src.timestamp_ms === 'number' ? src.timestamp_ms : Date.now();
+    return {
+      key,
+      iteration,
+      max_iterations: maxIterations,
+      verifier,
+      status,
+      ok,
+      summary,
+      verifier_output: verifierOutput,
+      diff,
+      output_lines: outputLines,
+      elapsed_ms: elapsedMs,
+      ts,
+    };
+  }
+
+  function formatAutoRefineSummary(r) {
+    const iterLabel = r.iteration !== null
+      ? '#' + r.iteration + (r.max_iterations ? '/' + r.max_iterations : '')
+      : '';
+    const detailCombined = [r.verifier_output, r.diff].filter(Boolean).join('\n');
+    const lines = typeof r.output_lines === 'number'
+      ? r.output_lines
+      : countLines(detailCombined || r.summary);
+    const parts = ['◆ Auto-refine' + (iterLabel ? ' ' + iterLabel : '')];
+    if (r.verifier) parts.push(r.verifier);
+    if (r.status) parts.push(r.status);
+    if (lines > 0) parts.push(formatLineCount(lines));
+    parts.push('Ctrl+O');
+    const stLower = String(r.status || '').toLowerCase();
+    const isErr = r.ok === false || stLower === 'failed' || stLower === 'error' || stLower === 'rejected';
+    const isOk = r.ok === true || stLower === 'passed' || stLower === 'fixed' || stLower === 'converged' || stLower === 'ok';
+    const cls = 't-label ' + (isErr ? 't-err' : (isOk ? 't-ok' : 't-refine'));
+    const rightText = r.elapsed_ms !== null
+      ? `${r.elapsed_ms}ms`
+      : (stLower === 'running' || stLower === 'verifying' ? 'running' : formatMsgTime(r.ts));
+    return { leftText: parts.join(' · '), cls, rightText };
+  }
+
+  function renderDiffLinesIntoPre(pre, diffText) {
+    clearNode(pre);
+    const lines = String(diffText || '').split('\n');
+    for (const line of lines) {
+      const cls = line.startsWith('+') && !line.startsWith('+++') ? 'diff-line add'
+        : line.startsWith('-') && !line.startsWith('---') ? 'diff-line del'
+        : line.startsWith('@@') ? 'diff-line hunk' : 'diff-line';
+      pre.appendChild(mk('span', cls, line));
+    }
+  }
+
+  function populateAutoRefineDetails(nodes, r) {
+    const info = formatAutoRefineSummary(r);
+    nodes.left.className = info.cls;
+    nodes.left.textContent = info.leftText;
+    nodes.right.textContent = info.rightText;
+    nodes.summaryEl.hidden = !r.summary;
+    nodes.summaryEl.textContent = r.summary || '';
+    nodes.outPre.hidden = !r.verifier_output;
+    nodes.outPre.textContent = r.verifier_output || '';
+    nodes.diffPre.hidden = !r.diff;
+    if (r.diff) {
+      renderDiffLinesIntoPre(nodes.diffPre, r.diff);
+    } else {
+      clearNode(nodes.diffPre);
+    }
+  }
+
+  function createAutoRefineDetailsNodes(expanded) {
+    const det = mk('details', 'tool-details auto-refine-details');
+    det.open = Boolean(expanded);
+    const sum = document.createElement('summary');
+    const left = mk('span', 't-label t-refine', '');
+    const right = mk('span', 'mono t-meta', '');
+    sum.appendChild(left);
+    sum.appendChild(right);
+    const summaryEl = mk('div', 'meta-text', '');
+    summaryEl.style.marginTop = '5px';
+    summaryEl.hidden = true;
+    const outPre = mk('pre', 'code-pre', '');
+    outPre.hidden = true;
+    const diffPre = mk('pre', 'code-pre', '');
+    diffPre.hidden = true;
+    det.appendChild(sum);
+    det.appendChild(summaryEl);
+    det.appendChild(outPre);
+    det.appendChild(diffPre);
+    return { det, left, right, summaryEl, outPre, diffPre };
+  }
+
+  function buildAutoRefineCardEl(r, expanded) {
+    const nodes = createAutoRefineDetailsNodes(expanded);
+    populateAutoRefineDetails(nodes, r);
+    const wrap = mk('div', 'msg tool');
+    wrap.appendChild(nodes.det);
+    return wrap;
   }
 
   // =========================================================================
@@ -1688,7 +1996,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
 
     // 3d. Center timeline entries (only rebuilt when entries or active session actually changes!)
-    if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'transport'])) {
+    if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'optimisticUserMsg', 'optimisticSteers', 'autoRefineCards', 'transport'])) {
       el('refresh-all-btn').disabled = s.transport !== 'connected';
       const activeSess = s.sessions.find((x) => x.session_id === s.activeSessionId);
       el('active-thread-title').textContent = activeSess
@@ -1698,25 +2006,122 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
       const entriesEl = el('timeline-entries');
       clearNode(entriesEl);
-      el('empty-state').hidden = s.entries.length > 0 || Boolean(activeStreamText) || activeTools.length > 0;
-      for (const entry of s.entries) {
+      const committed = Array.isArray(s.entries) ? s.entries : [];
+      const refinesByAnchor = new Map();
+      const unanchoredRefines = [];
+      for (const rc of (s.autoRefineCards || [])) {
+        const aid = rc && rc._afterEntryId ? String(rc._afterEntryId) : '';
+        if (aid && committed.some((e) => String(e.id || '') === aid)) {
+          if (!refinesByAnchor.has(aid)) refinesByAnchor.set(aid, []);
+          refinesByAnchor.get(aid).push(rc);
+        } else {
+          unanchoredRefines.push(rc);
+        }
+      }
+      const displayEntries = committed.slice();
+      if (s.optimisticUserMsg && !isOptimisticMatched(committed, s.optimisticUserMsg)) {
+        displayEntries.push(s.optimisticUserMsg);
+      }
+      for (const st of (s.optimisticSteers || [])) {
+        if (!isOptimisticMatched(committed, st)) {
+          displayEntries.push(st);
+        }
+      }
+
+      el('empty-state').hidden =
+        displayEntries.length > 0 ||
+        unanchoredRefines.length > 0 ||
+        Boolean(activeStreamText) ||
+        Boolean(activeThinkingText) ||
+        activeTools.length > 0 ||
+        activeRefines.length > 0;
+
+      const expanded = Boolean(s.outputsExpanded);
+      let userMsgNum = 0;
+
+      for (const entry of displayEntries) {
         const role = entry.role || 'assistant';
-        if (role === 'tool') {
+        if (isAutoRefineEntry(entry)) {
+          const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
+          const norm = normalizeAutoRefinePayload(
+            {
+              ...meta,
+              id: entry.id,
+              timestamp_ms: entry.timestamp_ms || meta.timestamp_ms,
+              output_full: meta.output_full || meta.verifier_output || entry.content || '',
+            },
+            String(entry.id || 'entry_refine'),
+          );
+          entriesEl.appendChild(buildAutoRefineCardEl(norm, expanded));
+        } else if (role === 'tool') {
           const det = mk('details', 'tool-details');
+          det.open = expanded;
           const sum = document.createElement('summary');
-          const tname = (entry.meta && entry.meta.tool_name) || 'tool';
-          sum.appendChild(mk('span', 't-ok', '✓ ' + tname));
-          if (entry.id) sum.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
+          const tname = meta.tool_name || meta.name || 'tool';
+          const ok = meta.ok !== false;
+          const fullOut = (typeof meta.output_full === 'string' && meta.output_full)
+            ? meta.output_full
+            : String(entry.content || '');
+          const lineCount = typeof meta.output_lines === 'number'
+            ? meta.output_lines
+            : countLines(fullOut);
+          const icon = ok ? '✓ ' : '✗ ';
+          const summaryLabel = `${icon}${tname} · ${formatLineCount(lineCount)} · Ctrl+O`;
+          sum.appendChild(mk('span', 't-label ' + (ok ? 't-ok' : 't-err'), summaryLabel));
+          const rightLabel = typeof meta.elapsed_ms === 'number'
+            ? `${meta.elapsed_ms}ms`
+            : (entry.id ? String(entry.id).slice(0, 10) : '');
+          if (rightLabel) sum.appendChild(mk('span', 'mono t-meta', rightLabel));
           det.appendChild(sum);
-          det.appendChild(mk('pre', 'code-pre', String(entry.content || '')));
+          det.appendChild(mk('pre', 'code-pre', fullOut));
           const wrap = mk('div', 'msg tool');
           wrap.appendChild(det);
           entriesEl.appendChild(wrap);
+        } else if (role === 'user') {
+          userMsgNum += 1;
+          const card = mk('article', 'msg user');
+          const head = mk('div', 'msg-head');
+          const headLeft = mk('div', 'msg-head-left');
+          headLeft.appendChild(mk('span', 'msg-badge you', `#${userMsgNum} · You`));
+
+          const rawContent = String(entry.content || '');
+          const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
+          const isSteered = entry.badge === 'Steered' || Boolean(meta.steered) || rawContent.startsWith('[STEERING] ');
+          const isQueued = !isSteered && (entry.badge === 'Queued' || Boolean(meta.queued));
+          if (isSteered) headLeft.appendChild(mk('span', 'msg-badge steered', 'Steered'));
+          else if (isQueued) headLeft.appendChild(mk('span', 'msg-badge queued', 'Queued'));
+          head.appendChild(headLeft);
+
+          const headRight = mk('div', 'msg-head-right');
+          const tsLabel = formatMsgTime(entry.timestamp_ms || meta.timestamp_ms || entry.ts);
+          if (tsLabel) headRight.appendChild(mk('span', 'msg-ts', tsLabel));
+          if (entry._optimistic) {
+            headRight.appendChild(mk('span', 'msg-badge pending', 'sending'));
+          } else if (entry.id) {
+            headRight.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          }
+          head.appendChild(headRight);
+          card.appendChild(head);
+
+          const body = mk('div', 'msg-body');
+          body.textContent = rawContent.startsWith('[STEERING] ')
+            ? rawContent.slice('[STEERING] '.length)
+            : rawContent;
+          card.appendChild(body);
+          entriesEl.appendChild(card);
         } else {
           const card = mk('article', 'msg ' + role);
           const head = mk('div', 'msg-head');
-          head.appendChild(mk('span', '', role));
-          if (entry.id) head.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          const headLeft = mk('div', 'msg-head-left');
+          headLeft.appendChild(mk('span', '', role));
+          head.appendChild(headLeft);
+          const headRight = mk('div', 'msg-head-right');
+          const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
+          const tsLabel = formatMsgTime(entry.timestamp_ms || meta.timestamp_ms || entry.ts);
+          if (tsLabel) headRight.appendChild(mk('span', 'msg-ts', tsLabel));
+          if (entry.id) headRight.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          head.appendChild(headRight);
           card.appendChild(head);
           const body = mk('div', 'msg-body');
           if (role === 'assistant') {
@@ -1727,21 +2132,44 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           card.appendChild(body);
           entriesEl.appendChild(card);
         }
+
+        if (entry.id && !entry._optimistic && refinesByAnchor.has(String(entry.id))) {
+          for (const rc of refinesByAnchor.get(String(entry.id))) {
+            entriesEl.appendChild(buildAutoRefineCardEl(rc, expanded));
+          }
+        }
       }
+
+      for (const rc of unanchoredRefines) {
+        entriesEl.appendChild(buildAutoRefineCardEl(rc, expanded));
+      }
+
       scrollTimelineIfPinned();
     }
 
+    // 3d-outputs. Toggle outputsExpanded button & all tool/verifier <details> in-place (zero focus/scroll loss!)
+    if (changed(s, prev, ['outputsExpanded'])) {
+      const btn = el('toggle-outputs-btn');
+      if (btn) {
+        btn.textContent = s.outputsExpanded ? 'Collapse outputs (Ctrl+O)' : 'Expand outputs (Ctrl+O)';
+        btn.setAttribute('aria-pressed', String(s.outputsExpanded));
+        btn.classList.toggle('primary', Boolean(s.outputsExpanded));
+      }
+      syncAllToolDetailsOpen(Boolean(s.outputsExpanded));
+    }
+
     // 3e. Attached Priority Banner Stack (Notice / Lag + Pending Decision Gates + Blocked Agents)
-    if (changed(s, prev, ['gates', 'agents', 'noticeBanner', 'transport'])) {
+    if (changed(s, prev, ['gates', 'agents', 'noticeBanner', 'noticeTone', 'transport'])) {
       const connected = s.transport === 'connected';
       const bStack = el('banner-stack');
       clearNode(bStack);
       if (s.noticeBanner) {
-        const nc = mk('div', 'banner-card');
+        const toneCls = s.noticeTone ? ' ' + s.noticeTone : '';
+        const nc = mk('div', 'banner-card' + toneCls);
         nc.appendChild(mk('span', 'meta-text', s.noticeBanner));
         const dis = mk('button', 'btn sm', 'Dismiss');
         dis.type = 'button';
-        dis.addEventListener('click', () => store.update({ noticeBanner: '' }));
+        dis.addEventListener('click', () => store.update({ noticeBanner: '', noticeTone: '' }));
         nc.appendChild(dis);
         bStack.appendChild(nc);
       }
@@ -1816,7 +2244,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       el('queue-btn').hidden = !s.turnRunning;
       el('stop-btn').hidden = !s.turnRunning;
       el('composer-status').textContent = s.turnRunning
-        ? 'Streaming (Enter steers live)'
+        ? 'Streaming (Enter steers, / runs cmd)'
         : (s.transport === 'connected' ? 'Encrypted' : 'Connect first');
     }
 
@@ -2230,13 +2658,14 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
-  // Persistent streaming leaf (updates text/thinking/tool cards in-place without collapsing <details>!)
+  // Persistent streaming leaf (updates text/thinking/tool/auto-refine cards in-place without collapsing <details>!)
   function ensureStreamLeaf() {
     if (streamLeafNodes) return streamLeafNodes;
     const leaf = el('stream-leaf');
     clearNode(leaf);
     const head = mk('div', 'msg-head', 'assistant (streaming)');
     const thinkDet = mk('details', 'tool-details');
+    thinkDet.open = Boolean(store.getSnapshot().outputsExpanded);
     thinkDet.hidden = true;
     const thinkSum = mk('summary', '', 'Thinking');
     const thinkPre = mk('pre', 'code-pre', '');
@@ -2248,7 +2677,16 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     leaf.appendChild(thinkDet);
     leaf.appendChild(toolsWrap);
     leaf.appendChild(body);
-    streamLeafNodes = { leaf, thinkDet, thinkSum, thinkPre, toolsWrap, body, toolNodes: new Map() };
+    streamLeafNodes = {
+      leaf,
+      thinkDet,
+      thinkSum,
+      thinkPre,
+      toolsWrap,
+      body,
+      toolNodes: new Map(),
+      refineNodes: new Map(),
+    };
     return streamLeafNodes;
   }
 
@@ -2262,6 +2700,29 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
+  function syncAllToolDetailsOpen(expand) {
+    const tl = el('timeline');
+    const savedScrollTop = tl ? tl.scrollTop : 0;
+    const isOpen = Boolean(expand);
+    document.querySelectorAll('#timeline-entries details.tool-details, #stream-leaf details.tool-details').forEach((det) => {
+      det.open = isOpen;
+    });
+    if (tl && userScrolledAway) {
+      tl.scrollTop = savedScrollTop;
+    }
+  }
+
+  function toggleOutputsExpanded(forceState) {
+    const cur = Boolean(store.getSnapshot().outputsExpanded);
+    const next = typeof forceState === 'boolean' ? forceState : !cur;
+    if (next === cur) {
+      syncAllToolDetailsOpen(next);
+    } else {
+      store.update({ outputsExpanded: next });
+    }
+    return next;
+  }
+
   function upsertStreamToolCard(t) {
     const nodes = ensureStreamLeaf();
     nodes.leaf.hidden = false;
@@ -2269,9 +2730,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     let entry = nodes.toolNodes.get(t.call_id);
     if (!entry) {
       const det = mk('details', 'tool-details');
+      det.open = Boolean(store.getSnapshot().outputsExpanded);
       const sum = document.createElement('summary');
-      const left = mk('span', '', '');
-      const right = mk('span', 'mono', '');
+      const left = mk('span', 't-label', '');
+      const right = mk('span', 'mono t-meta', '');
       sum.appendChild(left);
       sum.appendChild(right);
       const pre = mk('pre', 'code-pre', '');
@@ -2282,19 +2744,39 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       entry = { det, left, right, pre };
       nodes.toolNodes.set(t.call_id, entry);
     }
+    const bodyOut = t.output_full || t.output_preview || '';
+    const detailText = [t.args_preview, t.summary, t.diff, bodyOut].filter(Boolean).join('\n');
+    const lineCount = typeof t.output_lines === 'number'
+      ? t.output_lines
+      : countLines(bodyOut || detailText);
     const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
-    entry.left.className = !t.done ? 't-run' : (t.ok ? 't-ok' : 't-err');
-    entry.left.textContent = icon + t.name;
+    entry.left.className = 't-label ' + (!t.done ? 't-run' : (t.ok ? 't-ok' : 't-err'));
+    entry.left.textContent = t.done
+      ? `${icon}${t.name} · ${formatLineCount(lineCount)} · Ctrl+O`
+      : `${icon}${t.name}`;
     entry.right.textContent = t.done ? `${t.elapsed_ms || 0}ms` : 'running';
-    const detailText = [t.args_preview, t.summary, t.output_preview].filter(Boolean).join('\n');
     entry.pre.hidden = !detailText;
     entry.pre.textContent = detailText;
     scrollTimelineIfPinned();
   }
 
+  function upsertStreamAutoRefineCard(r) {
+    const nodes = ensureStreamLeaf();
+    nodes.leaf.hidden = false;
+    el('empty-state').hidden = true;
+    let entry = nodes.refineNodes.get(r.key);
+    if (!entry) {
+      entry = createAutoRefineDetailsNodes(Boolean(store.getSnapshot().outputsExpanded));
+      nodes.toolsWrap.appendChild(entry.det);
+      nodes.refineNodes.set(r.key, entry);
+    }
+    populateAutoRefineDetails(entry, r);
+    scrollTimelineIfPinned();
+  }
+
   function renderStreamTextLeaf() {
     const nodes = ensureStreamLeaf();
-    const hasContent = Boolean(activeStreamText || activeThinkingText || activeTools.length);
+    const hasContent = Boolean(activeStreamText || activeThinkingText || activeTools.length || activeRefines.length);
     nodes.leaf.hidden = !hasContent;
     if (!hasContent) return;
     el('empty-state').hidden = true;
@@ -2311,8 +2793,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     activeStreamText = '';
     activeThinkingText = '';
     activeTools = [];
+    activeRefines = [];
     if (streamLeafNodes) {
       streamLeafNodes.toolNodes.clear();
+      streamLeafNodes.refineNodes.clear();
       clearNode(streamLeafNodes.toolsWrap);
     }
     renderStreamTextLeaf();
@@ -2341,6 +2825,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           transport: intentional ? 'disconnected' : 'error',
           transportError: intentional ? '' : 'E2EE connection closed. Re-enter token to reconnect.',
           turnRunning: false,
+          optimisticUserMsg: null,
+          optimisticSteers: [],
         });
       },
     });
@@ -2363,8 +2849,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   }
 
   function handleLiveEvent(ev) {
-    const topic = ev.event;
-    const p = ev.payload || {};
+    const topic = ev.event || ev.type || '';
+    const p = ev.payload || ev || {};
     if (topic === 'turn.delta' && p.text) {
       activeStreamText += String(p.text);
       renderStreamTextLeaf();
@@ -2380,18 +2866,28 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         ok: true,
         elapsed_ms: 0,
         summary: '',
+        diff: '',
         output_preview: '',
+        output_full: '',
+        output_lines: null,
       };
       activeTools.push(item);
       upsertStreamToolCard(item);
     } else if (topic === 'tool.end') {
+      const outputFull = typeof p.output_full === 'string' ? p.output_full : '';
+      const outputPreview = typeof p.output_preview === 'string' ? p.output_preview : '';
+      const outputLines = typeof p.output_lines === 'number' ? p.output_lines : null;
+      const diffText = typeof p.diff === 'string' ? p.diff : '';
       let found = activeTools.find((t) => t.call_id === p.call_id && !t.done);
       if (found) {
         found.done = true;
         found.ok = p.ok !== false;
         found.elapsed_ms = p.elapsed_ms || 0;
         found.summary = p.summary || '';
-        found.output_preview = p.output_preview || '';
+        found.diff = diffText;
+        found.output_preview = outputPreview;
+        found.output_full = outputFull;
+        found.output_lines = outputLines;
       } else {
         found = {
           call_id: p.call_id || String(activeTools.length),
@@ -2401,39 +2897,69 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           ok: p.ok !== false,
           elapsed_ms: p.elapsed_ms || 0,
           summary: p.summary || '',
-          output_preview: p.output_preview || '',
+          diff: diffText,
+          output_preview: outputPreview,
+          output_full: outputFull,
+          output_lines: outputLines,
         };
         activeTools.push(found);
       }
       upsertStreamToolCard(found);
+    } else if (
+      topic === 'auto_refine' ||
+      topic === 'turn.auto_refine' ||
+      ev.type === 'auto_refine' ||
+      p.type === 'auto_refine'
+    ) {
+      const item = normalizeAutoRefinePayload(p, 'refine_' + activeRefines.length);
+      const idx = activeRefines.findIndex((r) => r.key === item.key);
+      if (idx >= 0) activeRefines[idx] = { ...activeRefines[idx], ...item };
+      else activeRefines.push(item);
+      upsertStreamAutoRefineCard(idx >= 0 ? activeRefines[idx] : item);
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
     } else if (topic === 'agent.status_changed' || topic === 'agent.attention' || topic === 'agent.completed') {
       if (topic === 'agent.attention' && p.name) {
-        store.update({ noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) requires attention (${p.state || 'blocked'}).` });
+        store.update({
+          noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) requires attention (${p.state || 'blocked'}).`,
+          noticeTone: 'warn',
+        });
       } else if (topic === 'agent.completed' && p.name) {
-        store.update({ noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) completed.` });
+        store.update({
+          noticeBanner: `Managed agent ${p.name} (${p.agent_id || ''}) completed.`,
+          noticeTone: 'ok',
+        });
       }
       syncAgents();
     } else if (topic === 'peer.connected' || topic === 'peer.disconnected') {
       pollHealthOnce();
     } else if (topic === 'stream.lagged') {
       const dropped = p.skipped ?? p.dropped ?? 0;
-      store.update({ noticeBanner: `Event stream skipped ${dropped} messages under load. Synced latest state.` });
+      store.update({
+        noticeBanner: `Event stream skipped ${dropped} messages under load. Synced latest state.`,
+        noticeTone: 'warn',
+      });
       syncAllData();
     } else if (topic === 'provider.updated') {
       syncAllData();
     } else if (topic === 'turn.steered') {
-      store.update({ noticeBanner: 'Steering note queued for next step: ' + String(p.text || '').slice(0, 80) });
+      store.update({
+        noticeBanner: 'Steering note queued for next step: ' + String(p.text || '').slice(0, 80),
+        noticeTone: '',
+      });
     } else if (topic === 'turn.queued') {
-      store.update({ noticeBanner: 'Follow-up queued: ' + String(p.text || '').slice(0, 80) });
+      store.update({
+        noticeBanner: 'Follow-up queued: ' + String(p.text || '').slice(0, 80),
+        noticeTone: '',
+      });
     } else if (topic === 'session.updated' || topic === 'turn.completed') {
+      const completedRefines = activeRefines.slice();
       resetStreamLeaf();
-      syncAllData();
+      syncAllData({ turnFinished: topic === 'turn.completed', completedRefines });
     }
   }
 
-  async function syncAllData() {
+  async function syncAllData(opts = {}) {
     if (!activeClient) return;
     const results = await Promise.allSettled([
       activeClient.call('doctor', {}),
@@ -2461,6 +2987,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
     const cur = store.getSnapshot();
     const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || cur.activeSessionId;
+    const sessionChanged = Boolean(activeId && cur.activeSessionId && activeId !== cur.activeSessionId);
     let entries = cur.entries;
     if (activeId) {
       try {
@@ -2468,10 +2995,47 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         if (er && Array.isArray(er.entries)) entries = er.entries;
       } catch (_) {}
     }
+    const latest = store.getSnapshot();
     const patch = {
       activeSessionId: activeId || '',
       entries,
     };
+    if (sessionChanged) {
+      patch.optimisticUserMsg = null;
+      patch.optimisticSteers = [];
+      patch.autoRefineCards = [];
+    } else if (opts.turnFinished || !latest.turnRunning) {
+      patch.optimisticUserMsg = null;
+      patch.optimisticSteers = [];
+    } else {
+      if (latest.optimisticUserMsg && isOptimisticMatched(entries, latest.optimisticUserMsg)) {
+        patch.optimisticUserMsg = null;
+      }
+      if (Array.isArray(latest.optimisticSteers) && latest.optimisticSteers.length) {
+        const remaining = latest.optimisticSteers.filter((st) => !isOptimisticMatched(entries, st));
+        if (remaining.length !== latest.optimisticSteers.length) {
+          patch.optimisticSteers = remaining;
+        }
+      }
+    }
+    if (Array.isArray(opts.completedRefines) && opts.completedRefines.length && !sessionChanged) {
+      const recentTail = entries.slice(-8);
+      const hasServerRefine = recentTail.some((e) => isAutoRefineEntry(e));
+      if (!hasServerRefine) {
+        const anchorId = entries.length ? String(entries[entries.length - 1].id || '') : '';
+        const existing = Array.isArray(latest.autoRefineCards) ? latest.autoRefineCards : [];
+        const seenKeys = new Set(existing.map((c) => c._dedupKey));
+        const merged = existing.slice();
+        for (const r of opts.completedRefines) {
+          const dk = `${anchorId}::${r.key}`;
+          if (!seenKeys.has(dk)) {
+            seenKeys.add(dk);
+            merged.push({ ...r, _afterEntryId: anchorId, _dedupKey: dk });
+          }
+        }
+        patch.autoRefineCards = merged;
+      }
+    }
     if (doc && doc.provider) {
       patch.provider = doc.provider;
       patch.effort = doc.provider.reasoning_effort || 'off';
@@ -2501,10 +3065,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     try {
       const res = await activeClient.call('agent.reload_manifests', {});
       const total = (res && typeof res.total_manifests === 'number') ? res.total_manifests : 0;
-      store.update({ noticeBanner: `Reloaded ${total} harness detection manifests.` });
+      store.update({ noticeBanner: `Reloaded ${total} harness detection manifests.`, noticeTone: 'ok' });
       await syncAgents();
     } catch (err) {
-      store.update({ noticeBanner: 'Failed to reload manifests: ' + String(err.message || err) });
+      store.update({ noticeBanner: 'Failed to reload manifests: ' + String(err.message || err), noticeTone: 'err' });
     }
   }
 
@@ -2545,7 +3109,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       await activeClient.call('agent.stop', { target });
       await syncAgents();
     } catch (err) {
-      store.update({ noticeBanner: 'Failed to stop agent: ' + String(err.message || err) });
+      store.update({ noticeBanner: 'Failed to stop agent: ' + String(err.message || err), noticeTone: 'err' });
     }
   }
 
@@ -2605,9 +3169,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       await activeClient.call('switch_session', { session_id: sessionId });
       const res = await activeClient.call('get_session_entries', { session_id: sessionId, limit: 80 });
       userScrolledAway = false;
+      resetStreamLeaf();
       store.update({
         activeSessionId: sessionId,
         entries: (res && Array.isArray(res.entries)) ? res.entries : [],
+        optimisticUserMsg: null,
+        optimisticSteers: [],
+        autoRefineCards: [],
         mobileView: 'canvas',
       });
     } catch (_) {}
@@ -2619,7 +3187,15 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       const created = await activeClient.call('create_session', {});
       const sid = created && created.session_id ? created.session_id : '';
       userScrolledAway = false;
-      store.update({ activeSessionId: sid, entries: [], mobileView: 'canvas' });
+      resetStreamLeaf();
+      store.update({
+        activeSessionId: sid,
+        entries: [],
+        optimisticUserMsg: null,
+        optimisticSteers: [],
+        autoRefineCards: [],
+        mobileView: 'canvas',
+      });
       await syncAllData();
     } catch (_) {}
   }
@@ -2641,43 +3217,203 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     inp.style.height = Math.min(Math.max(inp.scrollHeight, 52), 180) + 'px';
   }
 
+  async function handleAutoRefineCommand(mode) {
+    const rpcMethod = mode === 'status' ? 'refine.status' : 'refine.configure';
+    const params = mode === 'status' ? {} : { enabled: mode === 'on' };
+    try {
+      const res = await activeClient.call(rpcMethod, params);
+      const parts = [];
+      if (res && typeof res.enabled === 'boolean') {
+        parts.push(res.enabled ? 'enabled' : 'disabled');
+      } else if (mode === 'on' || mode === 'off') {
+        parts.push(mode === 'on' ? 'enabled' : 'disabled');
+      } else if (res && typeof res.status === 'string') {
+        parts.push(res.status);
+      } else {
+        parts.push('ready');
+      }
+      if (res && typeof res.max_iterations === 'number') parts.push(`max_iterations: ${res.max_iterations}`);
+      if (res && typeof res.verifier === 'string' && res.verifier) parts.push(`verifier: ${res.verifier}`);
+      if (res && typeof res.mode === 'string' && res.mode) parts.push(`mode: ${res.mode}`);
+      store.update({
+        noticeBanner: 'Auto-refine: ' + parts.join(' · '),
+        noticeTone: 'ok',
+      });
+    } catch (err) {
+      const msg = String((err && err.message) || err || 'RPC failed');
+      const notExposed = /unknown|not found|unsupported|method/i.test(msg);
+      store.update({
+        noticeBanner: notExposed
+          ? `Auto-refine RPC (${rpcMethod}) is not exposed by this daemon yet.`
+          : `Auto-refine error: ${msg}`,
+        noticeTone: notExposed ? 'warn' : 'err',
+      });
+    }
+  }
+
+  async function handleSlashCommand(text, turnRunning) {
+    const firstTok = text.split(/\s+/)[0] || '';
+    if (!firstTok.startsWith('/') || firstTok.slice(1).includes('/')) {
+      return false;
+    }
+    const cmd = firstTok.toLowerCase();
+    const rest = text.slice(firstTok.length).trim();
+    const inp = el('composer-input');
+    const clearDraft = () => {
+      inp.value = '';
+      resizeComposer();
+    };
+
+    // Immediate non-aborting commands: work identically both idle AND while streaming!
+    if (cmd === '/diff') { clearDraft(); selectTab('diffs'); await syncDiff(); return true; }
+    if (cmd === '/gates') { clearDraft(); selectTab('gates'); await syncGates(); return true; }
+    if (cmd === '/agents') { clearDraft(); selectTab('agents'); await syncAgents(); return true; }
+    if (cmd === '/verify') { clearDraft(); selectTab('proofs'); await syncProofs(); return true; }
+    if (cmd === '/byos') { clearDraft(); selectTab('byos'); await syncByos(); return true; }
+    if (cmd === '/doctor') {
+      clearDraft();
+      store.update({ activeTab: 'rpc', inspectorOpen: true, rpcMethod: 'doctor', rpcParams: '{}' });
+      await runInspectorRpc('doctor', '{}');
+      return true;
+    }
+    if (cmd === '/expand') {
+      const mode = rest.toLowerCase();
+      if (mode && mode !== 'on' && mode !== 'off' && mode !== 'toggle') {
+        store.update({ noticeBanner: 'Usage: /expand [on|off|toggle]', noticeTone: 'warn' });
+        return true;
+      }
+      clearDraft();
+      const forceState = mode === 'on' ? true : (mode === 'off' ? false : undefined);
+      const next = toggleOutputsExpanded(forceState);
+      store.update({
+        noticeBanner: next
+          ? 'Expanded all tool and verifier outputs (Ctrl+O to collapse).'
+          : 'Collapsed all tool and verifier outputs (Ctrl+O to expand).',
+        noticeTone: '',
+      });
+      return true;
+    }
+    if (cmd === '/auto-refine') {
+      const mode = (rest.split(/\s+/)[0] || 'status').toLowerCase();
+      if (mode !== 'on' && mode !== 'off' && mode !== 'status') {
+        store.update({ noticeBanner: 'Usage: /auto-refine [on|off|status]', noticeTone: 'warn' });
+        return true;
+      }
+      if (!activeClient) {
+        store.update({ noticeBanner: 'Connect E2EE before running /auto-refine (draft preserved).', noticeTone: 'warn' });
+        return true;
+      }
+      clearDraft();
+      await handleAutoRefineCommand(mode);
+      return true;
+    }
+    if (cmd === '/help') {
+      clearDraft();
+      store.update({
+        noticeBanner: 'Commands: /diff, /gates, /agents, /verify, /byos, /doctor, /expand (Ctrl+O), /auto-refine [on|off|status], /help. Idle only: /clear, /new. Palette: Ctrl+K.',
+        noticeTone: '',
+      });
+      return true;
+    }
+
+    // Session-mutating / viewport-destructive commands: blocked while streaming (draft preserved!)
+    if (cmd === '/new') {
+      if (turnRunning) {
+        store.update({
+          noticeBanner: 'Cannot run /new while a turn is streaming. Stop the turn first or wait for completion.',
+          noticeTone: 'warn',
+        });
+        return true;
+      }
+      clearDraft();
+      await createNewSession();
+      return true;
+    }
+    if (cmd === '/clear') {
+      if (turnRunning) {
+        store.update({
+          noticeBanner: 'Cannot run /clear while a turn is streaming. Stop the turn first or wait for completion.',
+          noticeTone: 'warn',
+        });
+        return true;
+      }
+      clearDraft();
+      resetStreamLeaf();
+      userScrolledAway = false;
+      store.update({
+        entries: [],
+        optimisticUserMsg: null,
+        optimisticSteers: [],
+        autoRefineCards: [],
+        noticeBanner: 'Cleared viewport · session context retained (Sync to reload, /new for fresh session).',
+        noticeTone: '',
+      });
+      return true;
+    }
+
+    // Unknown slash command: NEVER leak /xyz as steering text or prompt to the LLM!
+    const suggestion = suggestSlashCommand(cmd);
+    const msg = suggestion
+      ? `Unknown command "${cmd}". Did you mean ${suggestion}? Type /help for available commands.`
+      : `Unknown command "${cmd}". Type /help for available commands.`;
+    store.update({ noticeBanner: msg, noticeTone: 'warn' });
+    return true;
+  }
+
   async function sendLiveSteer(asFollowup) {
     const inp = el('composer-input');
     const text = inp.value.trim();
-    if (!text || !activeClient) return;
+    if (!text) return;
+    store.update({ slashOpen: false });
+    if (await handleSlashCommand(text, true)) return;
+    if (!activeClient) return;
+    const snap = store.getSnapshot();
+    const lastEntry = snap.entries.length ? snap.entries[snap.entries.length - 1] : null;
+    const optId = 'opt_s_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    const optSteer = {
+      id: optId,
+      role: 'user',
+      content: text,
+      ts: Date.now(),
+      badge: asFollowup ? 'Queued' : 'Steered',
+      afterEntryId: lastEntry && lastEntry.id ? String(lastEntry.id) : '',
+      _optimistic: true,
+    };
     inp.value = '';
     resizeComposer();
+    store.update((s) => ({
+      ...s,
+      optimisticSteers: [...(s.optimisticSteers || []), optSteer],
+    }));
     try {
       await activeClient.call(asFollowup ? 'queue_followup' : 'steer_turn', { text });
     } catch (err) {
       inp.value = text;
       resizeComposer();
-      store.update({ noticeBanner: String(err.message || err) });
+      store.update((s) => ({
+        ...s,
+        optimisticSteers: (s.optimisticSteers || []).filter((item) => item.id !== optId),
+        noticeBanner: String(err.message || err),
+        noticeTone: 'err',
+      }));
     }
   }
 
   async function sendPrompt() {
-    const s = store.getSnapshot();
-    if (s.turnRunning) {
-      await sendLiveSteer(false);
-      return;
-    }
     const inp = el('composer-input');
     const text = inp.value.trim();
     if (!text) return;
     store.update({ slashOpen: false });
 
-    if (text === '/diff') { inp.value = ''; resizeComposer(); selectTab('diffs'); await syncDiff(); return; }
-    if (text === '/gates') { inp.value = ''; resizeComposer(); selectTab('gates'); await syncGates(); return; }
-    if (text === '/agents') { inp.value = ''; resizeComposer(); selectTab('agents'); await syncAgents(); return; }
-    if (text === '/verify') { inp.value = ''; resizeComposer(); selectTab('proofs'); await syncProofs(); return; }
-    if (text === '/byos') { inp.value = ''; resizeComposer(); selectTab('byos'); await syncByos(); return; }
-    if (text === '/new') { inp.value = ''; resizeComposer(); await createNewSession(); return; }
-    if (text === '/doctor') {
-      inp.value = '';
-      resizeComposer();
-      store.update({ activeTab: 'rpc', inspectorOpen: true, rpcMethod: 'doctor', rpcParams: '{}' });
-      await runInspectorRpc('doctor', '{}');
+    const s = store.getSnapshot();
+    // Route slash commands BEFORE checking turnRunning so /diff, /gates, /expand, etc.
+    // work live during streaming and NEVER leak to steer_turn!
+    if (await handleSlashCommand(text, s.turnRunning)) {
+      return;
+    }
+
+    if (s.turnRunning) {
+      await sendLiveSteer(false);
       return;
     }
 
@@ -2687,10 +3423,27 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       return;
     }
 
+    const lastEntry = s.entries.length ? s.entries[s.entries.length - 1] : null;
+    const optimisticUserMsg = {
+      id: 'opt_' + Date.now(),
+      role: 'user',
+      content: text,
+      ts: Date.now(),
+      badge: '',
+      afterEntryId: lastEntry && lastEntry.id ? String(lastEntry.id) : '',
+      _optimistic: true,
+    };
+
     inp.value = '';
     resizeComposer();
     userScrolledAway = false;
-    store.update({ turnRunning: true, noticeBanner: '' });
+    store.update({
+      turnRunning: true,
+      noticeBanner: '',
+      noticeTone: '',
+      optimisticUserMsg,
+      optimisticSteers: [],
+    });
     resetStreamLeaf();
     try {
       await activeClient.call('run_prompt', { prompt: text });
@@ -2700,11 +3453,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         inp.value = text;
         resizeComposer();
       }
-      store.update({ noticeBanner: 'Turn error: ' + String(err.message || err) });
+      store.update({
+        optimisticUserMsg: null,
+        optimisticSteers: [],
+        noticeBanner: 'Turn error: ' + String(err.message || err),
+        noticeTone: 'err',
+      });
     } finally {
+      const completedRefines = activeRefines.slice();
       resetStreamLeaf();
       store.update({ turnRunning: false });
-      await syncAllData();
+      await syncAllData({ turnFinished: true, completedRefines });
     }
   }
 
@@ -2785,6 +3544,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     store.update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen }));
   });
   el('new-session-btn').addEventListener('click', createNewSession);
+  el('toggle-outputs-btn').addEventListener('click', () => toggleOutputsExpanded());
   el('refresh-all-btn').addEventListener('click', syncAllData);
   el('send-btn').addEventListener('click', sendPrompt);
   el('steer-btn').addEventListener('click', () => sendLiveSteer(false));
@@ -2917,12 +3677,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   });
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K palette, F6/Shift+F6 pane cycling, Alt+Shift+A/R pending gate
+  // Global keyboard shortcuts: Cmd/Ctrl+K palette, Ctrl+O tool outputs, F6/Shift+F6 pane cycling, Alt+Shift+A/R pending gate
   const paneIds = ['rail-pane', 'canvas-pane', 'inspector-pane'];
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (store.getSnapshot().paletteOpen) closePalette(); else openPalette();
+      return;
+    }
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      toggleOutputsExpanded();
       return;
     }
     if (e.key === 'F6') {
