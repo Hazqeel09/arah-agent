@@ -1,0 +1,414 @@
+//! `arah-core`: Native inner-loop engine for `arah-agent`.
+
+pub mod context_mgr;
+pub mod continual;
+pub mod edit;
+pub mod loop_engine;
+pub mod pipeline;
+pub mod providers;
+pub mod session;
+pub mod ttsr;
+pub mod vfs;
+
+pub use context_mgr::{ContextBuildResult, ContextManager};
+pub use continual::{ContinualHarness, HarnessRevision};
+pub use edit::{
+    HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
+};
+pub use loop_engine::{AgentLoop, LoopTurnOutcome, redact_operations_only};
+pub use pipeline::{
+    GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler, ToolSpec, ToolStepSnapshot,
+};
+pub use providers::{LlmProvider, MockProvider, ModelResponse, OpenAICompatibleProvider};
+pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};
+pub use ttsr::{TtsrEngine, TtsrMatch, TtsrRuleSpec, TtsrSeverity};
+pub use vfs::{InternalVFS, SchemeHandler};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Duration;
+
+    use arah_config::Config;
+    use arah_tape::TapeStore;
+    use arah_types::ToolCallRequest;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn session_store_o1_256_byte_title_slot_unicode_spill_and_branching() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = SessionStore::open_or_create(tmp.path(), Some("s1"), "init")
+            .unwrap()
+            .with_spill_threshold(64);
+        let e1 = store
+            .append("message", "user", "hello world", None, BTreeMap::new())
+            .unwrap();
+        let big = "x".repeat(200);
+        let e2 = store
+            .append(
+                "message",
+                "assistant",
+                big.clone(),
+                Some(e1.id.clone()),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(e2.blob_ref.is_some());
+        let file_len_before = fs::metadata(store.path()).unwrap().len();
+
+        // Update title with multi-byte UTF-8 + newlines -> file length must NOT change!
+        store
+            .set_title_o1("🚀 Experiment\nAlpha — 日本語テスト".repeat(6).as_str())
+            .unwrap();
+        let file_len_after = fs::metadata(store.path()).unwrap().len();
+        assert_eq!(file_len_before, file_len_after);
+
+        // Reload and verify O(1) header + spilled blob hydration
+        let reloaded = SessionStore::open_or_create(tmp.path(), Some("s1"), "ignored").unwrap();
+        assert!(reloaded.title().starts_with("🚀 Experiment Alpha"));
+        let msgs = reloaded.derive_messages(None).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].content, big);
+    }
+
+    #[test]
+    fn hashline_editor_enforces_seen_lines_rejects_stale_and_overlap_and_blocks_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "top secret\n").unwrap();
+        fs::write(ws.join("app.py"), "a = 1\nb = 2\nc = 3\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape.txt")).unwrap();
+
+        let mut ed = HashlineEditor::new(&ws).unwrap();
+        #[cfg(unix)]
+        assert!(ed.read_tagged("escape.txt", None, None).is_err());
+
+        // Edit without reading first must fail when enforce_seen_lines = true
+        let tag2 = compute_line_tag("b = 2");
+        let blind = ed.apply_edits(
+            "app.py",
+            &[HashlineEditOp {
+                start_line: 2,
+                start_tag: tag2.clone(),
+                end_line: None,
+                end_tag: None,
+                new_lines: vec!["b = 20".into()],
+            }],
+            true,
+        );
+        assert!(
+            blind
+                .unwrap_err()
+                .to_string()
+                .contains("enforce_seen_lines")
+        );
+
+        // Read, then verify overlapping edits fail
+        let tagged = ed.read_tagged("app.py", None, None).unwrap();
+        assert!(tagged.contains(&format!("[2#{tag2}] b = 2")));
+        let tag1 = compute_line_tag("a = 1");
+        let overlap = ed.apply_edits(
+            "app.py",
+            &[
+                HashlineEditOp {
+                    start_line: 1,
+                    start_tag: tag1.clone(),
+                    end_line: Some(2),
+                    end_tag: Some(tag2.clone()),
+                    new_lines: vec!["x = 1".into()],
+                },
+                HashlineEditOp {
+                    start_line: 2,
+                    start_tag: tag2.clone(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["y = 2".into()],
+                },
+            ],
+            true,
+        );
+        assert!(overlap.unwrap_err().to_string().contains("overlapping"));
+
+        // Valid edit succeeds and returns unified diff
+        let out = ed
+            .apply_edits(
+                "app.py",
+                &[HashlineEditOp {
+                    start_line: 2,
+                    start_tag: tag2,
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["b = 200".into()],
+                }],
+                true,
+            )
+            .unwrap();
+        assert!(out.diff.contains("+b = 200"));
+        assert_eq!(
+            fs::read_to_string(ws.join("app.py")).unwrap(),
+            "a = 1\nb = 200\nc = 3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn vfs_resolves_relative_subdirs_tape_and_blocks_symlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("sub/dir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("sub/dir/notes.txt"), "nested ok").unwrap();
+        fs::write(outside.join("leak.txt"), "nope").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("leak.txt"), ws.join("sub/leak.txt")).unwrap();
+
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 1024)));
+        tape.write()
+            .unwrap()
+            .put_value(
+                Some("tape:val:01".into()),
+                "n1",
+                "c1",
+                "JSON",
+                serde_json::json!({"ok": true}),
+                true,
+            )
+            .unwrap();
+
+        let vfs = InternalVFS::new(&ws, tape);
+        assert_eq!(
+            vfs.read("file://sub/dir/notes.txt").await.unwrap(),
+            "nested ok"
+        );
+        assert!(
+            vfs.read("tape://tape:val:01")
+                .await
+                .unwrap()
+                .contains("\"ok\": true")
+        );
+        #[cfg(unix)]
+        assert!(vfs.read("file://sub/leak.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pipeline_parallel_safe_barrier_unsafe_and_monotonic_guard() {
+        let pipe = ToolExecutionPipeline::new(None);
+        let events_log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let log1 = Arc::clone(&events_log);
+        pipe.register_tool(
+            ToolSpec {
+                name: "fast_read".into(),
+                description: "safe parallel read".into(),
+                parameters: serde_json::json!({"type":"object","properties":{"k":{"type":"string"}}}),
+                concurrency_safe: true,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(move |args| {
+                let log1 = Arc::clone(&log1);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    log1.lock().unwrap().push(format!("read:{}", args["k"]));
+                    Ok(serde_json::json!({"read": args["k"]}))
+                })
+            }),
+        )
+        .unwrap();
+
+        let log2 = Arc::clone(&events_log);
+        pipe.register_tool(
+            ToolSpec {
+                name: "mutate".into(),
+                description: "unsafe barrier tool".into(),
+                parameters: serde_json::json!({"type":"object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(move |_| {
+                let log2 = Arc::clone(&log2);
+                Box::pin(async move {
+                    log2.lock().unwrap().push("mutate".into());
+                    Ok(serde_json::json!({"mutated": true}))
+                })
+            }),
+        )
+        .unwrap();
+
+        pipe.add_monotonic_guard(
+            "deny_forbidden",
+            Arc::new(|req| {
+                let blocked = req.arguments.get("forbid").and_then(|v| v.as_bool()) == Some(true);
+                Box::pin(async move {
+                    if blocked {
+                        Ok(GuardVerdict::Block("forbidden by monotonic guard".into()))
+                    } else {
+                        Ok(GuardVerdict::Allow)
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+        let snap = pipe.snapshot();
+        let batch = pipe
+            .execute_batch(
+                &snap,
+                vec![
+                    ToolCallRequest {
+                        call_id: "1".into(),
+                        name: "fast_read".into(),
+                        arguments: serde_json::json!({"k": "a"}),
+                    },
+                    ToolCallRequest {
+                        call_id: "2".into(),
+                        name: "fast_read".into(),
+                        arguments: serde_json::json!({"k": "b"}),
+                    },
+                    ToolCallRequest {
+                        call_id: "3".into(),
+                        name: "mutate".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    ToolCallRequest {
+                        call_id: "4".into(),
+                        name: "mutate".into(),
+                        arguments: serde_json::json!({"forbid": true}),
+                    },
+                ],
+            )
+            .await;
+
+        assert!(batch[0].ok && batch[1].ok && batch[2].ok);
+        assert!(!batch[3].ok);
+        assert_eq!(batch[3].blocked_by.as_deref(), Some("deny_forbidden"));
+        // Mutate MUST appear strictly after both parallel reads
+        let logged = events_log.lock().unwrap();
+        assert_eq!(logged[2], "mutate");
+    }
+
+    #[tokio::test]
+    async fn loop_handles_ttsr_interrupt_anti_defeatism_and_tape_safe_compaction() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.security.operations_only_chat = true;
+        cfg.loop_cfg.context_token_budget = 128;
+        cfg.loop_cfg.compaction_trigger_ratio = 0.5;
+
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse {
+                content: "Estimated score is 0.628?".into(),
+                tool_calls: vec![],
+                finish_reason: "stop".into(),
+            },
+            ModelResponse {
+                content: "Would you like me to proceed with Option A: X or Option B: Y?".into(),
+                tool_calls: vec![],
+                finish_reason: "stop".into(),
+            },
+            ModelResponse {
+                content: "Verified metric = 0.812 on handle MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFK."
+                    .into(),
+                tool_calls: vec![],
+                finish_reason: "stop".into(),
+            },
+        ]));
+
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess"), Some("s_loop"), "loop").unwrap(),
+        ));
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 1024)));
+        tape.write()
+            .unwrap()
+            .put_value(
+                Some("tape:pin:001".into()),
+                "n",
+                "c",
+                "T",
+                serde_json::json!(1),
+                true,
+            )
+            .unwrap();
+        tape.write().unwrap().drop_slot("tape:pin:001").unwrap();
+
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        ttsr.write()
+            .unwrap()
+            .register_rule(TtsrRuleSpec {
+                id: "no_guessed_metrics".into(),
+                pattern: r"\b0\.\d{2,}\?".into(),
+                reminder: "Never guess metrics; cite verified receipts.".into(),
+                severity: TtsrSeverity::Interrupt,
+                max_triggers_per_session: 2,
+                owner_plugin: "core".into(),
+            })
+            .unwrap();
+
+        let ctx_mgr = ContextManager::new("Stable system prefix.", 128, 0.5);
+        let mut agent = AgentLoop::new(cfg, provider, pipe, session, tape, ctx_mgr, ttsr, None);
+
+        let res = agent
+            .run_turn("Run verified evaluation", Some("Complete verified report"))
+            .await
+            .unwrap();
+        assert_eq!(res.ttsr_triggers.len(), 1);
+        assert_eq!(res.anti_defeatism_nudges, 1);
+        assert!(res.final_response.contains("[REDACTED_PROTEIN_SEQ_HANDLE]"));
+        assert!(
+            !res.final_response
+                .contains("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFK")
+        );
+
+        // Verify ContinualHarness verifier gate + rollback + IDF digest
+        let mut cont = ContinualHarness::open(tmp.path().join("state")).unwrap();
+        assert!(cont.refine("k1", "bad", false, "failed tests").is_err());
+        let rev = cont
+            .refine(
+                "k1",
+                "always use director before model selection",
+                true,
+                "passed",
+            )
+            .unwrap();
+        assert!(
+            cont.render_digest("model selection director", 3)
+                .unwrap()
+                .contains("k1")
+        );
+        cont.rollback(&rev.revision_id).unwrap();
+        assert!(cont.entries().is_empty());
+
+        // Verify ContextManager preserves non-Markov dropped tape UID during compaction
+        let cm = ContextManager::new("sys", 256, 0.25);
+        let mut drops = BTreeSet::new();
+        drops.insert("tape:pin:001".to_string());
+        let long_hist: Vec<ChatMessage> = (0..12)
+            .map(|i| ChatMessage {
+                role: "user".into(),
+                content: if i == 0 {
+                    format!("Hold tape:pin:001 {}", "a".repeat(300))
+                } else {
+                    format!("turn {i} {}", "b".repeat(300))
+                },
+                entry_id: None,
+            })
+            .collect();
+        let built = cm.build_context(&long_hist, None, &drops);
+        assert!(built.compacted);
+        assert!(
+            built
+                .messages
+                .iter()
+                .any(|m| m.content.contains("tape:pin:001"))
+        );
+    }
+}

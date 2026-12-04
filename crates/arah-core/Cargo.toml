@@ -1,0 +1,30 @@
+[package]
+name = "arah-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native inner-loop engine: tree JSONL sessions with O(1) 256B title slot, Hashline editor, Internal VFS, ReDoS-proof TTSR, fail-closed ToolExecutionPipeline with monotonic guards, Tape-safe ContextManager, ContinualHarness, and AgentLoop."
+
+[lints]
+workspace = true
+
+[dependencies]
+arah-config.workspace = true
+arah-kernel.workspace = true
+arah-tape.workspace = true
+arah-types.workspace = true
+async-trait.workspace = true
+blake2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

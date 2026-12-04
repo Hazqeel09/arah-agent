@@ -1,0 +1,205 @@
+//! Verifier-gated Continual Harness (`/refine`):
+//! - Proposes rule/skill updates ONLY when a verifier check passes
+//! - Persists atomic `before`/`after` JSONL revisions in `.arah-agent/continual_history.jsonl`
+//! - Supports selective rollback by revision ID
+//! - Renders a compact IDF-weighted `[harness-digest]` block for injection outside `StablePrefix`
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use arah_types::{ArahError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessRevision {
+    pub revision_id: String,
+    pub key: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub verifier_note: String,
+    pub rolled_back: bool,
+}
+
+#[derive(Debug)]
+pub struct ContinualHarness {
+    history_path: PathBuf,
+    entries: BTreeMap<String, String>,
+    revisions: Vec<HarnessRevision>,
+}
+
+impl ContinualHarness {
+    pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = state_dir.as_ref();
+        fs::create_dir_all(dir)?;
+        let history_path = dir.join("continual_history.jsonl");
+        let mut entries = BTreeMap::new();
+        let mut revisions = Vec::new();
+
+        if history_path.exists() {
+            let content = fs::read_to_string(&history_path)?;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rev: HarnessRevision = serde_json::from_str(trimmed)?;
+                if let Some(val) = &rev.after {
+                    entries.insert(rev.key.clone(), val.clone());
+                } else {
+                    entries.remove(&rev.key);
+                }
+                revisions.push(rev);
+            }
+        }
+
+        Ok(Self {
+            history_path,
+            entries,
+            revisions,
+        })
+    }
+
+    /// Commits a refined harness rule ONLY when `verifier_passed == true`.
+    pub fn refine(
+        &mut self,
+        key: impl Into<String>,
+        new_value: impl Into<String>,
+        verifier_passed: bool,
+        verifier_note: impl Into<String>,
+    ) -> Result<HarnessRevision> {
+        if !verifier_passed {
+            return Err(ArahError::Security(format!(
+                "continual /refine rejected: verifier did not pass ({})",
+                verifier_note.into()
+            )));
+        }
+        let key = key.into();
+        let after = new_value.into();
+        let before = self.entries.get(&key).cloned();
+        let rev = HarnessRevision {
+            revision_id: format!("rev_{}", Uuid::new_v4().simple()),
+            key: key.clone(),
+            before,
+            after: Some(after.clone()),
+            verifier_note: verifier_note.into(),
+            rolled_back: false,
+        };
+        self.append_revision(&rev)?;
+        self.entries.insert(key, after);
+        self.revisions.push(rev.clone());
+        Ok(rev)
+    }
+
+    /// Atomically rolls back a previously committed revision by ID.
+    pub fn rollback(&mut self, revision_id: &str) -> Result<HarnessRevision> {
+        let orig = self
+            .revisions
+            .iter()
+            .find(|r| r.revision_id == revision_id)
+            .cloned()
+            .ok_or_else(|| {
+                ArahError::Runtime(format!("unknown continual revision '{revision_id}'"))
+            })?;
+        let current = self.entries.get(&orig.key).cloned();
+        let rollback_rev = HarnessRevision {
+            revision_id: format!("rb_{}", Uuid::new_v4().simple()),
+            key: orig.key.clone(),
+            before: current,
+            after: orig.before.clone(),
+            verifier_note: format!("rollback of {}", orig.revision_id),
+            rolled_back: true,
+        };
+        self.append_revision(&rollback_rev)?;
+        match &orig.before {
+            Some(prev) => {
+                self.entries.insert(orig.key.clone(), prev.clone());
+            }
+            None => {
+                self.entries.remove(&orig.key);
+            }
+        }
+        self.revisions.push(rollback_rev.clone());
+        Ok(rollback_rev)
+    }
+
+    fn append_revision(&self, rev: &HarnessRevision) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.history_path)?;
+        let mut line = serde_json::to_string(rev)?;
+        line.push('\n');
+        f.write_all(line.as_bytes())?;
+        f.flush()?;
+        Ok(())
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, String> {
+        &self.entries
+    }
+
+    pub fn revisions(&self) -> &[HarnessRevision] {
+        &self.revisions
+    }
+
+    /// Renders a compact IDF-ranked `[harness-digest]` block tailored to `query`
+    /// without touching `StablePrefix`.
+    pub fn render_digest(&self, query: &str, max_items: usize) -> Option<String> {
+        if self.entries.is_empty() || max_items == 0 {
+            return None;
+        }
+        let query_terms = tokenize(query);
+        let docs: Vec<(&String, &String, HashSet<String>)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (k, v, tokenize(&format!("{k} {v}"))))
+            .collect();
+        let n_docs = docs.len() as f64;
+        let mut df: HashMap<String, usize> = HashMap::new();
+        for (_, _, terms) in &docs {
+            for t in terms {
+                *df.entry(t.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut scored: Vec<(f64, &String, &String)> = docs
+            .iter()
+            .map(|(k, v, terms)| {
+                let score: f64 = query_terms
+                    .iter()
+                    .filter(|qt| terms.contains(*qt))
+                    .map(|qt| {
+                        let d = df.get(qt).copied().unwrap_or(1) as f64;
+                        ((n_docs + 1.0) / (d + 0.5)).ln() + 1.0
+                    })
+                    .sum();
+                (score, *k, *v)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(b.1))
+        });
+
+        let selected: Vec<String> = scored
+            .into_iter()
+            .take(max_items)
+            .map(|(_, k, v)| format!("- {k}: {v}"))
+            .collect();
+
+        Some(format!("[harness-digest]\n{}", selected.join("\n")))
+    }
+}
+
+fn tokenize(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(str::to_ascii_lowercase)
+        .filter(|s| s.len() >= 2)
+        .collect()
+}

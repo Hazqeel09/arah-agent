@@ -1,0 +1,24 @@
+[package]
+name = "arah-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native runtime layer: bundled multi-venv NDJSON Python worker pool, OS-isolated Author/Verifier ActorSandbox, ComputeWatchdog, Local/RunPod/Recipe compute drivers, SQLite WAL OrchestrationDAG, FleetRegistry, and 8-invariant HibernationController."
+
+[lints]
+workspace = true
+
+[dependencies]
+arah-config.workspace = true
+arah-tape.workspace = true
+arah-types.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
