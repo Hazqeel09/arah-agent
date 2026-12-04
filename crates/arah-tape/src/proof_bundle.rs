@@ -29,6 +29,22 @@ pub enum ProofStage {
     ArahSequential,
     Lean4Formal,
     ArahSealedReport,
+    // Arah v1.2.0 formal & statistical certificate stages
+    ArahKernelReadiness,
+    ArahTapedPebble,
+    ArahExperimentPlan,
+    ArahPocsCertificate,
+    ArahMarkovMixing,
+    ArahArgmaxMargin,
+    ArahRenyiDp,
+    ArahSupplyChainBom,
+    // Demotic v0.15.0 formal, physics & claim-hygiene stages
+    DemoticParityGuard,
+    DemoticClaimAudit,
+    DemoticMintFigure,
+    DemoticVirtualCell,
+    DemoticOrthogonalRerank,
+    DemoticProvenClaimBundle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

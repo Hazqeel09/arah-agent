@@ -144,4 +144,178 @@ impl TapeGraphIR {
         });
         arah_canonical_sha256(&payload)
     }
+
+    /// Computes taped-category pebbling memory bounds and a greedy minimum-live-set topological
+    /// execution schedule (mirroring Arah v1.2.0 `arah.arch.taped.pebble_memory_schedule`).
+    pub fn compute_pebble_bounds(
+        &self,
+        slot_bytes: &std::collections::BTreeMap<String, u64>,
+        memory_budget_bytes: Option<u64>,
+    ) -> PebbleBoundsReport {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut producer_of: BTreeMap<String, String> = BTreeMap::new();
+        for s in &self.slots {
+            producer_of.insert(s.slot_id.clone(), s.producer_node.clone());
+        }
+        let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut consumers_of_slot: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut node_outputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut node_inputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for n in &self.nodes {
+            deps.entry(n.node_id.clone()).or_default();
+            node_outputs.insert(n.node_id.clone(), n.outputs.clone());
+            node_inputs.insert(n.node_id.clone(), n.inputs.clone());
+            for inp in &n.inputs {
+                consumers_of_slot
+                    .entry(inp.clone())
+                    .or_default()
+                    .insert(n.node_id.clone());
+                if let Some(prod) = producer_of.get(inp)
+                    && prod != &n.node_id
+                {
+                    deps.entry(n.node_id.clone())
+                        .or_default()
+                        .insert(prod.clone());
+                }
+            }
+        }
+        for g in &self.grabs {
+            consumers_of_slot
+                .entry(g.slot_id.clone())
+                .or_default()
+                .insert(g.consumer_node.clone());
+            if let Some(prod) = producer_of.get(&g.slot_id)
+                && prod != &g.consumer_node
+            {
+                deps.entry(g.consumer_node.clone())
+                    .or_default()
+                    .insert(prod.clone());
+            }
+        }
+        for mg in &self.multi_grabs {
+            for c in &mg.consumers {
+                consumers_of_slot
+                    .entry(mg.slot_id.clone())
+                    .or_default()
+                    .insert(c.clone());
+                if let Some(prod) = producer_of.get(&mg.slot_id)
+                    && prod != c
+                {
+                    deps.entry(c.clone()).or_default().insert(prod.clone());
+                }
+            }
+        }
+
+        let mut remaining_consumers: BTreeMap<String, usize> = consumers_of_slot
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let non_markov_slots: BTreeSet<String> = self
+            .slots
+            .iter()
+            .filter(|s| s.non_markov_drop)
+            .map(|s| s.slot_id.clone())
+            .collect();
+
+        // Greedy minimum-net-memory topological order
+        let mut scheduled = Vec::with_capacity(self.nodes.len());
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        let mut live_slots: BTreeSet<String> = BTreeSet::new();
+        let mut peak_live_slots = 0usize;
+        let mut peak_live_bytes = 0u64;
+
+        let all_node_ids: Vec<String> = self.nodes.iter().map(|n| n.node_id.clone()).collect();
+        while done.len() < all_node_ids.len() {
+            let mut ready: Vec<&String> = all_node_ids
+                .iter()
+                .filter(|nid| {
+                    !done.contains(*nid)
+                        && deps
+                            .get(*nid)
+                            .is_none_or(|d| d.iter().all(|p| done.contains(p)))
+                })
+                .collect();
+            if ready.is_empty() {
+                break; // cyclic graph; verify_tape_graph catches cycles separately
+            }
+            // Prefer nodes that release more live bytes than they allocate
+            ready.sort_by_key(|nid| {
+                let alloc: i128 = node_outputs
+                    .get(*nid)
+                    .map(|outs| {
+                        outs.iter()
+                            .map(|s| i128::from(*slot_bytes.get(s).unwrap_or(&1)))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                let free: i128 = node_inputs
+                    .get(*nid)
+                    .map(|ins| {
+                        ins.iter()
+                            .filter(|s| {
+                                !non_markov_slots.contains(*s)
+                                    && remaining_consumers.get(*s).copied().unwrap_or(0) <= 1
+                            })
+                            .map(|s| i128::from(*slot_bytes.get(s).unwrap_or(&1)))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                (alloc - free, (*nid).clone())
+            });
+            let pick = ready[0].clone();
+            if let Some(outs) = node_outputs.get(&pick) {
+                for s in outs {
+                    live_slots.insert(s.clone());
+                }
+            }
+            let cur_bytes: u64 = live_slots
+                .iter()
+                .map(|s| *slot_bytes.get(s).unwrap_or(&1))
+                .sum();
+            peak_live_slots = peak_live_slots.max(live_slots.len());
+            peak_live_bytes = peak_live_bytes.max(cur_bytes);
+
+            // Release slots whose final consumer just executed (NEVER release non-Markov drops!)
+            if let Some(ins) = node_inputs.get(&pick) {
+                for s in ins {
+                    if let Some(rem) = remaining_consumers.get_mut(s) {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 && !non_markov_slots.contains(s) {
+                            live_slots.remove(s);
+                        }
+                    }
+                }
+            }
+            done.insert(pick.clone());
+            scheduled.push(pick);
+        }
+
+        let min_pebble_floor = peak_live_slots.max(non_markov_slots.len());
+        let fits_budget = memory_budget_bytes.is_none_or(|b| peak_live_bytes <= b);
+        PebbleBoundsReport {
+            graph_id: self.graph_id.clone(),
+            schedule: scheduled,
+            peak_live_slots,
+            peak_live_bytes,
+            min_pebble_floor,
+            non_markov_pinned_slots: non_markov_slots.len(),
+            memory_budget_bytes,
+            fits_budget,
+        }
+    }
+}
+
+/// Pebbling memory schedule & lower-bound report for a [`TapeGraphIR`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PebbleBoundsReport {
+    pub graph_id: String,
+    pub schedule: Vec<String>,
+    pub peak_live_slots: usize,
+    pub peak_live_bytes: u64,
+    pub min_pebble_floor: usize,
+    pub non_markov_pinned_slots: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_budget_bytes: Option<u64>,
+    pub fits_budget: bool,
 }

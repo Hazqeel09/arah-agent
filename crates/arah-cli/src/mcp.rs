@@ -219,11 +219,50 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                     "mimeType": "application/json"
                 }),
             ];
-            if app.services.vfs.list_schemes().iter().any(|s| s == "arah") {
+            let schemes = app.services.vfs.list_schemes();
+            if schemes.iter().any(|s| s == "arah") {
                 resources.push(json!({
                     "uri": "arah://bundles",
                     "name": "Sealed arah-pce-v1 Proof Bundles",
                     "description": "Offline-auditable Proof-Carrying Execution bundles",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": "arah://procedures",
+                    "name": "Arah v1.2.0 ProcedureLibrary & Guardrails",
+                    "description": "All 24 built-in repair recipes & negative guardrails",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": "arah://prediction_cache",
+                    "name": "Arah v1.2.0 PredictionCache Stats",
+                    "description": "Cached prediction streams and saved USD/compute seconds",
+                    "mimeType": "application/json"
+                }));
+            }
+            if schemes.iter().any(|s| s == "demotic") {
+                resources.push(json!({
+                    "uri": "demotic://capabilities",
+                    "name": "Demotic v0.15.0 Capability Manifest",
+                    "description": "SHA-256 manifest of 98 tools, 14 oracles, and 56 Lean-4 proofs",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": "demotic://workspace/poses",
+                    "name": "Demotic Live Workspace Poses",
+                    "description": "Currently loaded molecular structures in AgentWorkspace",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": "demotic://workspace/ledger",
+                    "name": "Demotic Provenance Ledger",
+                    "description": "SHA-256 provenance DAG of Demotic workspace operations",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": "demotic://theorems",
+                    "name": "Demotic 56 Formal Lean-4 Theorems",
+                    "description": "Complete Demotic v0.15.0 formal theorem & certifier registry",
                     "mimeType": "application/json"
                 }));
             }
@@ -244,11 +283,20 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                     "mimeType": "text/plain"
                 }),
             ];
-            if app.services.vfs.list_schemes().iter().any(|s| s == "arah") {
+            let schemes = app.services.vfs.list_schemes();
+            if schemes.iter().any(|s| s == "arah") {
                 templates.push(json!({
                     "uriTemplate": "arah://{resource}",
                     "name": "Arah Verification Artifact",
-                    "description": "Read Arah Director / proof bundle resources",
+                    "description": "Read Arah v1.2.0 Director, prediction_cache, procedures, or proof bundles",
+                    "mimeType": "application/json"
+                }));
+            }
+            if schemes.iter().any(|s| s == "demotic") {
+                templates.push(json!({
+                    "uriTemplate": "demotic://{resource}",
+                    "name": "Demotic v0.15.0 Resource",
+                    "description": "Read Demotic capabilities, workspace/poses, workspace/ledger, theorems, oracles, or donors",
                     "mimeType": "application/json"
                 }));
             }
@@ -272,6 +320,7 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                     Ok(content) => {
                         let mime = if uri.starts_with("tape://")
                             || uri.starts_with("arah://")
+                            || uri.starts_with("demotic://")
                             || uri.ends_with(".json")
                         {
                             "application/json"
@@ -313,22 +362,22 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                 .unwrap_or_default();
             match name {
                 "arah-paradigm" => Ok(json!({
-                    "description": "Arah verification-first paradigm prompt",
+                    "description": "Arah v1.2.0 verification-first paradigm prompt",
                     "messages": [{
                         "role": "user",
                         "content": {
                             "type": "text",
-                            "text": "Operate strictly under the Arah paradigm via the connected arah-agent MCP server: never fall back to conventional fine-tuning or donor vendoring; rank candidates through the Arah Director; preserve Author vs Verifier isolation; verify every structural claim against TapeStore and sealed arah-pce-v1 receipts before reporting success."
+                            "text": "Operate strictly under the Arah v1.2.0 paradigm via the connected arah-agent MCP server: (1) never fall back to conventional fine-tuning or donor vendoring; use zero-SGD closed-form solvers (`arah_zero_sgd_solve`: Ledoit-Wolf, James-Stein, prior-anchored MAP, conditional logit, confounder centering, RLDA) where applicable; (2) consult `arah_director_rank` and `arah_plan_experiment` (with `PredictionCache`) before launching correlated compute; (3) run `arah_kernel_verify` before deploying custom tensor kernels; (4) preserve OS-isolated Author/Verifier boundaries, inspect `arah_taped_pebble_and_circuits` / `arah_eval_audit`, and seal claims through `arah_verifier_render_report` and `arah-pce-v1` proof bundles."
                         }
                     }]
                 })),
                 "demotic-paradigm" => Ok(json!({
-                    "description": "Demotic scientific verification prompt",
+                    "description": "Demotic v0.15.0 scientific verification prompt",
                     "messages": [{
                         "role": "user",
                         "content": {
                             "type": "text",
-                            "text": "Operate strictly under Demotic verification discipline via arah-agent MCP: pass demotic preflight gates, verify unit discipline and multi-draw stability, and audit claims against SHA-256 oracle receipts."
+                            "text": "Operate strictly under Demotic v0.15.0 verification discipline via arah-agent MCP: start with `demotic_openbox_brief` (or `plan_design_campaign` + `proof_carrying_audit`); leverage the 98-tool toolbox, 14 SHA-256 oracles, and 56 Lean-4 proofs; enforce condition-parity (`demotic_preregistered_eval`), separate PoseBusters chemical validity from `rmsd_le_2A`, check CellGemma off-tumor vital-organ & BSB penetration (`demotic_virtual_cell_codesign`), rerank multi-model ensembles with orthogonal all-atom physics (`demotic_rerank_multimodel`), mint figures via `demotic_mint_figure`, and audit all manuscript numbers via `demotic_audit_claims`."
                         }
                     }]
                 })),
@@ -541,16 +590,16 @@ fn arah_paradigm_skill_markdown(profile: &str) -> String {
     format!(
         r#"---
 name: arah-agent
-description: Operate through the connected arah-agent MCP harness ({profile} profile) so Arah & Demotic monotonic guards, Director ranking, VFS, and Proof-Carrying Execution bundles are enforced natively.
+description: Operate through the connected arah-agent MCP harness ({profile} profile) covering 100% of Arah v1.2.0 (36 MCP tools, zero-SGD solvers, formal kernel verifier, PredictionCache, taped pebbling) and Demotic v0.15.0 (98 tools, 14 SHA-256 oracles, 56 Lean-4 proofs, CellGemma, orthogonal reranker, parity guard, claim auditor).
 ---
 
-# Arah & Demotic Paradigm via `arah-agent` MCP
+# Arah v1.2.0 & Demotic v0.15.0 Paradigm via `arah-agent` MCP
 
 When working in this workspace, prefer the connected **`arah-agent`** MCP server tools over ad-hoc default workflows:
 
-1. **Stay in paradigm:** Never fall back to conventional fine-tuning or donor vendoring when Arah's training-free Director & OS-isolated Author/Verifier workflow applies.
-2. **Use verified surfaces:** Inspect `tape://list` and `arah://bundles` via `vfs_read`, verify structural graphs via `tape_verify_graph`, check GPU/RAM health via `watchdog_status`, and run Demotic preflight audits before declaring results.
-3. **Never overclaim:** Distinguish `structural` vs offline-verified `arah-pce-v1` `certified` proof bundles honestly.
+1. **Arah v1.2.0 discipline:** Consult `arah_director_rank` (24 built-in procedures & guardrails) and `arah_plan_experiment` (`PredictionCache` + VoI pre-registration) before launching correlated compute; use `arah_zero_sgd_solve` instead of ad-hoc SGD on statistical/domain-shift tasks; verify tensor kernels with `arah_kernel_verify`; inspect `arah_taped_pebble_and_circuits` & `arah_eval_audit`; keep Author and Verifier strictly isolated; seal final numbers with `arah_verifier_render_report`.
+2. **Demotic v0.15.0 discipline:** Start campaigns with `demotic_openbox_brief`; use the 98-tool toolbox, 14 SHA-256 oracles, and 56 Lean-4 formal proofs; enforce pre-registered condition parity (`demotic_preregistered_eval`), separate PoseBusters chemical validity from `rmsd_le_2A`, check CellGemma vital-organ safety & BSB penetration (`demotic_virtual_cell_codesign`), rerank multi-model candidates (`demotic_rerank_multimodel`), mint figures (`demotic_mint_figure`), and run `demotic_audit_claims` before reporting final numbers.
+3. **Never overclaim:** Inspect `tape://list`, `arah://bundles`, `demotic://capabilities`, and `demotic://workspace/ledger` via `vfs_read`, and distinguish `structural` vs offline-verified `arah-pce-v1` `certified` proof bundles honestly.
 "#
     )
 }

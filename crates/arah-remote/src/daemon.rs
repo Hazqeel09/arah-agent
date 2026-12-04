@@ -1,14 +1,20 @@
-//! Private-by-default Axum HTTP + WebSocket daemon (`ArahDaemon`):
+//! Private-by-default Axum HTTP + WebSocket + owner-only Unix-socket daemon (`ArahDaemon`):
 //! - IP admission enforcing loopback / RFC1918 / Tailscale CGNAT (`100.64.0.0/10`) unless `allow_public`
 //! - Revocable pairing tokens + single-use peer tickets
 //! - Mandatory `arah-e2ee-v2` WebSocket encryption (rejects plaintext RPCs when `require_e2ee=true`)
+//! - Owner-only (`0o600`) local Unix-socket JSON-line RPC sharing the unified `dispatch_rpc` plane
+//! - Persistent multi-harness orchestration plane (`agent.*` RPCs + real-time lifecycle events)
 //! - Clean fenced shutdown returning `503 Service Unavailable`
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -19,12 +25,17 @@ use axum::response::{Html, IntoResponse, Json};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use arah_config::RemoteConfig;
+use arah_runtime::{AgentLifecycleState, AgentStateTransition, ManagedAgentSupervisor};
 use arah_types::{ArahError, Result};
 
 use crate::e2ee::{
@@ -106,6 +117,7 @@ pub struct DaemonState {
     pub profile: String,
     pub rpc: Arc<dyn RpcHandler>,
     pub events: Arc<EventStreamRing>,
+    pub managed_agents: Arc<ManagedAgentSupervisor>,
     shutting_down: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     tokens: Mutex<HashMap<String, TokenRecord>>,
@@ -119,20 +131,31 @@ impl DaemonState {
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs());
         let (shutdown_tx, _) = watch::channel(false);
+        let events = Arc::new(EventStreamRing::new(
+            generation,
+            DEFAULT_EVENT_RING_CAPACITY,
+        ));
+        let managed_agents = Arc::new(ManagedAgentSupervisor::new());
+        let events_for_agents = Arc::clone(&events);
+        managed_agents.set_transition_listener(Arc::new(move |tr: AgentStateTransition| {
+            emit_agent_lifecycle_events(&events_for_agents, &tr);
+        }));
         Self {
             config,
             profile: profile.into(),
             rpc,
-            events: Arc::new(EventStreamRing::new(
-                generation,
-                DEFAULT_EVENT_RING_CAPACITY,
-            )),
+            events,
+            managed_agents,
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             tokens: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
         }
+    }
+
+    pub fn managed_agents(&self) -> Arc<ManagedAgentSupervisor> {
+        Arc::clone(&self.managed_agents)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -296,8 +319,14 @@ pub struct RunningDaemon {
     pub addr: SocketAddr,
     pub state: Arc<DaemonState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: tokio::task::JoinHandle<()>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+    unix_socket_path: Option<PathBuf>,
+    unix_join_handle: Option<tokio::task::JoinHandle<()>>,
+    socket_cleaned: bool,
 }
+
+/// Alias matching the daemon's architectural name (`ArahDaemon`).
+pub type ArahDaemon = RunningDaemon;
 
 impl RunningDaemon {
     pub fn ws_url(&self) -> String {
@@ -308,16 +337,146 @@ impl RunningDaemon {
         format!("http://{}", self.addr)
     }
 
+    pub fn managed_agents(&self) -> Arc<ManagedAgentSupervisor> {
+        Arc::clone(&self.state.managed_agents)
+    }
+
+    pub fn unix_socket_path(&self) -> Option<PathBuf> {
+        self.unix_socket_path.clone()
+    }
+
     pub async fn stop(mut self) {
         self.state.begin_shutdown();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.join_handle.await;
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.await;
+        }
+        if let Some(uh) = self.unix_join_handle.take() {
+            let _ = uh.await;
+        }
+        self.state.managed_agents.stop_all().await;
+        if let Some(ref path) = self.unix_socket_path {
+            cleanup_unix_socket(path);
+        }
+        self.socket_cleaned = true;
     }
 }
 
-/// Starts the Axum HTTP + WebSocket remote daemon (bind `port = 0` for OS-assigned test port).
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        if !self.socket_cleaned
+            && let Some(ref path) = self.unix_socket_path
+        {
+            cleanup_unix_socket(path);
+            self.socket_cleaned = true;
+        }
+    }
+}
+
+fn emit_agent_lifecycle_events(events: &EventStreamRing, tr: &AgentStateTransition) {
+    let payload = serde_json::to_value(tr).unwrap_or_else(|_| {
+        json!({
+            "agent_id": tr.agent_id,
+            "name": tr.name,
+            "kind": tr.kind,
+            "previous_state": tr.previous_state,
+            "state": tr.state,
+            "state_change_seq": tr.state_change_seq,
+            "reason": tr.reason,
+        })
+    });
+    events.publish("agent.status_changed", payload.clone());
+    if tr.state == AgentLifecycleState::Blocked {
+        events.publish("agent.attention", payload.clone());
+    }
+    if tr.previous_state == AgentLifecycleState::Working && tr.state == AgentLifecycleState::Done {
+        events.publish("agent.completed", payload);
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_unix_socket(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(not(unix))]
+fn cleanup_unix_socket(_path: &Path) {}
+
+#[cfg(unix)]
+fn bind_owner_only_unix_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ArahError::Remote(format!(
+                "failed to create parent directory for unix socket '{}': {e}",
+                path.display()
+            ))
+        })?;
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(ArahError::Security(format!(
+                    "refusing to overwrite non-socket path '{}' when binding unix_socket",
+                    path.display()
+                )));
+            }
+            // Refuse to steal a socket actively bound by another daemon; remove only if stale.
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(ArahError::Remote(format!(
+                        "unix socket '{}' is already active",
+                        path.display()
+                    )));
+                }
+                Err(_) => {
+                    std::fs::remove_file(path).map_err(|e| {
+                        ArahError::Remote(format!(
+                            "failed to remove stale unix socket '{}': {e}",
+                            path.display()
+                        ))
+                    })?;
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(ArahError::Remote(format!(
+                "failed to inspect unix socket path '{}': {err}",
+                path.display()
+            )));
+        }
+    }
+
+    let listener = UnixListener::bind(path).map_err(|e| {
+        ArahError::Remote(format!(
+            "failed to bind unix socket '{}': {e}",
+            path.display()
+        ))
+    })?;
+
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(ArahError::Security(format!(
+            "failed to set 0o600 permissions on unix socket '{}': {err}",
+            path.display()
+        )));
+    }
+
+    Ok(listener)
+}
+
+/// Starts the Axum HTTP + WebSocket remote daemon (bind `port = 0` for OS-assigned test port),
+/// plus an owner-only (`0o600`) local Unix-socket JSON-line RPC listener when `config.unix_socket`
+/// is non-empty on Unix platforms.
 pub async fn start_daemon(
     config: RemoteConfig,
     profile: impl Into<String>,
@@ -343,12 +502,42 @@ pub async fn start_daemon(
         )));
     }
 
-    let listener = TcpListener::bind(parsed)
-        .await
-        .map_err(|e| ArahError::Remote(format!("failed to bind {parsed}: {e}")))?;
+    let unix_socket_cfg = config.unix_socket.trim().to_string();
+    #[cfg(unix)]
+    let (unix_socket_path, unix_listener) = if !unix_socket_cfg.is_empty() {
+        let path = PathBuf::from(&unix_socket_cfg);
+        let ul = bind_owner_only_unix_socket(&path)?;
+        (Some(path), Some(ul))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let unix_socket_path: Option<PathBuf> = if !unix_socket_cfg.is_empty() {
+        return Err(ArahError::Remote(
+            "remote.unix_socket is only supported on Unix platforms".into(),
+        ));
+    } else {
+        None
+    };
+
+    let listener = match TcpListener::bind(parsed).await {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(ref p) = unix_socket_path {
+                cleanup_unix_socket(p);
+            }
+            return Err(ArahError::Remote(format!("failed to bind {parsed}: {e}")));
+        }
+    };
     let actual_addr = listener.local_addr()?;
 
     let state = Arc::new(DaemonState::new(config, profile, rpc));
+    if let Some(ref sock_path) = unix_socket_path {
+        state
+            .managed_agents
+            .set_socket_path(Some(sock_path.clone()));
+    }
+
     let app = Router::new()
         .route("/", get(handle_index))
         .route("/app.css", get(handle_css))
@@ -369,11 +558,24 @@ pub async fn start_daemon(
             .await;
     });
 
+    #[cfg(unix)]
+    let unix_join_handle = unix_listener.map(|ul| {
+        let unix_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            serve_unix_listener(ul, unix_state).await;
+        })
+    });
+    #[cfg(not(unix))]
+    let unix_join_handle: Option<tokio::task::JoinHandle<()>> = None;
+
     Ok(RunningDaemon {
         addr: actual_addr,
         state,
         shutdown_tx: Some(tx),
-        join_handle,
+        join_handle: Some(join_handle),
+        unix_socket_path,
+        unix_join_handle,
+        socket_cleaned: false,
     })
 }
 
@@ -829,42 +1031,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
             let Ok(_permit) = sem_c.acquire_owned().await else {
                 return;
             };
-            let rpc_res = match method.as_str() {
-                "poll_events" => {
-                    let since: Option<EventCursor> = params
-                        .get("cursor")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok());
-                    let limit = params
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(100);
-                    let batch = state_c.events.replay_since(since.as_ref(), limit);
-                    serde_json::to_value(batch).map_err(ArahError::from)
-                }
-                "list_peers" => {
-                    let peers = state_c.connected_peers().await;
-                    serde_json::to_value(peers).map_err(ArahError::from)
-                }
-                "issue_peer_ticket" => {
-                    let ttl_s = params.get("ttl_s").and_then(Value::as_u64);
-                    let ticket = state_c.issue_peer_ticket(ttl_s).await;
-                    Ok(json!({"ticket": ticket}))
-                }
-                _ => {
-                    let out = state_c
-                        .rpc
-                        .handle_rpc_with_events(&method, params, Arc::clone(&state_c.events))
-                        .await;
-                    if out.is_ok() && !matches!(method.as_str(), "ping" | "status") {
-                        state_c.events.publish(
-                            "rpc.completed",
-                            json!({"method": method, "peer": session_c}),
-                        );
-                    }
-                    out
-                }
-            };
+            let rpc_res = dispatch_rpc(&state_c, &session_c, &method, params).await;
 
             let resp_payload = match rpc_res {
                 Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
@@ -881,4 +1048,708 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
     drop(out_tx);
     let _ = writer_handle.await;
     state.unregister_peer(&session_id).await;
+}
+
+/// Unified RPC dispatcher shared verbatim by encrypted `arah-e2ee-v2` WebSocket clients and
+/// owner-only (`0o600`) local Unix-socket JSON-line clients.
+pub async fn dispatch_rpc(
+    state: &Arc<DaemonState>,
+    peer_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    match method {
+        "poll_events" => {
+            let since: Option<EventCursor> = params
+                .get("cursor")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(100);
+            let batch = state.events.replay_since(since.as_ref(), limit);
+            serde_json::to_value(batch).map_err(ArahError::from)
+        }
+        "list_peers" => {
+            let peers = state.connected_peers().await;
+            serde_json::to_value(peers).map_err(ArahError::from)
+        }
+        "issue_peer_ticket" => {
+            let ttl_s = params.get("ttl_s").and_then(Value::as_u64);
+            let ticket = state.issue_peer_ticket(ttl_s).await;
+            Ok(json!({"ticket": ticket}))
+        }
+        "agent.list" => {
+            let agents = state.managed_agents.list_agents().await;
+            Ok(json!({"agents": agents}))
+        }
+        "agent.get" => {
+            let target = extract_agent_target(&params, "agent.get")?;
+            let info = state.managed_agents.get_agent(target).await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.start" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ArahError::Remote("agent.start requires 'name'".into()))?;
+            let kind = params
+                .get("kind")
+                .or_else(|| params.get("harness"))
+                .or_else(|| params.get("harness_kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("arah-agent");
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let custom_cmd = parse_string_vec(&params, &["custom_cmd", "command", "cmd"]);
+            let dag_node_id = params
+                .get("dag_node_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let info = state
+                .managed_agents
+                .start_agent(name, kind, cwd, custom_cmd, dag_node_id)
+                .await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.prompt" => {
+            let target = extract_agent_target(&params, "agent.prompt")?;
+            let text = params
+                .get("text")
+                .or_else(|| params.get("prompt"))
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ArahError::Remote("agent.prompt requires 'text'".into()))?;
+            let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
+            let stall_timeout_ms = params.get("stall_timeout_ms").and_then(Value::as_u64);
+            let res = state
+                .managed_agents
+                .prompt_agent_with_stall_timeout(target, text, wait, timeout_ms, stall_timeout_ms)
+                .await?;
+            serde_json::to_value(res).map_err(ArahError::from)
+        }
+        "agent.wait" => {
+            let target = extract_agent_target(&params, "agent.wait")?;
+            let mut until_states = Vec::new();
+            if let Some(arr) = params
+                .get("until_states")
+                .or_else(|| params.get("states"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    let raw = item.as_str().ok_or_else(|| {
+                        ArahError::Remote(
+                            "agent.wait 'until_states' entries must be strings".into(),
+                        )
+                    })?;
+                    let st = AgentLifecycleState::parse_str(raw).ok_or_else(|| {
+                        ArahError::Remote(format!("agent.wait unknown lifecycle state '{raw}'"))
+                    })?;
+                    until_states.push(st);
+                }
+            }
+            let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
+            let info = state
+                .managed_agents
+                .wait_agent(target, &until_states, timeout_ms)
+                .await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.read" => {
+            let target = extract_agent_target(&params, "agent.read")?;
+            let limit = params
+                .get("lines")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            let lines = state.managed_agents.read_output(target, limit).await?;
+            let text = lines.join("\n");
+            Ok(json!({"target": target, "lines": lines, "text": text}))
+        }
+        "agent.explain" => {
+            let target = extract_agent_target(&params, "agent.explain")?;
+            let report = state.managed_agents.explain_agent(target).await?;
+            serde_json::to_value(report).map_err(ArahError::from)
+        }
+        "agent.report_state" => {
+            let target = extract_agent_target(&params, "agent.report_state")?;
+            let seq = params.get("seq").and_then(Value::as_u64).ok_or_else(|| {
+                ArahError::Remote("agent.report_state requires integer 'seq'".into())
+            })?;
+            let raw_state = params.get("state").and_then(Value::as_str).ok_or_else(|| {
+                ArahError::Remote("agent.report_state requires string 'state'".into())
+            })?;
+            let lifecycle_state = AgentLifecycleState::parse_str(raw_state).ok_or_else(|| {
+                ArahError::Remote(format!(
+                    "agent.report_state invalid lifecycle state '{raw_state}'"
+                ))
+            })?;
+            let session_ref = params
+                .get("session_ref")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let info = state
+                .managed_agents
+                .report_agent_state(target, seq, lifecycle_state, session_ref)
+                .await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.mark_seen" => {
+            let target = extract_agent_target(&params, "agent.mark_seen")?;
+            let info = state.managed_agents.mark_seen(target).await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.stop" => {
+            let target = extract_agent_target(&params, "agent.stop")?;
+            let info = state.managed_agents.stop_agent(target).await?;
+            serde_json::to_value(info).map_err(ArahError::from)
+        }
+        "agent.reload_manifests" => {
+            let dir = params.get("dir").and_then(Value::as_str).map(PathBuf::from);
+            let report = state
+                .managed_agents
+                .reload_manifests(dir.as_deref())
+                .await?;
+            serde_json::to_value(report).map_err(ArahError::from)
+        }
+        _ => {
+            let out = state
+                .rpc
+                .handle_rpc_with_events(method, params, Arc::clone(&state.events))
+                .await;
+            if out.is_ok() && !matches!(method, "ping" | "status") {
+                state
+                    .events
+                    .publish("rpc.completed", json!({"method": method, "peer": peer_id}));
+            }
+            out
+        }
+    }
+}
+
+fn extract_agent_target<'a>(params: &'a Value, method: &str) -> Result<&'a str> {
+    params
+        .get("target")
+        .or_else(|| params.get("id"))
+        .or_else(|| params.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ArahError::Remote(format!("{method} requires 'target'")))
+}
+
+fn parse_string_vec(params: &Value, keys: &[&str]) -> Option<Vec<String>> {
+    for key in keys {
+        if let Some(arr) = params.get(*key).and_then(Value::as_array) {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return Some(items);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+const MAX_UNIX_RPC_LINE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(unix)]
+async fn serve_unix_listener(listener: UnixListener, state: Arc<DaemonState>) {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let conn_sem = Arc::new(Semaphore::new(64));
+    let mut conns = JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+
+        let accepted = tokio::select! {
+            biased;
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => break,
+            res = listener.accept() => res,
+        };
+
+        let Ok((stream, _addr)) = accepted else {
+            if state.is_shutting_down() {
+                break;
+            }
+            continue;
+        };
+        if state.is_shutting_down() {
+            break;
+        }
+
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            continue;
+        };
+        let state_c = Arc::clone(&state);
+        conns.spawn(async move {
+            let _permit = permit;
+            serve_unix_session(stream, state_c).await;
+        });
+    }
+
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
+}
+
+#[cfg(unix)]
+async fn read_bounded_unix_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    cap: u64,
+) -> std::io::Result<Option<std::result::Result<String, String>>> {
+    let mut buf = Vec::new();
+    let n = reader.take(cap + 1).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n as u64 > cap {
+        return Ok(Some(Err(format!(
+            "JSON-RPC line exceeded {cap}-byte frame limit"
+        ))));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(err) => Ok(Some(Err(format!("invalid UTF-8 JSON-RPC line: {err}")))),
+    }
+}
+
+#[cfg(unix)]
+async fn serve_unix_session(stream: UnixStream, state: Arc<DaemonState>) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let peer_id = format!("unix_{}", Uuid::new_v4().simple());
+
+    enum UnixOutFrame {
+        Json(Value),
+        Close,
+    }
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<UnixOutFrame>(256);
+    let writer_handle = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            match frame {
+                UnixOutFrame::Json(payload) => {
+                    let Ok(mut line) = serde_json::to_string(&payload) else {
+                        break;
+                    };
+                    line.push('\n');
+                    if write_half.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if write_half.flush().await.is_err() {
+                        break;
+                    }
+                }
+                UnixOutFrame::Close => {
+                    let _ = write_half.shutdown().await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut rpc_tasks = JoinSet::new();
+    let rpc_sem = Arc::new(Semaphore::new(16));
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let mut shutdown_triggered = false;
+
+    loop {
+        while rpc_tasks.try_join_next().is_some() {}
+
+        let next_line = tokio::select! {
+            biased;
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                shutdown_triggered = true;
+                let _ = out_tx.try_send(UnixOutFrame::Close);
+                break;
+            }
+            res = read_bounded_unix_line(&mut reader, MAX_UNIX_RPC_LINE_BYTES) => res,
+        };
+
+        let line = match next_line {
+            Ok(Some(Ok(s))) => s,
+            Ok(Some(Err(err_msg))) => {
+                let _ = out_tx
+                    .send(UnixOutFrame::Json(json!({
+                        "id": Value::Null,
+                        "ok": false,
+                        "error": err_msg,
+                    })))
+                    .await;
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        };
+
+        if state.is_shutting_down() {
+            shutdown_triggered = true;
+            let _ = out_tx.try_send(UnixOutFrame::Close);
+            break;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        state.touch_activity().await;
+
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = out_tx
+                    .send(UnixOutFrame::Json(json!({
+                        "id": Value::Null,
+                        "ok": false,
+                        "error": format!("invalid JSON-RPC request: {err}"),
+                    })))
+                    .await;
+                continue;
+            }
+        };
+
+        let req_id = req.get("id").cloned().unwrap_or_else(|| json!(""));
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        if method == "subscribe_events" {
+            if push_task.is_none() {
+                let mut rx = state.events.subscribe();
+                let tx_ev = out_tx.clone();
+                push_task = Some(tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                let frame = json!({
+                                    "event": ev.topic,
+                                    "generation": ev.generation,
+                                    "sequence": ev.sequence,
+                                    "timestamp_ms": ev.timestamp_ms,
+                                    "payload": ev.payload,
+                                });
+                                if tx_ev.send(UnixOutFrame::Json(frame)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let _ = tx_ev.try_send(UnixOutFrame::Json(json!({
+                                    "event": "stream.lagged",
+                                    "payload": {"skipped": skipped}
+                                })));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+            let _ = out_tx
+                .send(UnixOutFrame::Json(json!({
+                    "id": req_id,
+                    "ok": true,
+                    "result": {"subscribed": true, "generation": state.events.generation()}
+                })))
+                .await;
+            continue;
+        }
+
+        let state_c = Arc::clone(&state);
+        let peer_c = peer_id.clone();
+        let tx_c = out_tx.clone();
+        let sem_c = Arc::clone(&rpc_sem);
+        rpc_tasks.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return;
+            };
+            let rpc_res = dispatch_rpc(&state_c, &peer_c, &method, params).await;
+            let resp_payload = match rpc_res {
+                Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
+                Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
+            };
+            let _ = tx_c.send(UnixOutFrame::Json(resp_payload)).await;
+        });
+    }
+
+    if shutdown_triggered {
+        rpc_tasks.abort_all();
+    } else {
+        // Drain in-flight RPCs on half-closed Unix clients (e.g. one-shot CLI/hook invocations)
+        // while still waking immediately if daemon shutdown begins.
+        loop {
+            let done = tokio::select! {
+                biased;
+                _ = async {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {
+                    rpc_tasks.abort_all();
+                    true
+                }
+                next = rpc_tasks.join_next() => next.is_none(),
+            };
+            if done {
+                break;
+            }
+        }
+    }
+    if let Some(pt) = push_task {
+        pt.abort();
+    }
+    drop(out_tx);
+    let _ = writer_handle.await;
+}
+
+#[cfg(all(test, unix))]
+mod unix_rpc_tests {
+    use super::*;
+
+    async fn unix_rpc_call(
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let mut req = serde_json::to_string(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        req.push('\n');
+        writer.write_all(req.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn owner_only_unix_socket_and_agent_rpc_plane_emit_lifecycle_events() {
+        let uid = Uuid::new_v4().simple().to_string();
+        let sock_path = std::env::temp_dir().join(format!("arah_rpc_{}.sock", &uid[..12]));
+
+        let cfg = RemoteConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            unix_socket: sock_path.display().to_string(),
+            ..Default::default()
+        };
+        let daemon = start_daemon(
+            cfg,
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            daemon.unix_socket_path().as_deref(),
+            Some(sock_path.as_path())
+        );
+
+        // Enforce strict owner-only 0o600 permissions
+        let meta = std::fs::symlink_metadata(&sock_path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = BufReader::new(rh);
+
+        let pong = unix_rpc_call(&mut wh, &mut reader, "1", "ping", json!({})).await;
+        assert_eq!(pong["ok"], json!(true));
+        assert_eq!(pong["result"]["pong"], json!(true));
+
+        // Start a logical managed agent over Unix RPC
+        let started = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "2",
+            "agent.start",
+            json!({
+                "name": "worker_a",
+                "kind": "claude",
+                "dag_node_id": "node_7",
+            }),
+        )
+        .await;
+        assert_eq!(started["ok"], json!(true));
+        assert_eq!(started["result"]["id"], json!("ag_1"));
+        assert_eq!(started["result"]["dag_node_id"], json!("node_7"));
+
+        // List & get
+        let listed = unix_rpc_call(&mut wh, &mut reader, "3", "agent.list", json!({})).await;
+        assert_eq!(listed["result"]["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(daemon.managed_agents().list_agents().await.len(), 1);
+
+        // Hook transitions: Idle -> Working -> Blocked -> Working -> Done
+        let r1 = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "4",
+            "agent.report_state",
+            json!({"target": "worker_a", "seq": 1, "state": "working", "session_ref": "s_9"}),
+        )
+        .await;
+        assert_eq!(r1["result"]["state"], json!("working"));
+
+        let r2 = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "5",
+            "agent.report_state",
+            json!({"target": "worker_a", "seq": 2, "state": "blocked"}),
+        )
+        .await;
+        assert_eq!(r2["result"]["state"], json!("blocked"));
+
+        // Pre-flight guard rejects agent.prompt while blocked
+        let blocked_prompt = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "6",
+            "agent.prompt",
+            json!({"target": "worker_a", "text": "continue", "wait": false}),
+        )
+        .await;
+        assert_eq!(blocked_prompt["ok"], json!(false));
+        assert!(
+            blocked_prompt["error"]
+                .as_str()
+                .unwrap()
+                .contains("agent_blocked")
+        );
+
+        let _ = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "7",
+            "agent.report_state",
+            json!({"target": "ag_1", "seq": 3, "state": "working"}),
+        )
+        .await;
+        let done = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "8",
+            "agent.report_state",
+            json!({"target": "ag_1", "seq": 4, "state": "done"}),
+        )
+        .await;
+        assert_eq!(done["result"]["state"], json!("done"));
+        assert_eq!(done["result"]["unseen_done"], json!(true));
+
+        let exp = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "9",
+            "agent.explain",
+            json!({"target": "worker_a"}),
+        )
+        .await;
+        assert_eq!(exp["ok"], json!(true));
+        assert_eq!(exp["result"]["harness_id"], json!("claude"));
+
+        let seen = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "10",
+            "agent.mark_seen",
+            json!({"target": "worker_a"}),
+        )
+        .await;
+        assert_eq!(seen["result"]["state"], json!("idle"));
+
+        let reloaded = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "11",
+            "agent.reload_manifests",
+            json!({}),
+        )
+        .await;
+        assert_eq!(reloaded["ok"], json!(true));
+
+        // Verify EventStreamRing received status_changed, attention, and completed events
+        let polled = unix_rpc_call(&mut wh, &mut reader, "12", "poll_events", json!({})).await;
+        let topics: Vec<&str> = polled["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["topic"].as_str())
+            .collect();
+        assert!(topics.contains(&"agent.status_changed"));
+        assert!(topics.contains(&"agent.attention"));
+        assert!(topics.contains(&"agent.completed"));
+
+        let stopped = unix_rpc_call(
+            &mut wh,
+            &mut reader,
+            "13",
+            "agent.stop",
+            json!({"target": "worker_a"}),
+        )
+        .await;
+        assert_eq!(stopped["result"]["stopped"], json!(true));
+
+        drop(wh);
+        drop(reader);
+        daemon.stop().await;
+
+        // Socket file cleanly removed on stop()
+        assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn unix_socket_refuses_to_overwrite_non_socket_file() {
+        let uid = Uuid::new_v4().simple().to_string();
+        let regular_path = std::env::temp_dir().join(format!("arah_not_sock_{}.tmp", &uid[..12]));
+        std::fs::write(&regular_path, b"do not clobber").unwrap();
+
+        let cfg = RemoteConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            unix_socket: regular_path.display().to_string(),
+            ..Default::default()
+        };
+        let err = start_daemon(
+            cfg,
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        )
+        .await
+        .err()
+        .expect("should refuse regular file");
+        assert!(err.to_string().contains("non-socket"));
+        let _ = std::fs::remove_file(&regular_path);
+    }
 }

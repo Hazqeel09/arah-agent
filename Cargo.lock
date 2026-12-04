@@ -219,6 +219,7 @@ version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "arah-config",
+ "arah-runtime",
  "arah-types",
  "async-trait",
  "axum",
@@ -243,6 +244,7 @@ dependencies = [
  "arah-tape",
  "arah-types",
  "async-trait",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

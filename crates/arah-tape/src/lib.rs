@@ -15,8 +15,8 @@ pub use codec::{
 };
 pub use executor::{TapeExecutionReport, TapeExecutor, TapeNodeRunner};
 pub use ir::{
-    ChainSpec, GrabSite, MultiGrabTransfer, NodeSpec, RewriteEdge, TapeGraphIR, TapeSlot,
-    VerificationLevel, VerificationReceipt,
+    ChainSpec, GrabSite, MultiGrabTransfer, NodeSpec, PebbleBoundsReport, RewriteEdge, TapeGraphIR,
+    TapeSlot, VerificationLevel, VerificationReceipt,
 };
 pub use lean_bridge::{
     ALLOWED_AXIOMS, LeanCheckReport, LeanToolchainInfo, LeanVerifierBackend, find_lean_toolchain,

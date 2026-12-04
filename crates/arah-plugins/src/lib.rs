@@ -1,4 +1,5 @@
 //! `arah-plugins`: Composable built-in & third-party plugins for `arah-agent`.
+#![recursion_limit = "256"]
 
 pub mod arah_plugin;
 pub mod core_builtins;

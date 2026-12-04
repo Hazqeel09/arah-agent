@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 aes-gcm.workspace = true
 arah-config.workspace = true
+arah-runtime.workspace = true
 arah-types.workspace = true
 async-trait.workspace = true
 axum.workspace = true

@@ -1916,23 +1916,25 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     SelectItem {
                         id: "arah".into(),
                         label: "arah".into(),
-                        badge: "Arah".into(),
+                        badge: "Arah v1.2".into(),
                         description:
-                            "OS-isolated Author/Verifier, 24-tool MCP, Director, ReportGuard".into(),
+                            "OS-isolated Author/Verifier, 36-tool MCP, kernel verifier, zero-SGD"
+                                .into(),
                     },
                     SelectItem {
                         id: "demotic".into(),
                         label: "demotic".into(),
-                        badge: "Demotic".into(),
-                        description: "85-tool AgentToolbox, 38 formal theorems, SHA-256 oracles"
+                        badge: "Demotic v0.15".into(),
+                        description: "98-tool AgentToolbox, 56 Lean-4 proofs, 14 SHA-256 oracles"
                             .into(),
                     },
                     SelectItem {
                         id: "arah-demotic".into(),
                         label: "arah-demotic".into(),
                         badge: "Science".into(),
-                        description: "Simultaneous Arah + Demotic + Proof-Carrying Execution"
-                            .into(),
+                        description:
+                            "Simultaneous Arah v1.2 + Demotic v0.15 + Proof-Carrying Execution"
+                                .into(),
                     },
                 ];
                 let mut sel = SelectorState::new(
@@ -2598,6 +2600,43 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         &format!("  {} Session lock poisoned", theme.error("✗")),
                     )?,
                 }
+            }
+            continue;
+        }
+        if line == "/tier" || line.starts_with("/tier ") {
+            let arg = line
+                .strip_prefix("/tier")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(arg.as_str(), "auto" | "frontier" | "guided") {
+                app.set_harness_tier(&arg);
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
+                        theme.ok("✓"),
+                        theme.accent(&arg)
+                    ),
+                )?;
+            } else {
+                let (mode, tier_cfg) = app.current_harness_tier();
+                let eff = arah_config::resolve_harness_tier(
+                    &mode,
+                    &tier_cfg,
+                    &app.current_provider().name,
+                    &app.current_provider().model,
+                );
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
+                        theme.accent("◆"),
+                        theme.bold(eff),
+                        tier_cfg,
+                        mode
+                    ),
+                )?;
             }
             continue;
         }
@@ -4061,6 +4100,30 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                     Err(e) => writeln!(writer, "Branch error: {e}")?,
                 },
                 Err(_) => writeln!(writer, "Session lock poisoned")?,
+            }
+            continue;
+        }
+        if line == "/tier" || line.starts_with("/tier ") {
+            let arg = line
+                .strip_prefix("/tier")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(arg.as_str(), "auto" | "frontier" | "guided") {
+                app.set_harness_tier(&arg);
+                writeln!(writer, "Harness tier set to '{arg}'.")?;
+            } else {
+                let (mode, tier_cfg) = app.current_harness_tier();
+                let eff = arah_config::resolve_harness_tier(
+                    &mode,
+                    &tier_cfg,
+                    &app.current_provider().name,
+                    &app.current_provider().model,
+                );
+                writeln!(
+                    writer,
+                    "Active harness tier: {eff} (configured: {tier_cfg}, mode: {mode})"
+                )?;
             }
             continue;
         }

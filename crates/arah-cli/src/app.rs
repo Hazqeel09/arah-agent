@@ -36,6 +36,7 @@ pub type LiveQueuePair = (Arc<Mutex<VecDeque<String>>>, Arc<Mutex<VecDeque<Strin
 pub struct ArahAgentApp {
     pub config: Config,
     pub active_provider: RwLock<ProviderConfig>,
+    pub active_tier: RwLock<(String, String)>,
     pub load_result: ConfigLoadResult,
     pub workspace: PathBuf,
     pub services: Arc<CoreServices>,
@@ -147,9 +148,14 @@ impl ArahAgentApp {
         loader.load_selected(&selected, &config).await?;
 
         let active_provider = RwLock::new(config.provider.clone());
+        let active_tier = RwLock::new((
+            config.loop_cfg.mode.clone(),
+            config.loop_cfg.harness_tier.clone(),
+        ));
         Ok(Self {
             config,
             active_provider,
+            active_tier,
             load_result,
             workspace: ws,
             services,
@@ -157,6 +163,35 @@ impl ArahAgentApp {
             session,
             fleet: FleetRegistry::with_defaults(),
         })
+    }
+
+    pub fn current_harness_tier(&self) -> (String, String) {
+        self.active_tier
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                (
+                    self.config.loop_cfg.mode.clone(),
+                    self.config.loop_cfg.harness_tier.clone(),
+                )
+            })
+    }
+
+    pub fn set_harness_tier(&self, tier: &str) {
+        let norm = tier.trim().to_ascii_lowercase();
+        let mode = match norm.as_str() {
+            "frontier" | "freehand" => "freehand".to_string(),
+            "guided" | "structured" => "guided".to_string(),
+            _ => "hybrid".to_string(),
+        };
+        let tier_val = match norm.as_str() {
+            "frontier" | "freehand" => "frontier".to_string(),
+            "guided" | "structured" => "guided".to_string(),
+            _ => "auto".to_string(),
+        };
+        if let Ok(mut g) = self.active_tier.write() {
+            *g = (mode, tier_val);
+        }
     }
 
     /// Reads the live active provider config (kept in sync across `/login`, `/model`, `/doctor`, `/daemon`).
@@ -427,6 +462,9 @@ impl ArahAgentApp {
         };
         let mut loop_cfg = self.config.clone();
         loop_cfg.provider = cur_provider;
+        let (active_mode, active_tier) = self.current_harness_tier();
+        loop_cfg.loop_cfg.mode = active_mode;
+        loop_cfg.loop_cfg.harness_tier = active_tier;
         let effective_tier = arah_config::resolve_harness_tier(
             &loop_cfg.loop_cfg.mode,
             &loop_cfg.loop_cfg.harness_tier,
@@ -664,13 +702,37 @@ impl ArahAgentApp {
     fn resolve_skill_body(&self, skill: &str) -> Option<String> {
         let builtin = match skill {
             "arah-director" | "director-rank" => Some(
-                "Invoke the Arah Director ranking flow (`arah_director_rank`) and preserve OS-isolated Author/Verifier execution; score candidates strictly on verified objective receipts rather than heuristics.",
+                "Invoke the Arah v1.2.0 Director (`arah_director_rank`, 24 built-in recipes & guardrails) and preserve OS-isolated Author/Verifier execution; score candidates strictly on verified objective receipts rather than heuristics.",
             ),
             "arah-training-free" | "arah-paradigm" | "arah" => Some(
-                "Operate strictly under the Arah training-free verification paradigm: prefer OS-isolated Author/Verifier execution, rank candidates with the Arah Director, never fall back to conventional fine-tuning or donor vendoring, and verify structural claims against TapeStore and arah-pce-v1 receipts.",
+                "Operate strictly under the Arah v1.2.0 training-free paradigm: use `arah_zero_sgd_solve` & `arah_director_rank`, consult `arah_plan_experiment` (`PredictionCache` + VoI) before launching correlated compute, verify kernels with `arah_kernel_verify`, never vendor donors or fall back to ad-hoc SGD, and seal claims with `arah_verifier_render_report` and `arah-pce-v1` proof bundles.",
+            ),
+            "arah-kernel-verify" => Some(
+                "Run formal tensor-kernel readiness verification (`arah_kernel_verify` / `arah_audit_arch_kernel_readiness`) covering exact index arithmetic, IEEE/MXFP numerics, tile memory footprints, and pipeline DRF/DLF counterexample proofs before deploying custom kernels.",
+            ),
+            "arah-zero-sgd" => Some(
+                "Prefer Arah v1.2.0 closed-form zero-SGD statistical & domain-shift solvers (`arah_zero_sgd_solve`: `ledoit_wolf`, `james_stein`, `prior_anchored_map`, `conditional_logit`, `confounder_center`, `rlda_ledoit_wolf`) instead of iterative SGD/Adam.",
+            ),
+            "arah-experiment-plan" => Some(
+                "Before launching correlated or remote GPU sweeps, check `arah_prediction_cache` and run `arah_plan_experiment` (orthogonal residual projection, GLS variance reduction, VoI ROI gate, Chernoff-Stein/Fano-LeCam sample floors, and fingerprinted pre-registration).",
+            ),
+            "arah-taped-pebble" => Some(
+                "Use `arah_taped_pebble_and_circuits` to compute taped-category pebbling memory bounds, cut-and-glue surgery certificates, POCS convergence proofs, and Markov mixing spectral-gap diagnostics.",
             ),
             "demotic-preflight" | "demotic-paradigm" | "demotic" => Some(
-                "Operate strictly under Demotic scientific verification discipline: pass preflight unit checks, require multi-draw stability confirmation, and audit every quantitative claim against SHA-256 oracle receipts.",
+                "Operate strictly under Demotic v0.15.0 verification discipline: start with `demotic_openbox_brief` (98 tools, 56 Lean-4 proofs, 14 SHA-256 oracles); enforce unit discipline (REU vs kcal/mol), PoseBusters chemical-vs-RMSD separation, pre-registered condition parity (`demotic_preregistered_eval`), minted figures (`demotic_mint_figure`), and claim-drift auditing (`demotic_audit_claims`).",
+            ),
+            "demotic-virtual-cell" => Some(
+                "Run `demotic_virtual_cell_codesign` for closed-loop CellGemma virtual-cell-to-structure co-design: check healthy vital-organ Trojan-horse toxicity, solve the Antigen-Sensitization vs. BSB transport paradox (`TuringFisher.lean`), and design pre-emptive bispecific escape interception.",
+            ),
+            "demotic-rerank" => Some(
+                "Use `demotic_rerank_multimodel` to rerank multi-model structure candidates with orthogonal all-atom physics, hard G4 feasibility gates, and neural-physics decorrelation certificates.",
+            ),
+            "demotic-preregister" => Some(
+                "Lock MSA mode, sample count, recycles, and exposure hygiene with `demotic_preregistered_eval` (`evaluate_preregistered_comparison`) before reporting any benchmark comparison.",
+            ),
+            "demotic-mintfig" => Some(
+                "Generate publication figures exclusively through `demotic_mint_figure` (`mint_publication_figure` + `verify_minted_figure` SHA-256 sidecar) and run `demotic_audit_claims` on all final prose tables and metrics.",
             ),
             "proof-bundle" | "audit-proof" => Some(
                 "Require and audit offline-verifiable `arah-pce-v1` cryptographic proof bundles; distinguish `structural` vs `certified` verification receipts honestly.",
@@ -679,7 +741,7 @@ impl ArahAgentApp {
                 "Capture verified failure learnings and domain invariants into `ContinualHarness` via `continual_refine` only after deterministic verification passes.",
             ),
             "verify-tape" => Some(
-                "Verify TapeGraphIR topology, acyclicity, and drop integrity via `tape_verify_graph` before executing or certifying results.",
+                "Verify TapeGraphIR topology, acyclicity, pebbling memory floor, and drop integrity via `tape_verify_graph` before executing or certifying results.",
             ),
             "watchdog-check" => Some(
                 "Inspect live GPU/RAM/CPU telemetry via `watchdog_status` before launching heavy compute or multi-venv experiments.",
@@ -689,7 +751,7 @@ impl ArahAgentApp {
         if let Some(b) = builtin {
             return Some(b.to_string());
         }
-        // Check workspace `.agents/skills/<skill>/SKILL.md` then `~/.agents/skills/<skill>/SKILL.md`
+        // Check workspace `.agents/skills/<skill>/SKILL.md`, sibling Arah/Demotic repos, then `~/.agents/skills/<skill>/SKILL.md`
         let safe_name: String = skill
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -697,28 +759,38 @@ impl ArahAgentApp {
         if safe_name.is_empty() {
             return None;
         }
-        let ws_skill = self
-            .workspace
-            .join(".agents")
-            .join("skills")
-            .join(&safe_name)
-            .join("SKILL.md");
-        if ws_skill.is_file()
-            && let Ok(txt) = std::fs::read_to_string(&ws_skill)
-        {
-            return Some(txt.chars().take(6000).collect());
+        let mut candidates = vec![
+            self.workspace
+                .join(".agents")
+                .join("skills")
+                .join(&safe_name)
+                .join("SKILL.md"),
+        ];
+        if let Some(parent) = self.workspace.parent() {
+            for sibling in ["arah", "demotic", "openrose"] {
+                candidates.push(
+                    parent
+                        .join(sibling)
+                        .join("skills")
+                        .join(&safe_name)
+                        .join("SKILL.md"),
+                );
+            }
         }
         if let Some(home) = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
         {
-            let global_skill = home
-                .join(".agents")
-                .join("skills")
-                .join(&safe_name)
-                .join("SKILL.md");
-            if global_skill.is_file()
-                && let Ok(txt) = std::fs::read_to_string(&global_skill)
+            candidates.push(
+                home.join(".agents")
+                    .join("skills")
+                    .join(&safe_name)
+                    .join("SKILL.md"),
+            );
+        }
+        for path in candidates {
+            if path.is_file()
+                && let Ok(txt) = std::fs::read_to_string(&path)
             {
                 return Some(txt.chars().take(6000).collect());
             }

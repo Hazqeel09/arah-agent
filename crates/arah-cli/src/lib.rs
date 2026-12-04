@@ -93,12 +93,23 @@ pub enum Commands {
         #[arg(long, default_value = "{}")]
         args: String,
     },
-    /// Start the private-by-default E2EE v2 remote daemon + Web/Mobile console.
+    /// Start the private-by-default E2EE v2 remote daemon + local 0o600 Unix socket + Web/Mobile console.
     Daemon {
         #[arg(long)]
         host: Option<String>,
         #[arg(long)]
         port: Option<u16>,
+        /// Optional owner-only 0o600 local Unix-socket path for agent-to-agent RPC.
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
+    },
+    /// Herdr-style multi-harness agent orchestration over the daemon's local 0o600 Unix socket.
+    Agent {
+        /// Daemon Unix socket path (defaults to `$ARAH_SOCKET_PATH` or `<workspace>/.arah-agent/arah.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: AgentCommands,
     },
     /// Connect to a remote arah-agent daemon over authenticated E2EE v2 WebSocket.
     Connect {
@@ -125,6 +136,49 @@ pub enum Commands {
     },
     /// Render a single zero-block DEC 2026 TUI diagnostic frame.
     TuiDemo,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommands {
+    /// List all managed multi-harness agents and their lifecycle states (working|blocked|done|idle).
+    List,
+    /// Start a managed agent session (claude, codex, antigravity, kimi, pi, opencode, arah-agent).
+    Start {
+        name: String,
+        #[arg(long, default_value = "arah-agent")]
+        kind: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        dag_node: Option<String>,
+    },
+    /// Send a prompt to a managed agent with pre-flight blocked guard and optional 2-phase --wait.
+    Prompt {
+        target: String,
+        text: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+    },
+    /// Wait without polling until a managed agent reaches a target state (idle,done,blocked).
+    Wait {
+        target: String,
+        #[arg(long, default_value = "idle,done,blocked")]
+        until: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+    },
+    /// Read recent output lines from a managed agent without clearing its Done status.
+    Read {
+        target: String,
+        #[arg(long, default_value_t = 80)]
+        lines: usize,
+    },
+    /// Explain which TOML detection rule or hook determined the agent's current lifecycle state.
+    Explain { target: String },
+    /// Stop a managed agent cleanly.
+    Stop { target: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -404,7 +458,11 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 std::process::exit(1);
             }
         }
-        Commands::Daemon { host, port } => {
+        Commands::Daemon {
+            host,
+            port,
+            unix_socket,
+        } => {
             let mut opts = load_opts;
             if let Some(h) = host {
                 opts.cli_overrides.push(format!("remote.host={h}"));
@@ -412,6 +470,9 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             if let Some(p) = port {
                 opts.cli_overrides.push(format!("remote.port={p}"));
             }
+            let sock_path = unix_socket.unwrap_or_else(|| ws.join(".arah-agent").join("arah.sock"));
+            opts.cli_overrides
+                .push(format!("remote.unix_socket={}", sock_path.display()));
             let app = Arc::new(ArahAgentApp::boot(&ws, opts).await?);
             let daemon = app.start_remote_daemon().await?;
             let token = daemon.state.issue_pairing_token(None).await;
@@ -424,6 +485,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                     "http_url": daemon.http_url(),
                     "console_url": console_url,
                     "ws_url": daemon.ws_url(),
+                    "unix_socket": daemon.unix_socket_path().map(|p| p.display().to_string()),
                     "pairing_token": token,
                     "protocol": "arah-e2ee-v2",
                 }))?
@@ -431,6 +493,68 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             tokio::signal::ctrl_c().await?;
             daemon.stop().await;
             app.shutdown().await?;
+        }
+        Commands::Agent { socket, action } => {
+            let sock = socket
+                .or_else(|| std::env::var_os("ARAH_SOCKET_PATH").map(PathBuf::from))
+                .unwrap_or_else(|| ws.join(".arah-agent").join("arah.sock"));
+            let (method, params) = match action {
+                AgentCommands::List => ("agent.list", json!({})),
+                AgentCommands::Start {
+                    name,
+                    kind,
+                    cwd,
+                    dag_node,
+                } => (
+                    "agent.start",
+                    json!({
+                        "name": name,
+                        "kind": kind,
+                        "cwd": cwd.unwrap_or_else(|| ws.clone()).display().to_string(),
+                        "dag_node_id": dag_node,
+                    }),
+                ),
+                AgentCommands::Prompt {
+                    target,
+                    text,
+                    wait,
+                    timeout_ms,
+                } => (
+                    "agent.prompt",
+                    json!({
+                        "target": target,
+                        "text": text,
+                        "wait": wait,
+                        "timeout_ms": timeout_ms,
+                    }),
+                ),
+                AgentCommands::Wait {
+                    target,
+                    until,
+                    timeout_ms,
+                } => {
+                    let states: Vec<String> = until
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    (
+                        "agent.wait",
+                        json!({
+                            "target": target,
+                            "until": states,
+                            "timeout_ms": timeout_ms,
+                        }),
+                    )
+                }
+                AgentCommands::Read { target, lines } => {
+                    ("agent.read", json!({ "target": target, "lines": lines }))
+                }
+                AgentCommands::Explain { target } => ("agent.explain", json!({ "target": target })),
+                AgentCommands::Stop { target } => ("agent.stop", json!({ "target": target })),
+            };
+            let resp = call_local_unix_rpc(&sock, method, params).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Connect {
             url,
@@ -596,4 +720,51 @@ fn print_shell_completions(shell: &str) -> Result<()> {
         other => anyhow::bail!("unsupported shell '{other}' (expected bash, zsh, or fish)"),
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn call_local_unix_rpc(
+    socket_path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(socket_path).await.with_context(|| {
+        format!(
+            "failed to connect to arah-agent daemon socket at {} (start `arah-agent daemon` first)",
+            socket_path.display()
+        )
+    })?;
+    let (rd, mut wr) = stream.into_split();
+    let req = json!({
+        "id": "cli_1",
+        "method": method,
+        "params": params,
+    });
+    let mut line = serde_json::to_string(&req)?;
+    line.push('\n');
+    wr.write_all(line.as_bytes()).await?;
+    wr.shutdown().await?;
+
+    let mut reader = BufReader::new(rd);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await?;
+    if n == 0 {
+        anyhow::bail!("daemon closed Unix socket without a response");
+    }
+    let val: serde_json::Value = serde_json::from_str(&resp_line)?;
+    Ok(val)
+}
+
+#[cfg(not(unix))]
+async fn call_local_unix_rpc(
+    _socket_path: &std::path::Path,
+    _method: &str,
+    _params: serde_json::Value,
+) -> Result<serde_json::Value> {
+    anyhow::bail!(
+        "local Unix-socket agent RPC requires a Unix host; use `arah-agent connect` over WebSocket instead"
+    )
 }

@@ -1,11 +1,13 @@
 //! `arah-runtime`: Hardened multi-venv NDJSON Python worker pool, OS-isolated
 //! Author/Verifier `ActorSandbox`, `ComputeWatchdog`, Local/RunPod/Recipe compute drivers,
-//! SQLite WAL `OrchestrationDAG`, `FleetRegistry`, and 8-invariant `HibernationController`.
+//! SQLite WAL `OrchestrationDAG`, `FleetRegistry`, `ManagedAgentSupervisor`,
+//! declarative 5-state `HarnessLifecycleArbiter`, and 8-invariant `HibernationController`.
 
 pub mod actor_sandbox;
 pub mod compute;
 pub mod dag;
 pub mod fleet;
+pub mod harness_detect;
 pub mod hibernation;
 pub mod watchdog;
 pub mod worker_pool;
@@ -18,7 +20,20 @@ pub use compute::{
 pub use dag::{
     DecisionGateRecord, DispatchRecord, DispatchStatus, OrchestrationDAG, TaskRecord, TaskStatus,
 };
-pub use fleet::{FleetRegistry, StructuredAgentDefinition};
+pub use fleet::{
+    AgentLaunchSpec, AgentStateTransition, DEFAULT_STALL_TIMEOUT_MS, DEFAULT_WAIT_TIMEOUT_MS,
+    FleetRegistry, MAX_OUTPUT_LINES, ManagedAgentInfo, ManagedAgentSupervisor, PromptAgentResult,
+    StructuredAgentDefinition, TransitionListener, validate_agent_name,
+};
+pub use harness_detect::{
+    AgentLifecycleState, ArbiterDecision, CompiledHarnessManifest, DetectionInput, DetectionRule,
+    DetectionSource, HYSTERESIS_CONFIRM_CHECKS, HYSTERESIS_WINDOW_MS, HarnessExplainReport,
+    HarnessLifecycleArbiter, HarnessManifest, HarnessManifestRegistry, MAX_GATE_DEPTH,
+    MAX_MATCHER_CHARS, MAX_MATCHERS, MAX_RULES, ManifestReloadReport, PendingIdleConfirmation,
+    RuleEvaluationTrace, RuleGate, RuleMatcher, ScreenRegion, extract_osc_from_chunk,
+    extract_region, identify_harness_from_argv, identify_harness_from_argv_with_registry,
+    strip_ansi_escapes,
+};
 pub use hibernation::{HibernationController, HibernationSnapshot, HibernationState};
 pub use watchdog::{ComputeWatchdog, ResourceSnapshot, WatchdogVerdict};
 pub use worker_pool::{

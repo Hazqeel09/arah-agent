@@ -139,6 +139,14 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             takes_required_arg: false,
         },
         SlashCommandEntry {
+            name: "tier".into(),
+            args_hint: "[auto|frontier|guided]".into(),
+            category: "System".into(),
+            description: "Switch FreeHand adaptive harness tier (frontier lean vs guided scaffold)"
+                .into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
             name: "theme".into(),
             args_hint: "[dark|oled|light|solarized-dark|high-contrast]".into(),
             category: "System".into(),
@@ -739,8 +747,8 @@ impl AutocompletePopup {
                             "file" => "Read workspace file via VFS",
                             "tape" => "Inspect live TapeStore slot (tape://list or tape://<uid>)",
                             "session" => "Inspect spilled SessionStore blob (session://blob/<sha>)",
-                            "arah" => "Read Arah journal & proof bundles (arah://bundles)",
-                            "demotic" => "Inspect Demotic toolbox metadata",
+                            "arah" => "Read Arah v1.2.0 journal, procedures, prediction_cache & bundles",
+                            "demotic" => "Read Demotic v0.15.0 capabilities, poses, ledger, theorems & oracles",
                             _ => "Plugin-provided VFS scheme",
                         };
                         Some(CompletionCandidate {
@@ -754,6 +762,25 @@ impl AutocompletePopup {
                         })
                     })
                     .collect(),
+                "tier" => [
+                    ("auto", "Auto-select frontier vs guided based on active model"),
+                    ("frontier", "FreeHand lean prompt, progressive tool search & self-editable context"),
+                    ("guided", "Full structured tool catalog & automatic compaction"),
+                ]
+                .into_iter()
+                .filter_map(|(name, desc)| {
+                    let s = fuzzy_score(name, query)?;
+                    Some(CompletionCandidate {
+                        insert_text: name.into(),
+                        label: name.into(),
+                        detail: "tier".into(),
+                        description: desc.into(),
+                        category: "Tier".into(),
+                        execute_immediately: true,
+                        score: s,
+                    })
+                })
+                .collect(),
                 "theme" => ResolvedTheme::builtin_themes()
                     .into_iter()
                     .filter_map(|th| {
@@ -771,14 +798,14 @@ impl AutocompletePopup {
                     .collect(),
                 "profile" => [
                     ("core", "Standalone verification-first bare harness"),
-                    ("arah", "Arah OS-isolated Author/Verifier + MCP + Director"),
+                    ("arah", "Arah v1.2.0: 36 MCP tools, Author/Verifier, kernel verifier & zero-SGD"),
                     (
                         "demotic",
-                        "Demotic 85-tool toolbox + 38 theorems + SHA-256 oracles",
+                        "Demotic v0.15.0: 98 tools, 56 Lean-4 proofs & 14 SHA-256 oracles",
                     ),
                     (
                         "arah-demotic",
-                        "Combined Arah + Demotic + Proof-Carrying Execution",
+                        "Combined Arah v1.2.0 + Demotic v0.15.0 + Proof-Carrying Execution",
                     ),
                 ]
                 .into_iter()
@@ -948,19 +975,51 @@ impl AutocompletePopup {
             CompletionTrigger::SkillMention { query, .. } => [
                 (
                     "arah-director",
-                    "Enforce Arah Director ranking & OS-isolated Author/Verifier discipline",
+                    "Arah v1.2.0 Director ranking (24 recipes/guardrails) & Author/Verifier isolation",
                 ),
                 (
                     "arah-training-free",
-                    "Enforce strict training-free / zero donor vendoring invariants",
+                    "Strict training-free / zero donor vendoring invariants",
+                ),
+                (
+                    "arah-kernel-verify",
+                    "Formal tensor-kernel index, numerics, tile footprint & DRF/DLF verification",
+                ),
+                (
+                    "arah-zero-sgd",
+                    "Zero-SGD closed-form solvers (Ledoit-Wolf, James-Stein, MAP, conditional logit)",
+                ),
+                (
+                    "arah-experiment-plan",
+                    "PredictionCache + cross-tier VoI orthogonal planner & pre-registration",
+                ),
+                (
+                    "arah-taped-pebble",
+                    "Taped category pebbling bounds, cut-and-glue surgery, POCS & Markov mixing",
                 ),
                 (
                     "demotic-preflight",
-                    "Run Demotic preflight unit discipline & SHA-256 oracle verification",
+                    "Demotic v0.15.0 OpenBox brief, 98 tools, 56 Lean-4 proofs & 14 SHA-256 oracles",
+                ),
+                (
+                    "demotic-virtual-cell",
+                    "CellGemma closed-loop virtual-cell-to-structure, BSB paradox & bispecific escape",
+                ),
+                (
+                    "demotic-rerank",
+                    "Orthogonal all-atom physics multi-model reranker & G4 feasibility gates",
+                ),
+                (
+                    "demotic-preregister",
+                    "Pre-registered condition-parity lock, exposure guard & anytime e-process",
+                ),
+                (
+                    "demotic-mintfig",
+                    "Proof-carrying publication figure minting & manuscript claim-drift audit",
                 ),
                 (
                     "proof-bundle",
-                    "Require offline-verifiable arah-pce-v1 cryptographic proof bundle",
+                    "Offline-verifiable arah-pce-v1 cryptographic proof bundle",
                 ),
                 (
                     "continual-refine",
@@ -985,6 +1044,11 @@ impl AutocompletePopup {
             CompletionTrigger::TapeAnchor { query, .. } => [
                 ("tape://list", "Reference all live TapeStore proof drops"),
                 ("arah://bundles", "Reference sealed arah-pce-v1 proof bundles"),
+                ("arah://procedures", "Reference Arah v1.2.0 24 built-in procedures & guardrails"),
+                ("arah://prediction_cache", "Reference Arah v1.2.0 PredictionCache savings"),
+                ("demotic://capabilities", "Reference Demotic v0.15.0 manifest (98 tools · 56 proofs · 14 oracles)"),
+                ("demotic://workspace/poses", "Reference loaded Demotic workspace structures"),
+                ("demotic://workspace/ledger", "Reference Demotic SHA-256 provenance ledger"),
                 ("session://head", "Reference active Tree JSONL session head"),
                 ("guards", "Reference locked monotonic guards for this profile"),
             ]
