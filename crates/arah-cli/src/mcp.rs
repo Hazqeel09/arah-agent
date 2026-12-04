@@ -7,13 +7,17 @@
 //! Also exposes an official Antigravity MCP App (`ui://arah-agent/console.html`,
 //! `io.modelcontextprotocol/ui` + `com.google.antigravity/ui` `aux_pane` & `global` entrypoints).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use arah_remote::MCP_APP_HTML;
 
@@ -23,18 +27,52 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_APP_RESOURCE_URI: &str = "ui://arah-agent/console.html";
 pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
-/// Handles a single MCP JSON-RPC 2.0 request against `app`.
-/// Returns `Ok(None)` for notifications (requests without `id`).
-pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = msg
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    v.is_string() || v.is_i64() || v.is_u64()
+}
 
-    // JSON-RPC 2.0 notifications have no `id` and MUST NOT receive a response.
-    let req_id = id?;
+/// Handles a single MCP JSON-RPC 2.0 request object against `app`.
+/// Returns `None` for notifications (valid objects with no `id` field).
+pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value> {
+    if !msg.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "invalid request: expected JSON object" }
+        }));
+    }
+    let id_field = msg.get("id");
+    let jsonrpc_ok = msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let method_opt = msg.get("method").and_then(Value::as_str);
+
+    // JSON-RPC 2.0 notifications have no `id` key and MUST NOT receive a response.
+    let req_id = match id_field {
+        None => return None,
+        Some(v) if is_valid_jsonrpc_id(v) => v.clone(),
+        Some(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: 'id' must be a string or integer" }
+            }));
+        }
+    };
+
+    if !jsonrpc_ok {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32600, "message": "invalid request: 'jsonrpc' must be '2.0'" }
+        }));
+    }
+    let Some(method) = method_opt.filter(|m| !m.is_empty()) else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32600, "message": "invalid request: missing 'method'" }
+        }));
+    };
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => Ok(json!({
@@ -103,12 +141,16 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args_val = params.get("arguments");
             if name.is_empty() {
                 Err((-32602, "tools/call requires non-empty 'name'".into()))
+            } else if let Some(av) = args_val
+                && !av.is_object()
+            {
+                Err((
+                    -32602,
+                    "tools/call 'arguments' must be a JSON object".into(),
+                ))
             } else if name == "arah_console" {
                 let doc = app.doctor_report().await;
                 let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
@@ -117,7 +159,16 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                     "structuredContent": doc,
                     "isError": false
                 }))
+            } else if !app
+                .services
+                .pipeline
+                .list_specs()
+                .iter()
+                .any(|t| t.name == name)
+            {
+                Err((-32602, format!("unknown tool '{name}'")))
             } else {
+                let args = args_val.cloned().unwrap_or_else(|| json!({}));
                 let res = app.call_tool(name, args).await;
                 let text = if res.ok {
                     serde_json::to_string_pretty(&res.output).unwrap_or_else(|_| "ok".into())
@@ -139,28 +190,56 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                 }))
             }
         }
-        "resources/list" => Ok(json!({
-            "resources": [
-                {
+        "resources/list" => {
+            let mut resources = vec![
+                json!({
                     "uri": MCP_APP_RESOURCE_URI,
                     "name": "arah-agent Interactive Console",
                     "description": "MCP App HTML surface for Antigravity App side-panel & full-page verification console",
                     "mimeType": MCP_APP_MIME_TYPE
-                },
-                {
+                }),
+                json!({
                     "uri": "tape://list",
                     "name": "Live TapeStore Drops",
                     "description": "All verified structural Tape drops in the current workspace",
                     "mimeType": "application/json"
-                },
-                {
+                }),
+            ];
+            if app.services.vfs.list_schemes().iter().any(|s| s == "arah") {
+                resources.push(json!({
                     "uri": "arah://bundles",
                     "name": "Sealed arah-pce-v1 Proof Bundles",
                     "description": "Offline-auditable Proof-Carrying Execution bundles",
                     "mimeType": "application/json"
-                }
-            ]
-        })),
+                }));
+            }
+            Ok(json!({ "resources": resources }))
+        }
+        "resources/templates/list" => {
+            let mut templates = vec![
+                json!({
+                    "uriTemplate": "tape://{uid}",
+                    "name": "TapeStore Drop",
+                    "description": "Read a specific verified Tape drop by UID",
+                    "mimeType": "application/json"
+                }),
+                json!({
+                    "uriTemplate": "file://{path}",
+                    "name": "Workspace File",
+                    "description": "Read a workspace-scoped file safely via InternalVFS",
+                    "mimeType": "text/plain"
+                }),
+            ];
+            if app.services.vfs.list_schemes().iter().any(|s| s == "arah") {
+                templates.push(json!({
+                    "uriTemplate": "arah://{resource}",
+                    "name": "Arah Verification Artifact",
+                    "description": "Read Arah Director / proof bundle resources",
+                    "mimeType": "application/json"
+                }));
+            }
+            Ok(json!({ "resourceTemplates": templates }))
+        }
         "resources/read" => {
             let uri = params
                 .get("uri")
@@ -176,13 +255,23 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                 }))
             } else if !uri.is_empty() {
                 match app.services.vfs.read(uri).await {
-                    Ok(content) => Ok(json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "text/plain",
-                            "text": content
-                        }]
-                    })),
+                    Ok(content) => {
+                        let mime = if uri.starts_with("tape://")
+                            || uri.starts_with("arah://")
+                            || uri.ends_with(".json")
+                        {
+                            "application/json"
+                        } else {
+                            "text/plain"
+                        };
+                        Ok(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": mime,
+                                "text": content
+                            }]
+                        }))
+                    }
                     Err(e) => Err((-32002, format!("resource read failed for '{uri}': {e}"))),
                 }
             } else {
@@ -250,12 +339,52 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
     Some(response)
 }
 
+/// Handles either a single JSON-RPC 2.0 request object or a JSON-RPC 2.0 batch array.
+pub async fn handle_mcp_payload(app: &ArahAgentApp, payload: &Value) -> Option<Value> {
+    match payload {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "invalid request: empty batch" }
+                }));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(resp) = handle_mcp_request(app, item).await {
+                    out.push(resp);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Array(out))
+            }
+        }
+        other => handle_mcp_request(app, other).await,
+    }
+}
+
 /// Runs the official MCP 2025-03-26 NDJSON JSON-RPC 2.0 server over `stdin`/`stdout`.
+/// Dispatches concurrent requests bounded by a semaphore through a single serialized stdout writer.
 pub async fn run_mcp_stdio_server(app: Arc<ArahAgentApp>) -> Result<()> {
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(bytes) = out_rx.recv().await {
+            if stdout.write_all(&bytes).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let sem = Arc::new(Semaphore::new(16));
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     loop {
         line.clear();
@@ -277,18 +406,29 @@ pub async fn run_mcp_stdio_server(app: Arc<ArahAgentApp>) -> Result<()> {
                 });
                 let mut bytes = serde_json::to_vec(&err_resp)?;
                 bytes.push(b'\n');
-                stdout.write_all(&bytes).await?;
-                stdout.flush().await?;
+                let _ = out_tx.send(bytes).await;
                 continue;
             }
         };
-        if let Some(resp) = handle_mcp_request(&app, &msg).await {
-            let mut bytes = serde_json::to_vec(&resp)?;
-            bytes.push(b'\n');
-            stdout.write_all(&bytes).await?;
-            stdout.flush().await?;
-        }
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let app_c = Arc::clone(&app);
+        let tx_c = out_tx.clone();
+        in_flight.spawn(async move {
+            let _p = permit;
+            if let Some(resp) = handle_mcp_payload(&app_c, &msg).await
+                && let Ok(mut bytes) = serde_json::to_vec(&resp)
+            {
+                bytes.push(b'\n');
+                let _ = tx_c.send(bytes).await;
+            }
+        });
     }
+
+    while in_flight.join_next().await.is_some() {}
+    drop(out_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -301,11 +441,23 @@ pub struct McpSetupOutcome {
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp.arah");
-    fs::write(&tmp, content)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot write file without parent: {}", path.display()))?;
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = parent.join(format!(
+        ".{fname}.arah.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let mut f = File::create(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -314,24 +466,35 @@ fn merge_json_mcp_server(path: &Path, server_key: &str, entry: Value) -> Result<
     let mut root: Value = if path.exists() {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "refusing to overwrite malformed JSON in {} (fix syntax first)",
+                    path.display()
+                )
+            })?
+        }
     } else {
         json!({})
     };
-    if !root.is_object() {
-        root = json!({});
-    }
-    let obj = root.as_object_mut().expect("object");
+    let Some(obj) = root.as_object_mut() else {
+        bail!(
+            "refusing to overwrite {}: root JSON value must be an object",
+            path.display()
+        );
+    };
     let servers = obj
         .entry("mcpServers")
         .or_insert_with(|| Value::Object(Map::new()));
-    if !servers.is_object() {
-        *servers = Value::Object(Map::new());
-    }
-    servers
-        .as_object_mut()
-        .expect("mcpServers map")
-        .insert(server_key.to_string(), entry);
+    let Some(servers_map) = servers.as_object_mut() else {
+        bail!(
+            "refusing to overwrite {}: 'mcpServers' must be a JSON object",
+            path.display()
+        );
+    };
+    servers_map.insert(server_key.to_string(), entry);
     let formatted = serde_json::to_string_pretty(&root)? + "\n";
     atomic_write_file(path, &formatted)
 }
@@ -355,7 +518,8 @@ When working in this workspace, prefer the connected **`arah-agent`** MCP server
 }
 
 /// Atomically installs `arah-agent mcp` into Antigravity, Claude Code, Codex CLI, or Kimi Code
-/// config files (preserving all existing MCP servers!) plus the Arah paradigm skill file.
+/// config files (preserving all existing MCP servers and refusing to wipe malformed configs!)
+/// plus the Arah paradigm skill file.
 pub fn install_mcp_bridge(
     target: &str,
     workspace: &Path,
@@ -363,6 +527,7 @@ pub fn install_mcp_bridge(
     global: bool,
 ) -> Result<McpSetupOutcome> {
     let norm = target.trim().to_ascii_lowercase();
+    let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| {
@@ -376,7 +541,7 @@ pub fn install_mcp_bridge(
         "--profile".to_string(),
         profile.to_string(),
         "--workspace".to_string(),
-        workspace.display().to_string(),
+        canon_ws.display().to_string(),
         "mcp".to_string(),
     ];
 
@@ -384,19 +549,32 @@ pub fn install_mcp_bridge(
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
 
-    let skill_path = workspace
-        .join(".agents")
-        .join("skills")
-        .join("arah-agent")
-        .join("SKILL.md");
+    let skill_path = if global {
+        let h = home
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
+        h.join(".agents")
+            .join("skills")
+            .join("arah-agent")
+            .join("SKILL.md")
+    } else {
+        canon_ws
+            .join(".agents")
+            .join("skills")
+            .join("arah-agent")
+            .join("SKILL.md")
+    };
 
     match norm.as_str() {
         "antigravity" | "agy" => {
             let cfg_path = if global {
-                let h = home.ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
-                h.join(".gemini").join("config").join("mcp_config.json")
+                let gem_dir = std::env::var_os("GEMINI_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| home.map(|h| h.join(".gemini")))
+                    .ok_or_else(|| anyhow::anyhow!("HOME/GEMINI_HOME not set for --global"))?;
+                gem_dir.join("config").join("mcp_config.json")
             } else {
-                workspace.join(".agents").join("mcp_config.json")
+                canon_ws.join(".agents").join("mcp_config.json")
             };
             merge_json_mcp_server(
                 &cfg_path,
@@ -412,11 +590,20 @@ pub fn install_mcp_bridge(
                 target: "antigravity".into(),
                 config_path: cfg_path,
                 skill_path: Some(skill_path),
-                next_step: "Open Antigravity CLI (`agy`) or Antigravity App in this workspace — it will use your Antigravity subscription with all arah-agent tools & the Arah paradigm skill!".into(),
+                next_step: "Open Antigravity CLI (`agy`) or Antigravity App in this workspace: it will use your Antigravity subscription with all arah-agent tools and the Arah paradigm skill.".into(),
             })
         }
         "claude" | "claude-code" => {
-            let cfg_path = workspace.join(".mcp.json");
+            let cfg_path = if global {
+                if let Some(cdir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+                    cdir.join("claude.json")
+                } else {
+                    let h = home.ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
+                    h.join(".claude.json")
+                }
+            } else {
+                canon_ws.join(".mcp.json")
+            };
             merge_json_mcp_server(
                 &cfg_path,
                 "arah-agent",
@@ -430,15 +617,18 @@ pub fn install_mcp_bridge(
                 target: "claude".into(),
                 config_path: cfg_path,
                 skill_path: Some(skill_path),
-                next_step: "Run `claude` in this workspace — native Claude Code uses your Claude Pro/Max subscription compliantly while calling all arah-agent MCP tools!".into(),
+                next_step: "Run `claude` in this workspace: native Claude Code uses your Claude Pro/Max subscription compliantly while calling all arah-agent MCP tools.".into(),
             })
         }
         "kimi" | "kimi-code" => {
             let cfg_path = if global {
-                let h = home.ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
-                h.join(".kimi-code").join("mcp.json")
+                let kimi_dir = std::env::var_os("KIMI_CODE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| home.map(|h| h.join(".kimi-code")))
+                    .ok_or_else(|| anyhow::anyhow!("HOME/KIMI_CODE_HOME not set for --global"))?;
+                kimi_dir.join("mcp.json")
             } else {
-                workspace.join(".kimi").join("mcp.json")
+                canon_ws.join(".kimi").join("mcp.json")
             };
             merge_json_mcp_server(
                 &cfg_path,
@@ -453,15 +643,18 @@ pub fn install_mcp_bridge(
                 target: "kimi".into(),
                 config_path: cfg_path,
                 skill_path: Some(skill_path),
-                next_step: "Run `kimi` (or select `Kimi Code` inside `arah-agent /login`) to use your Kimi subscription with all arah-agent tools!".into(),
+                next_step: "Run `kimi` (or select `Kimi Code` inside `arah-agent /login`) to use your Kimi subscription with all arah-agent tools.".into(),
             })
         }
         "codex" => {
             let cfg_path = if global {
-                let h = home.ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
-                h.join(".codex").join("config.toml")
+                let codex_dir = std::env::var_os("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| home.map(|h| h.join(".codex")))
+                    .ok_or_else(|| anyhow::anyhow!("HOME/CODEX_HOME not set for --global"))?;
+                codex_dir.join("config.toml")
             } else {
-                workspace.join(".codex").join("config.toml")
+                canon_ws.join(".codex").join("config.toml")
             };
             let existing = if cfg_path.exists() {
                 fs::read_to_string(&cfg_path)?
@@ -471,8 +664,12 @@ pub fn install_mcp_bridge(
             let mut doc: toml::Value = if existing.trim().is_empty() {
                 toml::Value::Table(toml::map::Map::new())
             } else {
-                toml::from_str(&existing)
-                    .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()))
+                toml::from_str(&existing).with_context(|| {
+                    format!(
+                        "refusing to overwrite malformed TOML in {} (fix syntax first)",
+                        cfg_path.display()
+                    )
+                })?
             };
             let root = doc
                 .as_table_mut()
@@ -480,26 +677,26 @@ pub fn install_mcp_bridge(
             let mcp_tbl = root
                 .entry("mcp_servers".to_string())
                 .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-            if !mcp_tbl.is_table() {
-                *mcp_tbl = toml::Value::Table(toml::map::Map::new());
-            }
+            let Some(mcp_map) = mcp_tbl.as_table_mut() else {
+                bail!(
+                    "refusing to overwrite {}: 'mcp_servers' must be a TOML table",
+                    cfg_path.display()
+                );
+            };
             let mut srv = toml::map::Map::new();
             srv.insert("command".to_string(), toml::Value::String(exe));
             srv.insert(
                 "args".to_string(),
                 toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
             );
-            mcp_tbl
-                .as_table_mut()
-                .expect("table")
-                .insert("arah_agent".to_string(), toml::Value::Table(srv));
+            mcp_map.insert("arah_agent".to_string(), toml::Value::Table(srv));
             atomic_write_file(&cfg_path, &toml::to_string_pretty(&doc)?)?;
             atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile))?;
             Ok(McpSetupOutcome {
                 target: "codex".into(),
                 config_path: cfg_path,
                 skill_path: Some(skill_path),
-                next_step: "Run `codex` (or select `OpenAI Codex` inside `arah-agent /login`) to use your ChatGPT Plus/Pro subscription with all arah-agent tools!".into(),
+                next_step: "Run `codex` (or select `OpenAI Codex` inside `arah-agent /login`) to use your ChatGPT Plus/Pro subscription with all arah-agent tools.".into(),
             })
         }
         other => bail!(

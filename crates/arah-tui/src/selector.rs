@@ -9,7 +9,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crate::autocomplete::fuzzy_score;
 use crate::editor::{LineInputState, sanitize_paste_text};
 use crate::terminal::{DockFrame, InlineDock, terminal_size_clamped};
-use crate::theme::{ResolvedTheme, display_width, scroll_tail_to_width, truncate_to_width};
+use crate::theme::{ResolvedTheme, display_width, truncate_to_width};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectItem {
@@ -25,6 +25,7 @@ pub struct SelectorState {
     pub subtitle: String,
     pub items: Vec<SelectItem>,
     pub filter: String,
+    filter_input: LineInputState,
     pub filtered_indices: Vec<usize>,
     pub selected: usize,
     pub scroll_offset: usize,
@@ -45,6 +46,7 @@ impl SelectorState {
             subtitle: subtitle.into(),
             items,
             filter: String::new(),
+            filter_input: LineInputState::new(""),
             filtered_indices,
             selected: 0,
             scroll_offset: 0,
@@ -64,8 +66,8 @@ impl SelectorState {
         }
     }
 
-    pub fn set_filter(&mut self, q: &str) {
-        self.filter = q.to_string();
+    fn apply_filter_now(&mut self) {
+        self.filter = self.filter_input.text().to_string();
         if self.filter.trim().is_empty() {
             self.filtered_indices = (0..self.items.len()).collect();
         } else {
@@ -86,6 +88,11 @@ impl SelectorState {
         }
         self.selected = 0;
         self.scroll_offset = 0;
+    }
+
+    pub fn set_filter(&mut self, q: &str) {
+        self.filter_input = LineInputState::new(q);
+        self.apply_filter_now();
     }
 
     pub fn move_up(&mut self) {
@@ -177,15 +184,15 @@ impl SelectorState {
             let search_prefix = " Filter: ";
             let prompt_w = display_width(search_prefix);
             let avail = inner_w.saturating_sub(prompt_w + 1).max(1);
-            // Horizontal left-scroll (`scroll_tail_to_width`) keeps active typing visible!
-            let shown = if self.filter.is_empty() {
-                truncate_to_width("type to filter...", avail)
+            let (shown, caret_off) = if self.filter_input.is_empty() {
+                (truncate_to_width("type to filter...", avail), 0)
             } else {
-                scroll_tail_to_width(&self.filter, avail)
+                self.filter_input
+                    .visible_window(self.filter_input.text(), avail)
             };
             let pad = inner_w.saturating_sub(prompt_w + display_width(&shown));
             let row_idx = lines.len();
-            let text_sgr = if self.filter.is_empty() {
+            let text_sgr = if self.filter_input.is_empty() {
                 &theme.dim_sgr
             } else {
                 &theme.fg_sgr
@@ -199,13 +206,7 @@ impl SelectorState {
                 theme.reset_sgr,
                 theme.paint(&theme.border_sgr, "│")
             ));
-            let caret_col = 1
-                + prompt_w
-                + if self.filter.is_empty() {
-                    0
-                } else {
-                    display_width(&shown)
-                };
+            let caret_col = 1 + prompt_w + caret_off;
             cursor = Some((row_idx, caret_col.min(w.saturating_sub(2))));
             lines.push(theme.paint(&theme.border_sgr, &format!("├{}┤", "─".repeat(inner_w))));
         }
@@ -457,16 +458,59 @@ where
                             cb(item, theme);
                         }
                     }
+                    (KeyCode::Left, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL)
+                        if state.searchable =>
+                    {
+                        state.filter_input.move_left();
+                    }
+                    (KeyCode::Right, _) | (KeyCode::Char('f'), KeyModifiers::CONTROL)
+                        if state.searchable =>
+                    {
+                        state.filter_input.move_right();
+                    }
+                    (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL)
+                        if state.searchable =>
+                    {
+                        state.filter_input.move_home();
+                    }
+                    (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL)
+                        if state.searchable =>
+                    {
+                        state.filter_input.move_end();
+                    }
+                    (KeyCode::Delete, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL)
+                        if state.searchable =>
+                    {
+                        state.filter_input.delete_forward();
+                        state.apply_filter_now();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Char('w'), KeyModifiers::CONTROL) if state.searchable => {
+                        state.filter_input.delete_word_backward();
+                        state.apply_filter_now();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Char('k'), KeyModifiers::CONTROL) if state.searchable => {
+                        state.filter_input.kill_to_end();
+                        state.apply_filter_now();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
                     (KeyCode::Char('u'), KeyModifiers::CONTROL) if state.searchable => {
-                        state.set_filter("");
+                        state.filter_input.clear();
+                        state.apply_filter_now();
                         if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
                             cb(item, theme);
                         }
                     }
                     (KeyCode::Backspace, _) if state.searchable => {
-                        let mut q = state.filter.clone();
-                        q.pop();
-                        state.set_filter(&q);
+                        state.filter_input.backspace();
+                        state.apply_filter_now();
                         if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
                             cb(item, theme);
                         }
@@ -476,9 +520,8 @@ where
                             && !m.contains(KeyModifiers::CONTROL)
                             && !m.contains(KeyModifiers::ALT) =>
                     {
-                        let mut q = state.filter.clone();
-                        q.push(c);
-                        state.set_filter(&q);
+                        state.filter_input.insert_char(c);
+                        state.apply_filter_now();
                         if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
                             cb(item, theme);
                         }
@@ -493,9 +536,8 @@ where
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let mut q = state.filter.clone();
-                q.push_str(&clean);
-                state.set_filter(&q);
+                state.filter_input.insert_str(&clean);
+                state.apply_filter_now();
                 if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
                     cb(item, theme);
                 }

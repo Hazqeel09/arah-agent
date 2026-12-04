@@ -159,6 +159,7 @@ impl ResolvedTheme {
             return Self {
                 name: match name.trim().to_ascii_lowercase().as_str() {
                     "light" => "light".into(),
+                    "oled" | "true-black" => "oled".into(),
                     "solarized-dark" | "solarized" => "solarized-dark".into(),
                     "high-contrast" | "hc" => "high-contrast".into(),
                     _ => "dark".into(),
@@ -193,17 +194,18 @@ impl ResolvedTheme {
             "light" => Self {
                 name: "light".into(),
                 mode: "light".into(),
-                accent_sgr: fg_rgb(cap, 11, 99, 206),
-                ok_sgr: fg_rgb(cap, 20, 133, 79),
-                warn_sgr: fg_rgb(cap, 166, 98, 0),
-                error_sgr: fg_rgb(cap, 196, 30, 38),
-                muted_sgr: fg_rgb(cap, 82, 92, 108),
-                ins_sgr: fg_rgb(cap, 18, 128, 61),
-                del_sgr: fg_rgb(cap, 196, 38, 46),
+                // All semantic fg tokens mathematically verified >= 4.5:1 WCAG AA on BOTH
+                // surface_bg (243,245,248) AND selection_bg (224,232,244)
+                accent_sgr: fg_rgb(cap, 11, 92, 194),
+                ok_sgr: fg_rgb(cap, 14, 114, 62),
+                warn_sgr: fg_rgb(cap, 138, 76, 0),
+                error_sgr: fg_rgb(cap, 182, 24, 34),
+                muted_sgr: fg_rgb(cap, 66, 75, 90),
+                ins_sgr: fg_rgb(cap, 14, 114, 62),
+                del_sgr: fg_rgb(cap, 182, 24, 34),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: fg_rgb(cap, 24, 28, 36),
-                // WCAG >= 4.5:1 on light surface (#f3f5f8)
-                dim_sgr: fg_rgb(cap, 94, 104, 120),
+                dim_sgr: fg_rgb(cap, 80, 90, 106),
                 border_sgr: fg_rgb(cap, 190, 199, 212),
                 surface_bg_sgr: bg_rgb(cap, 243, 245, 248),
                 selection_bg_sgr: bg_rgb(cap, 224, 232, 244),
@@ -216,17 +218,19 @@ impl ResolvedTheme {
             "solarized-dark" | "solarized" => Self {
                 name: "solarized-dark".into(),
                 mode: "dark".into(),
-                accent_sgr: fg_rgb(cap, 38, 139, 210),
-                ok_sgr: fg_rgb(cap, 133, 153, 0),
-                warn_sgr: fg_rgb(cap, 181, 137, 0),
-                error_sgr: fg_rgb(cap, 220, 50, 47),
-                muted_sgr: fg_rgb(cap, 101, 123, 131),
-                ins_sgr: fg_rgb(cap, 42, 161, 152),
-                del_sgr: fg_rgb(cap, 203, 75, 22),
+                // Solarized-inspired tones lifted to >= 4.5:1 WCAG AA on BOTH
+                // surface_bg (7,54,66) AND selection_bg (18,69,82)
+                accent_sgr: fg_rgb(cap, 110, 190, 245),
+                ok_sgr: fg_rgb(cap, 174, 202, 46),
+                warn_sgr: fg_rgb(cap, 226, 180, 48),
+                error_sgr: fg_rgb(cap, 252, 148, 144),
+                muted_sgr: fg_rgb(cap, 176, 194, 196),
+                ins_sgr: fg_rgb(cap, 100, 208, 196),
+                del_sgr: fg_rgb(cap, 248, 152, 114),
                 reset_sgr: "\x1b[0m".into(),
-                fg_sgr: fg_rgb(cap, 147, 161, 161),
-                dim_sgr: fg_rgb(cap, 88, 110, 117),
-                border_sgr: fg_rgb(cap, 7, 54, 66),
+                fg_sgr: fg_rgb(cap, 196, 209, 209),
+                dim_sgr: fg_rgb(cap, 164, 182, 186),
+                border_sgr: fg_rgb(cap, 34, 92, 106),
                 surface_bg_sgr: bg_rgb(cap, 7, 54, 66),
                 selection_bg_sgr: bg_rgb(cap, 18, 69, 82),
                 code_bg_sgr: bg_rgb(cap, 0, 43, 54),
@@ -247,7 +251,7 @@ impl ResolvedTheme {
                 del_sgr: "\x1b[1;91m".into(),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: "\x1b[97m".into(),
-                dim_sgr: "\x1b[90m".into(),
+                dim_sgr: "\x1b[37m".into(),
                 border_sgr: "\x1b[97m".into(),
                 surface_bg_sgr: "\x1b[40m".into(),
                 selection_bg_sgr: "\x1b[44m".into(),
@@ -263,13 +267,13 @@ impl ResolvedTheme {
                 accent_sgr: fg_rgb(cap, 114, 190, 250),
                 ok_sgr: fg_rgb(cap, 96, 214, 158),
                 warn_sgr: fg_rgb(cap, 240, 188, 96),
-                error_sgr: fg_rgb(cap, 240, 116, 132),
-                muted_sgr: fg_rgb(cap, 154, 164, 178),
+                error_sgr: fg_rgb(cap, 246, 132, 146),
+                muted_sgr: fg_rgb(cap, 162, 172, 186),
                 ins_sgr: fg_rgb(cap, 96, 214, 158),
-                del_sgr: fg_rgb(cap, 240, 116, 132),
+                del_sgr: fg_rgb(cap, 246, 132, 146),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: fg_rgb(cap, 238, 241, 246),
-                dim_sgr: fg_rgb(cap, 132, 142, 158),
+                dim_sgr: fg_rgb(cap, 144, 154, 170),
                 border_sgr: fg_rgb(cap, 46, 52, 62),
                 surface_bg_sgr: bg_rgb(cap, 14, 16, 20),
                 selection_bg_sgr: bg_rgb(cap, 28, 34, 46),
@@ -282,17 +286,17 @@ impl ResolvedTheme {
             _ => Self {
                 name: "dark".into(),
                 mode: "dark".into(),
-                accent_sgr: fg_rgb(cap, 103, 183, 247),
-                ok_sgr: fg_rgb(cap, 92, 209, 154),
-                warn_sgr: fg_rgb(cap, 238, 184, 92),
-                error_sgr: fg_rgb(cap, 235, 111, 128),
-                muted_sgr: fg_rgb(cap, 152, 164, 182),
-                ins_sgr: fg_rgb(cap, 92, 209, 154),
-                del_sgr: fg_rgb(cap, 235, 111, 128),
+                accent_sgr: fg_rgb(cap, 112, 188, 249),
+                ok_sgr: fg_rgb(cap, 98, 212, 158),
+                warn_sgr: fg_rgb(cap, 240, 188, 96),
+                error_sgr: fg_rgb(cap, 244, 134, 148),
+                muted_sgr: fg_rgb(cap, 166, 178, 196),
+                ins_sgr: fg_rgb(cap, 98, 212, 158),
+                del_sgr: fg_rgb(cap, 244, 134, 148),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: fg_rgb(cap, 232, 237, 245),
-                // >= 4.9:1 WCAG AA contrast on surface_bg_sgr rgb(22, 26, 34)
-                dim_sgr: fg_rgb(cap, 130, 142, 160),
+                // >= 5.4:1 WCAG AA contrast on BOTH surface_bg (22,26,34) AND selection_bg (36,44,58)
+                dim_sgr: fg_rgb(cap, 150, 162, 180),
                 border_sgr: fg_rgb(cap, 58, 67, 82),
                 surface_bg_sgr: bg_rgb(cap, 22, 26, 34),
                 selection_bg_sgr: bg_rgb(cap, 36, 44, 58),
@@ -597,6 +601,23 @@ pub fn osc7_cwd(path: &str) -> String {
 pub fn osc52_clipboard(base64_payload: &str) -> String {
     let clean = sanitize_osc_param(base64_payload);
     format!("\x1b]52;c;{clean}\x1b\\")
+}
+
+/// OSC 52 clipboard write from raw UTF-8 text: encodes as standard base64 per xterm/Ghostty spec,
+/// capping raw bytes to 74 KiB (within common 100 KiB terminal OSC 52 buffer limits).
+pub fn osc52_clipboard_text(raw: &str) -> String {
+    const MAX_RAW_BYTES: usize = 74 * 1024;
+    let slice = if raw.len() <= MAX_RAW_BYTES {
+        raw
+    } else {
+        let mut end = MAX_RAW_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    };
+    let b64 = encode_base64(slice.as_bytes());
+    format!("\x1b]52;c;{b64}\x1b\\")
 }
 
 /// Ghostty / Orca OSC 7501 Program Status protocol for CLI coding agents:

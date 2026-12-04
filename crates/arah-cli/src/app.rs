@@ -1,20 +1,21 @@
 //! `ArahAgentApp`: composition root wiring config, tape, spatiotemporal microkernel,
 //! core engine, runtime, plugins (built-in + external JSON-RPC), and remote E2EE RPC.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
     AbortSignal, AcpSubscriptionProvider, AgentLoop, ByosKind, ClaudeCliProvider,
     CodexAppServerProvider, ContextManager, ContinualHarness, HashlineEditor, InternalVFS,
     LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink, SubagentSupervisor,
-    ToolExecutionPipeline, TtsrEngine, build_provider, is_byos_provider_name, probe_all_byos_clis,
-    resolve_api_key,
+    ToolExecutionPipeline, TtsrEngine, build_provider, default_arah_mcp_injection_for,
+    is_byos_provider_name, probe_all_byos_clis, resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -26,6 +27,7 @@ use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, Orchestr
 use arah_tape::{
     LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
 };
+use arah_tui::{is_currency_amount_query, is_path_word};
 use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 /// Shared `(steering_queue, followup_queue)` pair for live mid-turn interactive steering.
@@ -172,7 +174,7 @@ impl ArahAgentApp {
         }
     }
 
-    /// Hot-switches the active JSONL session store in-place (preserving shared VFS & pipeline locks).
+    /// Hot-switches the active JSONL session store in-place and re-attaches it to InternalVFS.
     pub fn switch_session(&self, session_id: Option<&str>) -> Result<String> {
         let opened = SessionStore::open_or_create(
             self.sessions_dir(),
@@ -180,11 +182,14 @@ impl ArahAgentApp {
             &format!("arah-agent ({})", self.config.profile.name),
         )?;
         let new_id = opened.session_id().to_string();
-        let mut guard = self
-            .session
-            .write()
-            .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-        *guard = opened;
+        {
+            let mut guard = self
+                .session
+                .write()
+                .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+            *guard = opened;
+        }
+        self.services.vfs.attach_session(Arc::clone(&self.session));
         Ok(new_id)
     }
 
@@ -222,13 +227,24 @@ impl ArahAgentApp {
         let unresolved_gates = self.services.dag.unresolved_gate_count().unwrap_or(0);
         let subagents = self.services.subagents.list().await;
         let cur_provider = self.current_provider();
-        let cred_configured = if cur_provider.name == "mock"
+        let cred_configured = if let Some(kind) = ByosKind::from_provider_name(&cur_provider.name) {
+            if !cur_provider.cli_binary.trim().is_empty() {
+                arah_core::find_executable_in_path(
+                    cur_provider
+                        .cli_binary
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default(),
+                )
+                .is_some()
+            } else {
+                arah_core::probe_byos_cli(kind).installed
+            }
+        } else if cur_provider.name == "mock"
             || cur_provider.name == "ollama"
             || cur_provider.api_key_env.trim().is_empty()
         {
             true
-        } else if let Some(kind) = ByosKind::from_provider_name(&cur_provider.name) {
-            arah_core::probe_byos_cli(kind).installed
         } else {
             resolve_api_key(&cur_provider.api_key_env, None).is_some()
         };
@@ -350,7 +366,7 @@ impl ArahAgentApp {
             .execute_one(
                 &snap,
                 ToolCallRequest {
-                    call_id: format!("cli_{}", std::process::id()),
+                    call_id: format!("cli_{}", Uuid::new_v4().simple()),
                     name: name.to_string(),
                     arguments,
                 },
@@ -445,26 +461,260 @@ impl ArahAgentApp {
         agent.run_turn(prompt, goal).await
     }
 
-    /// Builds the active `LlmProvider` pinned to this app's canonical `workspace`.
+    /// Builds the active `LlmProvider` pinned to this app's canonical `workspace` and `profile`.
     pub fn build_provider_for_workspace(
         &self,
         cfg: &ProviderConfig,
     ) -> Result<Arc<dyn LlmProvider>> {
         if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
+            let mcp_inj = default_arah_mcp_injection_for(
+                Some(&self.config.profile.name),
+                Some(&self.workspace),
+            );
             return match kind {
                 ByosKind::Antigravity | ByosKind::Kimi | ByosKind::CustomAcp => Ok(Arc::new(
                     AcpSubscriptionProvider::new(kind, cfg.clone())
-                        .with_workspace(self.workspace.clone()),
+                        .with_workspace(self.workspace.clone())
+                        .with_mcp_injection(mcp_inj),
                 )),
                 ByosKind::Codex => Ok(Arc::new(
-                    CodexAppServerProvider::new(cfg.clone()).with_workspace(self.workspace.clone()),
+                    CodexAppServerProvider::new(cfg.clone())
+                        .with_workspace(self.workspace.clone())
+                        .with_mcp_injection(mcp_inj),
                 )),
                 ByosKind::Claude => Ok(Arc::new(
-                    ClaudeCliProvider::new(cfg.clone()).with_workspace(self.workspace.clone()),
+                    ClaudeCliProvider::new(cfg.clone())
+                        .with_workspace(self.workspace.clone())
+                        .with_mcp_injection(mcp_inj),
                 )),
             };
         }
         build_provider(cfg, None)
+    }
+
+    /// Lists workspace-relative files (excluding VCS / build dirs) for `@file` autocomplete.
+    pub fn list_workspace_files(&self, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.workspace.clone()];
+        let cap = limit.clamp(1, 2000);
+        while let Some(dir) = stack.pop() {
+            if out.len() >= cap {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                if out.len() >= cap {
+                    break;
+                }
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                if matches!(
+                    name,
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | ".arah-agent"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                ) {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(rel) = p.strip_prefix(&self.workspace) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Expands `@file`, `$skill`, and `#anchor` mentions cleanly for TUI, REPL, and Web Console.
+    /// Respects path/currency guards (never expands emails, `/usr/bin`, or `$100`).
+    pub async fn expand_prompt_mentions(&self, prompt: &str) -> String {
+        let mut attached_sections: Vec<String> = Vec::new();
+        let mut seen_files: BTreeSet<String> = BTreeSet::new();
+        let mut seen_skills: BTreeSet<String> = BTreeSet::new();
+        let mut seen_anchors: BTreeSet<String> = BTreeSet::new();
+
+        for raw_tok in prompt.split_whitespace() {
+            let tok = raw_tok
+                .trim_start_matches(['(', '[', '{', '"', '\''])
+                .trim_end_matches([')', ']', '}', ',', '.', ';', ':', '!', '?', '"', '\'']);
+            if tok.len() < 2 {
+                continue;
+            }
+            if let Some(rel) = tok.strip_prefix('@') {
+                if rel.is_empty()
+                    || rel.contains('@')
+                    || is_path_word(tok)
+                    || seen_files.len() >= 4
+                    || !seen_files.insert(rel.to_string())
+                {
+                    continue;
+                }
+                if let Ok(content) = self.services.vfs.read(&format!("file://{rel}")).await {
+                    let snippet: String = content.chars().take(12_000).collect();
+                    let truncated = if content.chars().count() > 12_000 {
+                        "\n... [truncated]"
+                    } else {
+                        ""
+                    };
+                    attached_sections.push(format!(
+                        "[Attached File: {rel}]\n```\n{snippet}{truncated}\n```"
+                    ));
+                }
+            } else if let Some(skill_raw) = tok.strip_prefix('$') {
+                if skill_raw.is_empty()
+                    || is_currency_amount_query(skill_raw)
+                    || seen_skills.len() >= 3
+                {
+                    continue;
+                }
+                let skill = skill_raw.to_ascii_lowercase();
+                if !seen_skills.insert(skill.clone()) {
+                    continue;
+                }
+                if let Some(text) = self.resolve_skill_body(&skill) {
+                    attached_sections.push(format!("[Active Skill: ${skill}]\n{text}"));
+                }
+            } else if let Some(anchor) = tok.strip_prefix('#') {
+                if anchor.is_empty() || seen_anchors.len() >= 3 {
+                    continue;
+                }
+                if !seen_anchors.insert(anchor.to_string()) {
+                    continue;
+                }
+                if let Some(body) = self.resolve_anchor_body(anchor).await {
+                    attached_sections.push(format!("[Attached Anchor: #{anchor}]\n{body}"));
+                }
+            }
+        }
+
+        if attached_sections.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{prompt}\n\n{}", attached_sections.join("\n\n"))
+        }
+    }
+
+    fn resolve_skill_body(&self, skill: &str) -> Option<String> {
+        let builtin = match skill {
+            "arah-paradigm" | "arah" => Some(
+                "Operate strictly under the Arah training-free verification paradigm: prefer OS-isolated Author/Verifier execution, rank candidates with the Arah Director, never fall back to conventional fine-tuning or donor vendoring, and verify structural claims against TapeStore and arah-pce-v1 receipts.",
+            ),
+            "demotic-paradigm" | "demotic" => Some(
+                "Operate strictly under Demotic scientific verification discipline: pass preflight unit checks, require multi-draw stability confirmation, and audit every quantitative claim against SHA-256 oracle receipts.",
+            ),
+            "director-rank" => Some(
+                "Invoke the Arah Director ranking flow to score candidate models/plans strictly on verified objective receipts rather than heuristics.",
+            ),
+            "verify-tape" => Some(
+                "Verify TapeGraphIR topology, acyclicity, and drop integrity via `tape_verify_graph` before executing or certifying results.",
+            ),
+            "audit-proof" => Some(
+                "Audit sealed `arah-pce-v1` proof bundles offline and distinguish `structural` vs `certified` verification receipts honestly.",
+            ),
+            "watchdog-check" => Some(
+                "Inspect live GPU/RAM/CPU telemetry via `watchdog_status` before launching heavy compute or multi-venv experiments.",
+            ),
+            _ => None,
+        };
+        if let Some(b) = builtin {
+            return Some(b.to_string());
+        }
+        // Check workspace `.agents/skills/<skill>/SKILL.md` then `~/.agents/skills/<skill>/SKILL.md`
+        let safe_name: String = skill
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_name.is_empty() {
+            return None;
+        }
+        let ws_skill = self
+            .workspace
+            .join(".agents")
+            .join("skills")
+            .join(&safe_name)
+            .join("SKILL.md");
+        if ws_skill.is_file()
+            && let Ok(txt) = std::fs::read_to_string(&ws_skill)
+        {
+            return Some(txt.chars().take(6000).collect());
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        {
+            let global_skill = home
+                .join(".agents")
+                .join("skills")
+                .join(&safe_name)
+                .join("SKILL.md");
+            if global_skill.is_file()
+                && let Ok(txt) = std::fs::read_to_string(&global_skill)
+            {
+                return Some(txt.chars().take(6000).collect());
+            }
+        }
+        if let Ok(cont) = self.services.continual.read()
+            && let Some(digest) = cont.render_digest(&safe_name, 3)
+            && !digest.trim().is_empty()
+        {
+            return Some(digest);
+        }
+        None
+    }
+
+    async fn resolve_anchor_body(&self, anchor: &str) -> Option<String> {
+        let lower = anchor.to_ascii_lowercase();
+        if lower == "guards" {
+            let guards = self.services.pipeline.guard_ids();
+            return Some(format!(
+                "Active monotonic guards ({}): {}",
+                guards.len(),
+                guards.join(", ")
+            ));
+        }
+        if lower == "proof" || lower == "proofs" || lower == "bundles" {
+            let bundles = self.list_proof_bundles();
+            return Some(format!(
+                "Sealed proof bundles ({}): {}",
+                bundles.len(),
+                if bundles.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    bundles.join(", ")
+                }
+            ));
+        }
+        if lower == "session://head" || lower == "session" {
+            if let Ok(s) = self.session.read() {
+                let sid = s.session_id();
+                let title = s.title();
+                let count = s.entries().len();
+                return Some(format!(
+                    "Active session `{sid}` ({title}), entries: {count}"
+                ));
+            }
+            return None;
+        }
+        if (lower.starts_with("tape://")
+            || lower.starts_with("arah://")
+            || lower.starts_with("session://")
+            || lower.starts_with("demotic://"))
+            && let Ok(txt) = self.services.vfs.read(anchor).await
+        {
+            return Some(txt.chars().take(6000).collect());
+        }
+        None
     }
 
     /// Runs `git diff` safely inside the workspace (no shell interpolation, 100% argument-safe).
@@ -514,7 +764,9 @@ impl ArahAgentApp {
     pub async fn start_remote_daemon(self: &Arc<Self>) -> Result<RunningDaemon> {
         let handler = Arc::new(AppRpcHandler {
             app: Arc::clone(self),
-            active_turn_abort: Mutex::new(None),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_turn_abort: Arc::new(Mutex::new(None)),
+            active_turn_queues: Arc::new(Mutex::new(None)),
         });
         start_daemon(
             self.config.remote.clone(),
@@ -531,9 +783,27 @@ impl ArahAgentApp {
     }
 }
 
+struct ActiveTurnGuard {
+    abort_slot: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    queues_slot: Arc<Mutex<Option<LiveQueuePair>>>,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.abort_slot.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.queues_slot.lock() {
+            *g = None;
+        }
+    }
+}
+
 struct AppRpcHandler {
     app: Arc<ArahAgentApp>,
-    active_turn_abort: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    active_turn_abort: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    active_turn_queues: Arc<Mutex<Option<LiveQueuePair>>>,
 }
 
 impl AppRpcHandler {
@@ -591,11 +861,8 @@ impl AppRpcHandler {
                     .clamp(1, 500);
                 let requested_id = params.get("session_id").and_then(Value::as_str);
                 let entries: Vec<Value> = if let Some(sid) = requested_id {
-                    let st = SessionStore::open_or_create(
-                        self.app.sessions_dir(),
-                        Some(sid),
-                        &format!("arah-agent ({})", self.app.config.profile.name),
-                    )?;
+                    // Strictly read-only: NEVER creates phantom session files!
+                    let st = SessionStore::open_existing(self.app.sessions_dir(), sid)?;
                     let all = st.entries();
                     let start = all.len().saturating_sub(limit);
                     all[start..]
@@ -709,17 +976,27 @@ impl AppRpcHandler {
                 let raw_name = params.get("path").and_then(Value::as_str).ok_or_else(|| {
                     ArahError::Remote("verify_proof_bundle requires 'path'".into())
                 })?;
-                // Restrict strictly to files inside `.arah-agent/proof_bundles/` (blocks path traversal!)
+                // Restrict strictly to canonicalized files inside `.arah-agent/proof_bundles/`
                 let fname = Path::new(raw_name)
                     .file_name()
                     .ok_or_else(|| ArahError::Security("invalid proof bundle filename".into()))?;
-                let full = self
-                    .app
-                    .workspace
-                    .join(".arah-agent")
-                    .join("proof_bundles")
-                    .join(fname);
-                let text = std::fs::read_to_string(&full)?;
+                let proof_dir = self.app.workspace.join(".arah-agent").join("proof_bundles");
+                let canon_dir = std::fs::canonicalize(&proof_dir).map_err(|_| {
+                    ArahError::Security("proof_bundles directory does not exist".into())
+                })?;
+                let full = canon_dir.join(fname);
+                let canon_file = std::fs::canonicalize(&full).map_err(|e| {
+                    ArahError::Remote(format!(
+                        "proof bundle '{}' not found: {e}",
+                        fname.to_string_lossy()
+                    ))
+                })?;
+                if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+                    return Err(ArahError::Security(
+                        "proof bundle path escapes proof_bundles directory".into(),
+                    ));
+                }
+                let text = std::fs::read_to_string(&canon_file)?;
                 let bundle: ProofCarryingBundle = serde_json::from_str(&text)?;
                 let tape_guard = self.app.services.tape.read().ok();
                 let report = bundle.verify_offline(tape_guard.as_deref());
@@ -731,6 +1008,112 @@ impl AppRpcHandler {
                     "schema_version": bundle.schema_version,
                     "links": bundle.links.len(),
                 }))
+            }
+            "list_files" => {
+                let prefix = params
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(60)
+                    .clamp(1, 200);
+                let files: Vec<String> = self
+                    .app
+                    .list_workspace_files(800)
+                    .into_iter()
+                    .filter(|f| prefix.is_empty() || f.to_ascii_lowercase().contains(&prefix))
+                    .take(limit)
+                    .collect();
+                Ok(json!({"files": files}))
+            }
+            "list_models" => {
+                let cur = self.app.current_provider();
+                let mut models: Vec<String> = crate::auth::PROVIDER_PRESETS
+                    .iter()
+                    .find(|p| p.id == cur.name)
+                    .map(|p| p.curated_models.iter().map(|s| (*s).to_string()).collect())
+                    .unwrap_or_default();
+                if !cur.model.trim().is_empty() && !models.contains(&cur.model) {
+                    models.insert(0, cur.model.clone());
+                }
+                if models.is_empty() {
+                    models.push("default".to_string());
+                }
+                Ok(json!({
+                    "provider": cur.name,
+                    "active_model": cur.model,
+                    "models": models,
+                }))
+            }
+            "set_model" => {
+                let model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("set_model requires non-empty 'model'".into())
+                    })?;
+                let mut cur = self.app.current_provider();
+                cur.model = model.to_string();
+                self.app.set_active_provider(cur.clone());
+                if let Some(ev) = &events {
+                    ev.publish(
+                        "provider.updated",
+                        json!({"provider": cur.name, "model": cur.model}),
+                    );
+                }
+                Ok(json!({"ok": true, "provider": cur.name, "model": cur.model}))
+            }
+            "steer_turn" => {
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("steer_turn requires non-empty 'text'".into())
+                    })?;
+                let queued = if let Ok(g) = self.active_turn_queues.lock()
+                    && let Some((steer_q, _)) = g.as_ref()
+                    && let Ok(mut q) = steer_q.lock()
+                {
+                    q.push_back(text.to_string());
+                    true
+                } else {
+                    false
+                };
+                if queued && let Some(ev) = &events {
+                    ev.publish("turn.steered", json!({"text": text}));
+                }
+                Ok(json!({"ok": queued}))
+            }
+            "queue_followup" => {
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Remote("queue_followup requires non-empty 'text'".into())
+                    })?;
+                let queued = if let Ok(g) = self.active_turn_queues.lock()
+                    && let Some((_, follow_q)) = g.as_ref()
+                    && let Ok(mut q) = follow_q.lock()
+                {
+                    q.push_back(text.to_string());
+                    true
+                } else {
+                    false
+                };
+                if queued && let Some(ev) = &events {
+                    ev.publish("turn.queued", json!({"text": text}));
+                }
+                Ok(json!({"ok": queued}))
             }
             "cancel_turn" => {
                 let cancelled = if let Ok(g) = self.active_turn_abort.lock()
@@ -866,10 +1249,26 @@ impl AppRpcHandler {
                     .and_then(Value::as_str)
                     .ok_or_else(|| ArahError::Remote("run_prompt requires 'prompt'".into()))?;
                 let goal = params.get("goal").and_then(Value::as_str);
+                let Ok(_turn_guard) = self.turn_lock.try_lock() else {
+                    return Err(ArahError::Remote(
+                        "a turn is already running; use steer_turn, queue_followup, or cancel_turn"
+                            .into(),
+                    ));
+                };
+                let expanded_prompt = self.app.expand_prompt_mentions(prompt).await;
                 let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+                let steer_q = Arc::new(Mutex::new(VecDeque::new()));
+                let follow_q = Arc::new(Mutex::new(VecDeque::new()));
                 if let Ok(mut g) = self.active_turn_abort.lock() {
                     *g = Some(abort_tx);
                 }
+                if let Ok(mut g) = self.active_turn_queues.lock() {
+                    *g = Some((Arc::clone(&steer_q), Arc::clone(&follow_q)));
+                }
+                let _cleanup = ActiveTurnGuard {
+                    abort_slot: Arc::clone(&self.active_turn_abort),
+                    queues_slot: Arc::clone(&self.active_turn_queues),
+                };
                 let sink: Option<StreamSink> = events.clone().map(|ev_ring| {
                     Arc::new(move |se: StreamEvent| match se {
                         StreamEvent::TextDelta(t) => {
@@ -894,11 +1293,21 @@ impl AppRpcHandler {
                             ok,
                             elapsed_ms,
                             summary,
+                            diff,
+                            output_preview,
                             ..
                         } => {
                             ev_ring.publish(
                                 "tool.end",
-                                json!({"call_id": call_id, "name": name, "ok": ok, "elapsed_ms": elapsed_ms, "summary": summary}),
+                                json!({
+                                    "call_id": call_id,
+                                    "name": name,
+                                    "ok": ok,
+                                    "elapsed_ms": elapsed_ms,
+                                    "summary": summary,
+                                    "diff": diff,
+                                    "output_preview": output_preview,
+                                }),
                             );
                         }
                         _ => {}
@@ -906,11 +1315,16 @@ impl AppRpcHandler {
                 });
                 let res = self
                     .app
-                    .run_prompt_streaming_abortable(prompt, goal, None, sink, Some(abort_rx))
+                    .run_prompt_streaming_full(
+                        &expanded_prompt,
+                        goal,
+                        None,
+                        sink,
+                        Some(abort_rx),
+                        Some((steer_q, follow_q)),
+                    )
                     .await;
-                if let Ok(mut g) = self.active_turn_abort.lock() {
-                    *g = None;
-                }
+                drop(_cleanup);
                 if let Some(ev) = &events {
                     ev.publish("turn.completed", json!({"ok": res.is_ok()}));
                 }

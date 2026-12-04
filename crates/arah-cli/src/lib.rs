@@ -22,7 +22,7 @@ use arah_tui::{KNOWN_ACTIONS, KeybindRouter, NonBlockingRenderer, ResolvedTheme}
 pub use app::ArahAgentApp;
 pub use chat::{
     build_live_provider, run_interactive_chat, run_interactive_tui, run_login_wizard,
-    run_standalone_login_tui, set_user_default_profile,
+    run_standalone_login_tui, run_standalone_login_tui_in, set_user_default_profile,
 };
 
 #[derive(Debug, Parser)]
@@ -320,7 +320,13 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
         Commands::Login => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
                 let loaded = load_config(&load_opts);
-                run_standalone_login_tui(&loaded.config.provider, &loaded.config.tui.theme).await?;
+                run_standalone_login_tui_in(
+                    &loaded.config.provider,
+                    &loaded.config.tui.theme,
+                    &loaded.config.profile.name,
+                    &ws,
+                )
+                .await?;
             } else {
                 let stdin = io::stdin();
                 let mut reader = stdin.lock();
@@ -379,13 +385,11 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
             if app.config.provider.name == "mock" {
                 eprintln!(
-                    "Note: using built-in mock provider; run 'arah-agent login' to connect DeepSeek/OpenAI/OpenRouter/Anthropic/Gemini/Ollama."
+                    "Note: using built-in mock provider; run 'arah-agent login' to connect Antigravity/Codex/Kimi subscriptions or OpenRouter/DeepSeek/OpenAI/Anthropic/Gemini/Ollama."
                 );
             }
-            let provider = build_live_provider(&app.config.provider)?;
-            let out = app
-                .run_prompt(&prompt, goal.as_deref(), Some(provider))
-                .await?;
+            let expanded = app.expand_prompt_mentions(&prompt).await;
+            let out = app.run_prompt(&expanded, goal.as_deref(), None).await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             app.shutdown().await?;
         }
@@ -538,7 +542,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
 }
 
 fn print_shell_completions(shell: &str) -> Result<()> {
-    let cmds = "chat login set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
+    let cmds = "chat login mcp setup-mcp set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
     let bins = "arah-agent arah-agent-bare arah-agent-arah arah-agent-demotic arah-agent-science";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => {
@@ -548,7 +552,7 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20 if [[ $COMP_CWORD -eq 1 ]]; then\n\
                  \x20   COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n\
                  \x20 else\n\
-                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --help --version\" -- \"$cur\") )\n\
+                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --global --help --version\" -- \"$cur\") )\n\
                  \x20 fi\n\
                  }}\n\
                  for _b in {bins}; do complete -F _arah_agent_completions \"$_b\"; done"
@@ -561,7 +565,9 @@ fn print_shell_completions(shell: &str) -> Result<()> {
                  \x20 local -a commands\n\
                  \x20 commands=(\n\
                  \x20   'chat:Start interactive terminal session'\n\
-                 \x20   'login:Configure LLM provider and API key'\n\
+                 \x20   'login:Configure BYOS subscription, OAuth PKCE, or API key'\n\
+                 \x20   'mcp:Run official MCP 2025-03-26 JSON-RPC stdio server'\n\
+                 \x20   'setup-mcp:Install arah-agent MCP bridge into Antigravity, Claude, Codex, or Kimi'\n\
                  \x20   'set-profile:Persist default profile'\n\
                  \x20   'inspect:Inspect plugins, chains, tools, and venvs'\n\
                  \x20   'doctor:Run full environment diagnostics'\n\

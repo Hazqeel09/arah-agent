@@ -49,9 +49,9 @@ pub use terminal::{
 };
 pub use theme::{
     ColorCapability, ResolvedTheme, display_width, osc7_cwd, osc8_hyperlink, osc9_4_progress,
-    osc52_clipboard, osc7501_program_status, rgb_to_ansi256, sanitize_display_text,
-    sanitize_osc_param, scroll_tail_to_width, truncate_ansi_to_width, truncate_to_width,
-    visible_width, wcag_contrast_ratio,
+    osc52_clipboard, osc52_clipboard_text, osc7501_program_status, rgb_to_ansi256,
+    sanitize_display_text, sanitize_osc_param, scroll_tail_to_width, truncate_ansi_to_width,
+    truncate_to_width, visible_width, wcag_contrast_ratio,
 };
 
 #[cfg(test)]

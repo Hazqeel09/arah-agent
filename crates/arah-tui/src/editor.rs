@@ -228,6 +228,8 @@ pub fn sanitize_paste_text(raw: &str) -> String {
     out
 }
 
+type PasteMap = BTreeMap<usize, (String, String)>;
+
 #[derive(Debug, Clone)]
 pub struct ComposerState {
     text: String,
@@ -235,12 +237,12 @@ pub struct ComposerState {
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: String,
-    pastes: BTreeMap<usize, (String, String)>, // id -> (marker, full_payload)
+    pastes: PasteMap, // id -> (marker, full_payload)
     next_paste_id: usize,
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
+    undo_stack: Vec<(String, usize, PasteMap)>,
+    redo_stack: Vec<(String, usize, PasteMap)>,
     last_killed: String,
-    stashes: Vec<String>,
+    stashes: Vec<(String, PasteMap)>,
 }
 
 impl Default for ComposerState {
@@ -267,7 +269,7 @@ impl ComposerState {
     }
 
     fn snapshot_undo(&mut self) {
-        let snap = (self.text.clone(), self.cursor_char);
+        let snap = (self.text.clone(), self.cursor_char, self.pastes.clone());
         if self.undo_stack.last() != Some(&snap) {
             self.undo_stack.push(snap);
             if self.undo_stack.len() > MAX_UNDO {
@@ -277,25 +279,29 @@ impl ComposerState {
         self.redo_stack.clear();
     }
 
-    /// `Ctrl+Z` / `Ctrl+_`: restores previous editing snapshot.
+    /// `Ctrl+Z` / `Ctrl+_`: restores previous editing snapshot (including paste chip payloads!).
     pub fn undo(&mut self) -> bool {
-        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+        let Some((prev_text, prev_cursor, prev_pastes)) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push((self.text.clone(), self.cursor_char));
+        self.redo_stack
+            .push((self.text.clone(), self.cursor_char, self.pastes.clone()));
         self.text = prev_text;
+        self.pastes = prev_pastes;
         self.cursor_char = prev_cursor.min(self.char_len());
         self.history_index = None;
         true
     }
 
-    /// Redoes an undone editing snapshot.
+    /// Redoes an undone editing snapshot (including paste chip payloads!).
     pub fn redo(&mut self) -> bool {
-        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+        let Some((next_text, next_cursor, next_pastes)) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push((self.text.clone(), self.cursor_char));
+        self.undo_stack
+            .push((self.text.clone(), self.cursor_char, self.pastes.clone()));
         self.text = next_text;
+        self.pastes = next_pastes;
         self.cursor_char = next_cursor.min(self.char_len());
         self.history_index = None;
         true
@@ -311,11 +317,11 @@ impl ComposerState {
         true
     }
 
-    /// `Ctrl+S` (modeled on `t3code` Prompt Stash): stashes current draft or pops last stash if empty.
+    /// `Ctrl+S` (modeled on `t3code` Prompt Stash): stashes current draft (with paste chips) or pops last stash if empty.
     /// Returns `Some(true)` if stashed, `Some(false)` if restored, `None` if both empty.
     pub fn toggle_stash(&mut self) -> Option<bool> {
         if !self.text.trim().is_empty() {
-            let draft = self.text.clone();
+            let draft = (self.text.clone(), self.pastes.clone());
             self.stashes.push(draft);
             if self.stashes.len() > MAX_STASH {
                 self.stashes.remove(0);
@@ -323,9 +329,10 @@ impl ComposerState {
             self.snapshot_undo();
             self.clear();
             Some(true)
-        } else if let Some(restored) = self.stashes.pop() {
+        } else if let Some((restored_text, restored_pastes)) = self.stashes.pop() {
             self.snapshot_undo();
-            self.set_text(restored);
+            self.set_text(restored_text);
+            self.pastes = restored_pastes;
             Some(false)
         } else {
             None
@@ -446,6 +453,7 @@ impl ComposerState {
         }
         let cur_byte = self.byte_index_of(self.cursor_char);
         if let Some((id, start_b, end_b)) = self.find_paste_chip_spanning(cur_byte, true) {
+            self.snapshot_undo();
             let start_c = self.text[..start_b].chars().count();
             self.text.replace_range(start_b..end_b, "");
             self.cursor_char = start_c;
@@ -468,6 +476,7 @@ impl ComposerState {
         }
         let cur_byte = self.byte_index_of(self.cursor_char);
         if let Some((id, start_b, end_b)) = self.find_paste_chip_spanning(cur_byte, false) {
+            self.snapshot_undo();
             let start_c = self.text[..start_b].chars().count();
             self.text.replace_range(start_b..end_b, "");
             self.cursor_char = start_c;
@@ -597,60 +606,59 @@ impl ComposerState {
         }
     }
 
-    /// Visual-row-aware Up navigation: moves up inside wrapped long paragraphs before
-    /// falling back to prompt history!
+    /// Visual-row-aware Up navigation: moves up inside wrapped long paragraphs (ASCII & CJK)
+    /// before falling back to prompt history.
     pub fn move_up_visual_or_history(&mut self, content_width: usize) {
-        let rows = self.wrapped_lines(content_width);
+        let spans = self.visual_row_spans(content_width);
         let (vrow, vcol) = self.cursor_visual_position(content_width);
         if vrow > 0 {
-            self.set_cursor_from_visual(&rows, vrow - 1, vcol);
+            self.set_cursor_from_spans(&spans, vrow - 1, vcol);
             return;
         }
         self.history_prev();
     }
 
-    /// Visual-row-aware Down navigation: moves down inside wrapped long paragraphs before
-    /// falling back to prompt history!
+    /// Visual-row-aware Down navigation: moves down inside wrapped long paragraphs (ASCII & CJK)
+    /// before falling back to prompt history.
     pub fn move_down_visual_or_history(&mut self, content_width: usize) {
-        let rows = self.wrapped_lines(content_width);
+        let spans = self.visual_row_spans(content_width);
         let (vrow, vcol) = self.cursor_visual_position(content_width);
-        if vrow + 1 < rows.len() {
-            self.set_cursor_from_visual(&rows, vrow + 1, vcol);
+        if vrow + 1 < spans.len() {
+            self.set_cursor_from_spans(&spans, vrow + 1, vcol);
             return;
         }
         self.history_next();
     }
 
-    fn set_cursor_from_visual(
+    fn set_cursor_from_spans(
         &mut self,
-        visual_rows: &[String],
+        spans: &[(usize, usize, String)],
         target_vrow: usize,
         target_vcol: usize,
     ) {
-        let mut char_offset = 0usize;
-        let all_chars: Vec<char> = self.text.chars().collect();
-        for (ri, r) in visual_rows.iter().enumerate() {
-            let r_chars: Vec<char> = r.chars().collect();
-            if ri == target_vrow {
-                let mut acc_w = 0usize;
-                let mut chosen = 0usize;
-                for (ci, &ch) in r_chars.iter().enumerate() {
-                    let cw = display_width(&ch.to_string());
-                    if acc_w + cw > target_vcol {
-                        break;
-                    }
-                    acc_w += cw;
-                    chosen = ci + 1;
-                }
-                self.cursor_char = (char_offset + chosen).min(all_chars.len());
-                return;
+        let Some((start_c, end_c, row_text)) = spans.get(target_vrow) else {
+            return;
+        };
+        let is_soft_wrapped = spans
+            .get(target_vrow + 1)
+            .is_some_and(|(next_start, _, _)| *next_start == *end_c);
+        let mut acc_w = 0usize;
+        let mut chosen = 0usize;
+        for (ci, ch) in row_text.chars().enumerate() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if acc_w + cw > target_vcol {
+                break;
             }
-            char_offset += r_chars.len();
-            // Advance past explicit newline boundary if present in original text
-            if all_chars.get(char_offset) == Some(&'\n') {
-                char_offset += 1;
-            }
+            acc_w += cw;
+            chosen = ci + 1;
         }
+        let mut new_pos = start_c + chosen;
+        // On a soft-wrapped row, `end_c` is the start of `target_vrow + 1`; keep the caret
+        // on `target_vrow` by clamping to the last char of the row when needed.
+        if is_soft_wrapped && new_pos >= *end_c && *end_c > *start_c {
+            new_pos = end_c - 1;
+        }
+        self.cursor_char = new_pos.min(self.char_len());
     }
 
     /// Replaces character range `[start_char..end_char]` cleanly without wiping trailing text!
@@ -783,59 +791,79 @@ impl ComposerState {
         self.cursor_char = self.char_len();
     }
 
-    /// Returns `(visual_row, visual_display_col)` inside a box whose text area is `text_width`
-    /// columns wide, matching `wrapped_lines` identically even for wide CJK/emoji chars.
-    pub fn cursor_visual_position(&self, text_width: usize) -> (usize, usize) {
+    /// Canonical visual-row layout returning `(start_char_idx, end_char_idx, rendered_row)`
+    /// for every visual row. Shared by `wrapped_lines`, `cursor_visual_position`, and visual Up/Down
+    /// so ASCII wrap-col-0 and CJK soft-wraps are 100% consistent!
+    fn visual_row_spans(&self, text_width: usize) -> Vec<(usize, usize, String)> {
         let max_w = text_width.max(1);
-        let mut vrow = 0usize;
-        let mut vcol = 0usize;
-        for (idx, ch) in self.text.chars().enumerate() {
-            if idx == self.cursor_char {
-                break;
+        let mut out: Vec<(usize, usize, String)> = Vec::new();
+        let mut char_pos = 0usize;
+        for (line_idx, logical) in self.text.split('\n').enumerate() {
+            if line_idx > 0 {
+                char_pos += 1; // account for '\n'
             }
-            if ch == '\n' {
-                vrow += 1;
-                vcol = 0;
-            } else {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if vcol + cw > max_w && vcol > 0 {
-                    vrow += 1;
-                    vcol = cw;
-                } else {
-                    vcol += cw;
-                }
-            }
-        }
-        (vrow, vcol)
-    }
-
-    /// Wraps logical lines to visual lines respecting `text_width` display columns.
-    pub fn wrapped_lines(&self, text_width: usize) -> Vec<String> {
-        let max_w = text_width.max(1);
-        let mut out = Vec::new();
-        for logical in self.text.split('\n') {
             if logical.is_empty() {
-                out.push(String::new());
+                out.push((char_pos, char_pos, String::new()));
                 continue;
             }
+            let mut row_start = char_pos;
             let mut cur = String::new();
             let mut cur_w = 0usize;
             for ch in logical.chars() {
                 let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                 if cur_w + cw > max_w && !cur.is_empty() {
-                    out.push(cur);
+                    out.push((row_start, char_pos, cur));
+                    row_start = char_pos;
                     cur = String::new();
                     cur_w = 0;
                 }
                 cur.push(ch);
                 cur_w += cw;
+                char_pos += 1;
             }
-            out.push(cur);
+            out.push((row_start, char_pos, cur));
         }
         if out.is_empty() {
-            out.push(String::new());
+            out.push((0, 0, String::new()));
         }
         out
+    }
+
+    /// Returns `(visual_row, visual_display_col)` inside a box whose text area is `text_width`
+    /// columns wide, matching `wrapped_lines` identically for ASCII wrap-col-0 AND wide CJK/emoji!
+    pub fn cursor_visual_position(&self, text_width: usize) -> (usize, usize) {
+        let spans = self.visual_row_spans(text_width);
+        let cursor = self.cursor_char.min(self.char_len());
+        for (ri, (start_c, end_c, row_text)) in spans.iter().enumerate() {
+            let is_soft_wrapped = spans
+                .get(ri + 1)
+                .is_some_and(|(next_start, _, _)| *next_start == *end_c);
+            let belongs_here = if is_soft_wrapped {
+                cursor >= *start_c && cursor < *end_c
+            } else {
+                cursor >= *start_c && cursor <= *end_c
+            };
+            if belongs_here {
+                let local_idx = cursor - start_c;
+                let vcol: usize = row_text
+                    .chars()
+                    .take(local_idx)
+                    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                    .sum();
+                return (ri, vcol);
+            }
+        }
+        let last_ri = spans.len().saturating_sub(1);
+        let last_w = spans.last().map(|(_, _, s)| display_width(s)).unwrap_or(0);
+        (last_ri, last_w)
+    }
+
+    /// Wraps logical lines to visual lines respecting `text_width` display columns.
+    pub fn wrapped_lines(&self, text_width: usize) -> Vec<String> {
+        self.visual_row_spans(text_width)
+            .into_iter()
+            .map(|(_, _, s)| s)
+            .collect()
     }
 
     pub fn current_line_prefix_width(&self) -> usize {

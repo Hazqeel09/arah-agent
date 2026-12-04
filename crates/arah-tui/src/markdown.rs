@@ -685,12 +685,13 @@ fn highlight_code_line(theme: &ResolvedTheme, lang: &str, line: &str) -> String 
         _ => &[],
     };
 
+    let is_rust = matches!(lang, "rust" | "rs");
     let mut out = String::with_capacity(line.len() + 32);
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        // Quoted strings
-        if chars[i] == '"' || chars[i] == '\'' {
+        // Double-quoted strings (all languages) or single-quoted strings (non-Rust)
+        if chars[i] == '"' || (!is_rust && chars[i] == '\'') {
             let q = chars[i];
             let start = i;
             i += 1;
@@ -707,6 +708,43 @@ fn highlight_code_line(theme: &ResolvedTheme, lang: &str, line: &str) -> String 
             }
             let s: String = chars[start..i].iter().collect();
             out.push_str(&format!("{}{s}{}", theme.ok_sgr, theme.fg_sgr));
+            continue;
+        }
+        // Rust single quote: distinguish char literals ('a', '\n', '\u{1F600}') from lifetimes ('a, 'static)
+        if is_rust && chars[i] == '\'' {
+            let start = i;
+            // Escaped char literal: '\x' or '\xNN' or '\u{...}'
+            if i + 2 < chars.len() && chars[i + 1] == '\\' {
+                let mut j = i + 2;
+                while j < chars.len() && j < i + 14 && chars[j] != '\'' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '\'' {
+                    let s: String = chars[start..=j].iter().collect();
+                    out.push_str(&format!("{}{s}{}", theme.ok_sgr, theme.fg_sgr));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            // Single-char literal: 'x'
+            if i + 2 < chars.len() && chars[i + 1] != '\'' && chars[i + 2] == '\'' {
+                let s: String = chars[start..=i + 2].iter().collect();
+                out.push_str(&format!("{}{s}{}", theme.ok_sgr, theme.fg_sgr));
+                i += 3;
+                continue;
+            }
+            // Rust lifetime ('a, 'static, '_)
+            if i + 1 < chars.len() && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_') {
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let lt: String = chars[start..i].iter().collect();
+                out.push_str(&format!("{}{lt}{}", theme.warn_sgr, theme.fg_sgr));
+                continue;
+            }
+            out.push('\'');
+            i += 1;
             continue;
         }
         // Identifiers / keywords

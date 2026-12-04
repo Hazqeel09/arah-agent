@@ -1291,15 +1291,6 @@ impl AnthropicProvider {
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
         }
-        let effort = self.config.reasoning_effort.trim().to_ascii_lowercase();
-        if matches!(effort.as_str(), "low" | "medium" | "high" | "max") {
-            let api_effort = if effort == "max" {
-                "high"
-            } else {
-                effort.as_str()
-            };
-            body["reasoning_effort"] = Value::String(api_effort.to_string());
-        }
         if stream {
             body["stream"] = Value::Bool(true);
         }

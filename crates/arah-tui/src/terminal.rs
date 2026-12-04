@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
+use crate::autocomplete::{is_currency_amount_query, is_path_word};
 use crate::renderer::{DEC_2026_BEGIN, DEC_2026_END};
 use crate::theme::{
     ResolvedTheme, display_width, osc9_4_progress, osc7501_program_status, truncate_ansi_to_width,
@@ -484,24 +485,62 @@ pub fn highlight_composer_row(
             chars.next();
         }
         let tok = &row_text[idx..end];
-        if at_line_start && tok.starts_with('/') && !tok[1..].contains('/') {
+        let trimmed_start = tok.trim_start_matches(['(', '[', '{', '"', '\'']);
+        let lead_len = tok.len() - trimmed_start.len();
+        let core = trimmed_start
+            .trim_end_matches([')', ']', '}', ',', '.', ';', ':', '!', '?', '"', '\'']);
+        let trail_start = lead_len + core.len();
+        let lead = &tok[..lead_len];
+        let trail = &tok[trail_start..];
+
+        if at_line_start && tok.starts_with('/') && !is_path_word(tok) {
             out.push_str(&format!(
                 "{}{}{tok}{}{}",
                 theme.accent_sgr, theme.bold_sgr, theme.reset_sgr, theme.surface_bg_sgr
             ));
-        } else if tok.starts_with('@') && tok.len() > 1 {
+        } else if core.starts_with('@')
+            && core.len() > 1
+            && !core[1..].contains('@')
+            && !is_path_word(core)
+        {
+            if !lead.is_empty() {
+                out.push_str(&format!("{}{lead}", theme.fg_sgr));
+            }
             out.push_str(&format!(
-                "{}{tok}{}{}",
+                "{}{core}{}{}",
                 theme.ok_sgr, theme.reset_sgr, theme.surface_bg_sgr
             ));
-        } else if (tok.starts_with('$') || tok.starts_with('#'))
-            && tok.len() > 1
-            && !tok[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+            if !trail.is_empty() {
+                out.push_str(&format!("{}{trail}", theme.fg_sgr));
+            }
+        } else if let Some(q) = core.strip_prefix('$')
+            && !q.is_empty()
+            && !is_currency_amount_query(q)
         {
+            if !lead.is_empty() {
+                out.push_str(&format!("{}{lead}", theme.fg_sgr));
+            }
             out.push_str(&format!(
-                "{}{tok}{}{}",
+                "{}{core}{}{}",
                 theme.warn_sgr, theme.reset_sgr, theme.surface_bg_sgr
             ));
+            if !trail.is_empty() {
+                out.push_str(&format!("{}{trail}", theme.fg_sgr));
+            }
+        } else if let Some(q) = core.strip_prefix('#')
+            && !q.is_empty()
+            && !q.chars().all(|c| c.is_ascii_digit())
+        {
+            if !lead.is_empty() {
+                out.push_str(&format!("{}{lead}", theme.fg_sgr));
+            }
+            out.push_str(&format!(
+                "{}{core}{}{}",
+                theme.warn_sgr, theme.reset_sgr, theme.surface_bg_sgr
+            ));
+            if !trail.is_empty() {
+                out.push_str(&format!("{}{trail}", theme.fg_sgr));
+            }
         } else {
             out.push_str(&format!("{}{tok}", theme.fg_sgr));
         }
@@ -650,12 +689,25 @@ pub fn build_composer_dock_frame_rich(
     // Sleek hairline top rule — fuses with popup borders (`├────┤`) when open so zero double-border!
     let top_rule = if !is_empty && comp_start > 0 {
         let tag = format!(" ↑ {comp_start} more ");
-        let fill = "─".repeat(w.saturating_sub(display_width(&tag)));
-        format!(
-            "{}{}",
-            theme.paint(&theme.dim_sgr, &tag),
-            theme.paint(&theme.border_sgr, &fill)
-        )
+        if popup_open && w >= 4 {
+            let inner = w.saturating_sub(2);
+            let t = truncate_to_width(&tag, inner);
+            let fill = "─".repeat(inner.saturating_sub(display_width(&t)));
+            format!(
+                "{}{}{}{}",
+                theme.paint(&theme.border_sgr, "├"),
+                theme.paint(&theme.dim_sgr, &t),
+                theme.paint(&theme.border_sgr, &fill),
+                theme.paint(&theme.border_sgr, "┤")
+            )
+        } else {
+            let fill = "─".repeat(w.saturating_sub(display_width(&tag)));
+            format!(
+                "{}{}",
+                theme.paint(&theme.dim_sgr, &tag),
+                theme.paint(&theme.border_sgr, &fill)
+            )
+        }
     } else if popup_open && w >= 4 {
         theme.paint(
             &theme.border_sgr,

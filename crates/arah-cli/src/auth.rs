@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -425,7 +425,7 @@ pub fn update_user_config_toml(mutate: impl FnOnce(&mut toml::Table)) -> Result<
         } else {
             raw.parse::<toml::Table>().with_context(|| {
                 format!(
-                    "refusing to overwrite malformed TOML in {} — fix syntax first",
+                    "refusing to overwrite malformed TOML in {} (fix syntax first)",
                     path.display()
                 )
             })?
@@ -471,6 +471,8 @@ pub fn persist_provider_config(cfg: &ProviderConfig) -> Result<PathBuf> {
                     "cli_binary".into(),
                     toml::Value::String(cfg.cli_binary.clone()),
                 );
+            } else {
+                ptbl.remove("cli_binary");
             }
         }
     })
@@ -904,7 +906,7 @@ async fn handle_callback(
         if !constant_time_eq(expected, got) {
             if let Some(tx) = st.tx.lock().await.take() {
                 let _ = tx.send(Err(anyhow::anyhow!(
-                    "OAuth CSRF state mismatch — rejecting callback"
+                    "OAuth CSRF state mismatch: rejecting callback"
                 )));
             }
             return Html(
@@ -1154,7 +1156,7 @@ pub async fn poll_device_token_once(
         "authorization_pending" => Ok(DevicePollStep::Pending),
         "slow_down" => Ok(DevicePollStep::SlowDown),
         "access_denied" => bail!("user denied authorization"),
-        "expired_token" => bail!("device code expired — please start /login again"),
+        "expired_token" => bail!("device code expired: please start /login again"),
         other => bail!("device token exchange failed: {other} ({body})"),
     }
 }
@@ -1167,14 +1169,28 @@ pub enum ModelDiscoveryResult {
     OfflineFallback { models: Vec<String>, reason: String },
 }
 
-/// Probes a provider's live auth + `/models` (or Ollama `/api/tags`) endpoint to BOTH verify
-/// credentials accurately (including OpenRouter `/auth/key` & Gemini HTTP 400 `API_KEY_INVALID`)
-/// and discover live models for the picker!
-pub async fn discover_provider_models(
+#[derive(Debug, Clone, Default)]
+struct ModelDisplayMeta {
+    badge: String,
+    description: String,
+}
+
+fn format_ctx_tokens(ctx: u64) -> String {
+    if ctx >= 1_000_000 {
+        format!("{:.1}M ctx", ctx as f64 / 1_000_000.0)
+    } else if ctx >= 1_000 {
+        format!("{}k ctx", ctx / 1_000)
+    } else {
+        format!("{ctx} ctx")
+    }
+}
+
+async fn discover_provider_models_with_meta(
     provider_name: &str,
     api_base: &str,
     api_key: Option<&str>,
-) -> ModelDiscoveryResult {
+) -> (ModelDiscoveryResult, BTreeMap<String, ModelDisplayMeta>) {
+    let mut meta: BTreeMap<String, ModelDisplayMeta> = BTreeMap::new();
     let fallback: Vec<String> = find_preset(provider_name)
         .map(|p| p.curated_models.iter().map(|s| (*s).to_string()).collect())
         .unwrap_or_default();
@@ -1183,10 +1199,13 @@ pub async fn discover_provider_models(
         .timeout(Duration::from_secs(6))
         .build()
     else {
-        return ModelDiscoveryResult::OfflineFallback {
-            models: fallback,
-            reason: "HTTP client initialization failed".into(),
-        };
+        return (
+            ModelDiscoveryResult::OfflineFallback {
+                models: fallback,
+                reason: "HTTP client initialization failed".into(),
+            },
+            meta,
+        );
     };
 
     let base = api_base.trim_end_matches('/');
@@ -1196,38 +1215,74 @@ pub async fn discover_provider_models(
         match client.get(&tags_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(val) = resp.json::<Value>().await {
-                    let mut models: Vec<String> = val
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    m.get("name").and_then(Value::as_str).map(String::from)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut models: Vec<String> = Vec::new();
+                    if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                        for m in arr {
+                            let Some(name) = m.get("name").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            models.push(name.to_string());
+                            let param_sz =
+                                m["details"]["parameter_size"].as_str().unwrap_or_default();
+                            let quant = m["details"]["quantization_level"]
+                                .as_str()
+                                .unwrap_or_default();
+                            let fam = m["details"]["family"].as_str().unwrap_or_default();
+                            let badge = if !param_sz.is_empty() {
+                                param_sz.to_string()
+                            } else {
+                                "local".to_string()
+                            };
+                            let mut desc_parts = Vec::new();
+                            if !fam.is_empty() {
+                                desc_parts.push(fam.to_string());
+                            }
+                            if !quant.is_empty() {
+                                desc_parts.push(quant.to_string());
+                            }
+                            if let Some(sz) = m["size"].as_u64() {
+                                desc_parts.push(format!("{:.1} GB", sz as f64 / 1_073_741_824.0));
+                            }
+                            meta.insert(
+                                name.to_string(),
+                                ModelDisplayMeta {
+                                    badge,
+                                    description: if desc_parts.is_empty() {
+                                        "ollama local model".into()
+                                    } else {
+                                        desc_parts.join(" · ")
+                                    },
+                                },
+                            );
+                        }
+                    }
                     if !models.is_empty() {
                         models.sort();
-                        return ModelDiscoveryResult::Verified(models);
+                        return (ModelDiscoveryResult::Verified(models), meta);
                     }
                 }
             }
             Err(_) => {
-                return ModelDiscoveryResult::OfflineFallback {
-                    models: fallback,
-                    reason: format!("Ollama not reachable at {base} (run 'ollama serve')"),
-                };
+                return (
+                    ModelDiscoveryResult::OfflineFallback {
+                        models: fallback,
+                        reason: format!("Ollama not reachable at {base} (run 'ollama serve')"),
+                    },
+                    meta,
+                );
             }
             _ => {}
         }
     }
 
     if base.is_empty() {
-        return ModelDiscoveryResult::OfflineFallback {
-            models: fallback,
-            reason: "empty API base URL".into(),
-        };
+        return (
+            ModelDiscoveryResult::OfflineFallback {
+                models: fallback,
+                reason: "empty API base URL".into(),
+            },
+            meta,
+        );
     }
 
     // OpenRouter `/models` is public even with a bogus key -> MUST verify via `/auth/key` first!
@@ -1239,10 +1294,13 @@ pub async fn discover_provider_models(
             let st = resp.status().as_u16();
             if st == 401 || st == 403 {
                 let text = resp.text().await.unwrap_or_default();
-                return ModelDiscoveryResult::Unauthorized(format!(
-                    "HTTP {st}: {}",
-                    truncate_to_width(&text, 120)
-                ));
+                return (
+                    ModelDiscoveryResult::Unauthorized(format!(
+                        "HTTP {st}: {}",
+                        truncate_to_width(&text, 120)
+                    )),
+                    meta,
+                );
             }
         }
     }
@@ -1265,12 +1323,14 @@ pub async fn discover_provider_models(
             let code = status.as_u16();
             if code == 401 || code == 403 {
                 let text = resp.text().await.unwrap_or_default();
-                return ModelDiscoveryResult::Unauthorized(format!(
-                    "HTTP {code}: {}",
-                    truncate_to_width(&text, 120)
-                ));
+                return (
+                    ModelDiscoveryResult::Unauthorized(format!(
+                        "HTTP {code}: {}",
+                        truncate_to_width(&text, 120)
+                    )),
+                    meta,
+                );
             }
-            // Google Gemini returns HTTP 400 with `API_KEY_INVALID` on bad keys!
             if code == 400 {
                 let text = resp.text().await.unwrap_or_default();
                 let lower = text.to_ascii_lowercase();
@@ -1278,40 +1338,85 @@ pub async fn discover_provider_models(
                     || lower.contains("invalid api key")
                     || lower.contains("authentication")
                 {
-                    return ModelDiscoveryResult::Unauthorized(format!(
-                        "HTTP 400: {}",
-                        truncate_to_width(&text, 120)
-                    ));
+                    return (
+                        ModelDiscoveryResult::Unauthorized(format!(
+                            "HTTP 400: {}",
+                            truncate_to_width(&text, 120)
+                        )),
+                        meta,
+                    );
                 }
-                return ModelDiscoveryResult::OfflineFallback {
-                    models: fallback,
-                    reason: format!(
-                        "endpoint returned HTTP 400: {}",
-                        truncate_to_width(&text, 80)
-                    ),
-                };
+                return (
+                    ModelDiscoveryResult::OfflineFallback {
+                        models: fallback,
+                        reason: format!(
+                            "endpoint returned HTTP 400: {}",
+                            truncate_to_width(&text, 80)
+                        ),
+                    },
+                    meta,
+                );
             }
             if code == 404 || code == 405 {
-                return ModelDiscoveryResult::NotSupported(fallback);
+                return (ModelDiscoveryResult::NotSupported(fallback), meta);
             }
             if !status.is_success() {
-                return ModelDiscoveryResult::OfflineFallback {
-                    models: fallback,
-                    reason: format!("endpoint returned HTTP {code}"),
-                };
+                return (
+                    ModelDiscoveryResult::OfflineFallback {
+                        models: fallback,
+                        reason: format!("endpoint returned HTTP {code}"),
+                    },
+                    meta,
+                );
             }
             let Ok(val) = resp.json::<Value>().await else {
-                return ModelDiscoveryResult::Verified(fallback);
+                return (ModelDiscoveryResult::Verified(fallback), meta);
             };
-            let mut live: Vec<String> = val
-                .get("data")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut live: Vec<String> = Vec::new();
+            if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                for m in arr {
+                    let Some(id) = m.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    live.push(id.to_string());
+                    let ctx = m["context_length"]
+                        .as_u64()
+                        .or_else(|| m["top_provider"]["context_length"].as_u64());
+                    let prompt_px = m["pricing"]["prompt"]
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|p| p * 1_000_000.0);
+                    let comp_px = m["pricing"]["completion"]
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|p| p * 1_000_000.0);
+                    let badge = ctx.map(format_ctx_tokens).unwrap_or_default();
+                    let mut dparts = Vec::new();
+                    if let Some(name) = m["name"].as_str().filter(|s| *s != id) {
+                        dparts.push(truncate_to_width(name, 34));
+                    }
+                    if let (Some(pp), Some(cp)) = (prompt_px, comp_px) {
+                        if pp == 0.0 && cp == 0.0 {
+                            dparts.push("free".into());
+                        } else {
+                            dparts.push(format!("${pp:.2}/${cp:.2} per 1M"));
+                        }
+                    }
+                    if !badge.is_empty() || !dparts.is_empty() {
+                        meta.insert(
+                            id.to_string(),
+                            ModelDisplayMeta {
+                                badge,
+                                description: if dparts.is_empty() {
+                                    format!("{provider_name} model")
+                                } else {
+                                    dparts.join(" · ")
+                                },
+                            },
+                        );
+                    }
+                }
+            }
             let mut ordered = Vec::new();
             for c in &fallback {
                 if live.iter().any(|m| m == c) || live.is_empty() {
@@ -1327,13 +1432,29 @@ pub async fn discover_provider_models(
             if ordered.is_empty() {
                 ordered = fallback;
             }
-            ModelDiscoveryResult::Verified(ordered)
+            (ModelDiscoveryResult::Verified(ordered), meta)
         }
-        Err(e) => ModelDiscoveryResult::OfflineFallback {
-            models: fallback,
-            reason: format!("network error: {}", truncate_to_width(&e.to_string(), 80)),
-        },
+        Err(e) => (
+            ModelDiscoveryResult::OfflineFallback {
+                models: fallback,
+                reason: format!("network error: {}", truncate_to_width(&e.to_string(), 80)),
+            },
+            meta,
+        ),
     }
+}
+
+/// Probes a provider's live auth + `/models` (or Ollama `/api/tags`) endpoint to BOTH verify
+/// credentials accurately (including OpenRouter `/auth/key` & Gemini HTTP 400 `API_KEY_INVALID`)
+/// and discover live models for the picker!
+pub async fn discover_provider_models(
+    provider_name: &str,
+    api_base: &str,
+    api_key: Option<&str>,
+) -> ModelDiscoveryResult {
+    discover_provider_models_with_meta(provider_name, api_base, api_key)
+        .await
+        .0
 }
 
 /// Interactive raw-mode `/login [provider]` workflow. Supports direct provider target
@@ -1344,7 +1465,17 @@ pub async fn run_interactive_login<W: Write>(
     theme: &mut ResolvedTheme,
     current_provider: &ProviderConfig,
 ) -> Result<Option<ProviderConfig>> {
-    run_interactive_login_for(writer, dock, theme, current_provider, None).await
+    let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_interactive_login_with_context(
+        writer,
+        dock,
+        theme,
+        current_provider,
+        None,
+        "arah-demotic",
+        &ws,
+    )
+    .await
 }
 
 pub async fn run_interactive_login_for<W: Write>(
@@ -1353,6 +1484,28 @@ pub async fn run_interactive_login_for<W: Write>(
     theme: &mut ResolvedTheme,
     current_provider: &ProviderConfig,
     preselected_provider: Option<&str>,
+) -> Result<Option<ProviderConfig>> {
+    let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_interactive_login_with_context(
+        writer,
+        dock,
+        theme,
+        current_provider,
+        preselected_provider,
+        "arah-demotic",
+        &ws,
+    )
+    .await
+}
+
+pub async fn run_interactive_login_with_context<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    current_provider: &ProviderConfig,
+    preselected_provider: Option<&str>,
+    active_profile: &str,
+    workspace: &Path,
 ) -> Result<Option<ProviderConfig>> {
     let _ = write!(
         writer,
@@ -1425,7 +1578,18 @@ pub async fn run_interactive_login_for<W: Write>(
     };
 
     let result = match preset.auth_mode {
-        AuthMode::ByosSubscription => login_byos_interactive(writer, dock, theme, preset).await,
+        AuthMode::ByosSubscription => {
+            login_byos_interactive(
+                writer,
+                dock,
+                theme,
+                preset,
+                &current_provider.reasoning_effort,
+                active_profile,
+                workspace,
+            )
+            .await
+        }
         AuthMode::OpenRouterPkce => login_openrouter_interactive(writer, dock, theme, preset).await,
         AuthMode::BrowserApiKey => login_browser_key_interactive(writer, dock, theme, preset).await,
         AuthMode::LocalNoKey => login_local_ollama_interactive(writer, dock, theme, preset).await,
@@ -1433,6 +1597,16 @@ pub async fn run_interactive_login_for<W: Write>(
         AuthMode::DeviceCodeOAuth => login_device_flow_interactive(writer, dock, theme).await,
         AuthMode::CustomOpenAi => login_custom_openai_interactive(writer, dock, theme).await,
     };
+
+    let result = result.map(|opt| {
+        opt.map(|mut cfg| {
+            if cfg.reasoning_effort.is_empty() && !current_provider.reasoning_effort.is_empty() {
+                cfg.reasoning_effort = current_provider.reasoning_effort.clone();
+                let _ = persist_provider_config(&cfg);
+            }
+            cfg
+        })
+    });
 
     clear_auth_status(writer);
     result
@@ -1511,6 +1685,9 @@ async fn login_byos_interactive<W: Write>(
     dock: &mut InlineDock,
     theme: &mut ResolvedTheme,
     preset: &ProviderPreset,
+    current_effort: &str,
+    active_profile: &str,
+    workspace: &Path,
 ) -> Result<Option<ProviderConfig>> {
     let Some(kind) = ByosKind::from_provider_name(preset.id) else {
         return Ok(None);
@@ -1525,7 +1702,7 @@ async fn login_byos_interactive<W: Write>(
         )
     } else if probe.installed {
         format!(
-            "  {} {} detected at {} — run `{}` in a shell if not yet logged in",
+            "  {} {} detected at {} (run `{}` in a shell if not yet logged in)",
             theme.warn("○"),
             theme.bold(preset.display_name),
             probe.binary_path.as_deref().unwrap_or(&probe.binary_name),
@@ -1533,7 +1710,7 @@ async fn login_byos_interactive<W: Write>(
         )
     } else {
         format!(
-            "  {} `{}` CLI not found in PATH — install it first and run `{}`",
+            "  {} `{}` CLI not found in PATH (install it first and run `{}`)",
             theme.warn("◌"),
             probe.binary_name,
             probe.login_command
@@ -1604,8 +1781,7 @@ async fn login_byos_interactive<W: Write>(
     };
 
     if choice.id == "install_mcp" {
-        let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let outcome = crate::mcp::install_mcp_bridge(mcp_target, &ws, "arah-demotic", false)?;
+        let outcome = crate::mcp::install_mcp_bridge(mcp_target, workspace, active_profile, false)?;
         dock.commit_above(
             writer,
             &format!(
@@ -1672,6 +1848,7 @@ async fn login_byos_interactive<W: Write>(
         model,
         api_base: String::new(),
         api_key_env: String::new(),
+        reasoning_effort: current_effort.to_string(),
         ..Default::default()
     };
     let cfg_path = persist_provider_config(&cfg)?;
@@ -1744,7 +1921,7 @@ async fn login_openrouter_interactive<W: Write>(
         ];
         let mut msel = SelectorState::new(
             "OpenRouter Authentication",
-            "Existing key detected — choose action",
+            "Existing key detected: choose action",
             method_items,
             false,
         );
@@ -1927,7 +2104,7 @@ async fn login_openrouter_interactive<W: Write>(
                 dock.commit_above(
                     writer,
                     &format!(
-                        "  {} Authorization received — exchanging PKCE S256 verifier for API key...",
+                        "  {} Authorization received, exchanging PKCE S256 verifier for API key...",
                         theme.accent("→")
                     ),
                 )?;
@@ -1994,7 +2171,7 @@ async fn login_browser_key_interactive<W: Write>(
         ];
         let mut sel = SelectorState::new(
             format!("{} Sign-In", preset.display_name),
-            "Existing key found — activate, browse models, or replace key",
+            "Existing key found: activate, browse models, or replace key",
             choices,
             false,
         );
@@ -2108,7 +2285,7 @@ async fn login_browser_key_interactive<W: Write>(
                     ModelPickOutcome::Cancelled => return Ok(None),
                     ModelPickOutcome::Unauthorized(msg) => {
                         last_err = Some(format!(
-                            "Key rejected ({msg}) — retry below or press Esc to cancel"
+                            "Key rejected ({msg}): retry below or press Esc to cancel"
                         ));
                         continue;
                     }
@@ -2616,18 +2793,21 @@ async fn finish_model_pick_and_save_inner<W: Write>(
     let b_owned = api_base.to_string();
     let k_owned = api_key.map(ToString::to_string);
     let handle = tokio::spawn(async move {
-        discover_provider_models(&p_owned, &b_owned, k_owned.as_deref()).await
+        discover_provider_models_with_meta(&p_owned, &b_owned, k_owned.as_deref()).await
     });
 
     let mut tick: usize = 0;
-    let discovery = loop {
+    let (discovery, model_meta) = loop {
         if handle.is_finished() {
-            break handle
-                .await
-                .unwrap_or_else(|_| ModelDiscoveryResult::OfflineFallback {
-                    models: curated_models_for(provider_name),
-                    reason: "model discovery task interrupted".into(),
-                });
+            break handle.await.unwrap_or_else(|_| {
+                (
+                    ModelDiscoveryResult::OfflineFallback {
+                        models: curated_models_for(provider_name),
+                        reason: "model discovery task interrupted".into(),
+                    },
+                    BTreeMap::new(),
+                )
+            });
         }
         let (w, _) = terminal_size_clamped();
         let spin = BRAILLE_SPINNER[tick % BRAILLE_SPINNER.len()];
@@ -2677,13 +2857,13 @@ async fn finish_model_pick_and_save_inner<W: Write>(
         ModelDiscoveryResult::NotSupported(m) => (
             m,
             format!(
-                "{} Endpoint does not expose /models (HTTP 404/405) — showing curated models",
+                "{} Endpoint does not expose /models (HTTP 404/405); showing curated models",
                 theme.muted("·")
             ),
         ),
         ModelDiscoveryResult::OfflineFallback { models: m, reason } => (
             m,
-            format!("{} {reason} — showing curated models", theme.warn("!")),
+            format!("{} {reason}; showing curated models", theme.warn("!")),
         ),
     };
     dock.commit_above(writer, &format!("  {status_note}"))?;
@@ -2710,7 +2890,7 @@ async fn finish_model_pick_and_save_inner<W: Write>(
             dock.commit_above(
                 writer,
                 &format!(
-                    "  {} Note: ${api_key_env} is exported in your current shell and overrides credentials.env — run `unset {api_key_env}` to use the newly saved key.",
+                    "  {} Note: ${api_key_env} is exported in your current shell and overrides credentials.env (run `unset {api_key_env}` to use the newly saved key).",
                     theme.warn("!")
                 ),
             )?;
@@ -2734,15 +2914,31 @@ async fn finish_model_pick_and_save_inner<W: Write>(
         let mut items: Vec<SelectItem> = models
             .iter()
             .enumerate()
-            .map(|(i, m)| SelectItem {
-                id: m.clone(),
-                label: m.clone(),
-                badge: if i == 0 {
+            .map(|(i, m)| {
+                let meta = model_meta.get(m);
+                let badge = if let Some(mm) = meta
+                    && !mm.badge.is_empty()
+                {
+                    if i == 0 {
+                        format!("✓ {}", mm.badge)
+                    } else {
+                        mm.badge.clone()
+                    }
+                } else if i == 0 {
                     "Recommended".into()
                 } else {
                     String::new()
-                },
-                description: format!("{provider_name} model"),
+                };
+                let description = meta
+                    .filter(|mm| !mm.description.is_empty())
+                    .map(|mm| mm.description.clone())
+                    .unwrap_or_else(|| format!("{provider_name} model"));
+                SelectItem {
+                    id: m.clone(),
+                    label: m.clone(),
+                    badge,
+                    description,
+                }
             })
             .collect();
         items.push(SelectItem {
@@ -2882,7 +3078,7 @@ pub async fn run_interactive_model_picker<W: Write>(
         return Ok(Some(cfg));
     }
     let key = resolve_existing_key(&current.api_key_env).map(|(k, _)| k);
-    finish_model_pick_and_save(
+    let picked = finish_model_pick_and_save(
         writer,
         dock,
         theme,
@@ -2893,5 +3089,13 @@ pub async fn run_interactive_model_picker<W: Write>(
         key.as_deref(),
         false,
     )
-    .await
+    .await?;
+    if let Some(mut cfg) = picked {
+        if !current.reasoning_effort.is_empty() && cfg.reasoning_effort.is_empty() {
+            cfg.reasoning_effort = current.reasoning_effort.clone();
+            let _ = persist_provider_config(&cfg);
+        }
+        return Ok(Some(cfg));
+    }
+    Ok(None)
 }

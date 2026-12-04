@@ -650,12 +650,18 @@ impl AutocompletePopup {
         }
     }
 
-    fn ensure_selected_visible(&mut self) {
+    pub fn ensure_selected_visible(&mut self) {
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
         } else if self.selected >= self.scroll_offset + self.max_visible {
             self.scroll_offset = self.selected + 1 - self.max_visible;
         }
+    }
+
+    /// Updates `max_visible` safely and keeps `selected` strictly inside the visible scroll window.
+    pub fn set_max_visible(&mut self, max_vis: usize) {
+        self.max_visible = max_vis.clamp(2, 14);
+        self.ensure_selected_visible();
     }
 
     /// Recomputes candidates from slash commands + dynamic tool/VFS/theme/file providers.

@@ -5,10 +5,10 @@
 //! - Modeled on `t3code` (3-pane thread/canvas/inspector layout, attached priority banner stack,
 //!   quiet structural vs live streaming leaf split, OKLCH tinted neutrals, inset focus rings,
 //!   stepped GPU-safe motion) & `impeccable` product register (zero slop, zero em-dashes).
-//! - Unidirectional external store (`createStore` + pure `deriveViewModel` + explicit event dispatch):
-//!   zero cascading effects, zero `innerHTML` XSS sinks, strict CSP (`script-src 'self'`).
-//! - Byte-for-byte browser `arah-e2ee-v2` crypto (RFC 7748 X25519 + WebCrypto SHA-256 + HKDF-SHA256
-//!   + directional AES-256-GCM with monotonic seq & AAD).
+//! - Unidirectional external store (`createStore` with `(state, prevState)` slice-guarded rendering):
+//!   zero cascading effects, zero focus-clobbering re-renders, zero `innerHTML` XSS sinks, strict CSP.
+//! - Serialized `sendChain` + `recvChain` browser `arah-e2ee-v2` crypto (RFC 7748 X25519 + WebCrypto
+//!   SHA-256 + HKDF-SHA256 + directional AES-256-GCM with strict monotonic seq & AAD).
 
 pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
 <html lang="en">
@@ -46,7 +46,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
   </section>
 
   <div class="workspace" id="workspace">
-    <aside class="rail" id="rail-pane" aria-label="Sessions">
+    <aside class="rail" id="rail-pane" tabindex="-1" aria-label="Sessions">
       <div class="pane-head">
         <h2 class="pane-title">Sessions</h2>
         <button id="new-session-btn" class="btn sm" type="button">+ New</button>
@@ -62,7 +62,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
       </div>
     </aside>
 
-    <main class="canvas" id="canvas-pane" aria-label="Conversation">
+    <main class="canvas" id="canvas-pane" tabindex="-1" aria-label="Conversation">
       <div class="canvas-head">
         <div class="thread-meta">
           <span class="thread-title" id="active-thread-title">Connect to start or inspect a session</span>
@@ -73,22 +73,29 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="timeline" id="timeline" role="log" aria-live="polite">
-        <div class="empty-state" id="empty-state">
-          <h3>Verification-first workspace ready</h3>
-          <p>Paste the pairing token from <code>arah-agent daemon</code> (or open the <code>#pair=</code> link) to stream live turns, review diffs, audit <code>arah-pce-v1</code> proofs, and approve Decision Gates atomically.</p>
+      <div class="timeline-wrap">
+        <div class="timeline" id="timeline" role="log" aria-live="polite">
+          <div class="empty-state" id="empty-state">
+            <h3>Verification-first workspace ready</h3>
+            <p>Paste the pairing token from <code>arah-agent daemon</code> (or open the <code>#pair=</code> link) to stream live turns, review diffs, audit <code>arah-pce-v1</code> proofs, and approve Decision Gates atomically.</p>
+          </div>
+          <div id="timeline-entries"></div>
+          <div id="stream-leaf" class="msg assistant streaming" hidden></div>
         </div>
-        <div id="timeline-entries"></div>
-        <div id="stream-leaf" class="msg assistant streaming" hidden></div>
+        <button id="jump-latest-btn" class="btn sm jump-pill" type="button" hidden>Jump to latest</button>
       </div>
 
       <div class="composer-dock">
         <div class="banner-stack" id="banner-stack" aria-live="polite"></div>
         <div class="slash-popover" id="slash-popover" role="listbox" hidden></div>
         <div class="composer-box">
-          <textarea id="composer-input" rows="2" placeholder="Message arah-agent... (/ for commands, @ for files, Enter to send, Shift+Enter newline)" aria-label="Prompt composer"></textarea>
+          <textarea id="composer-input" rows="2" placeholder="Message arah-agent... (/ commands, @ files, Enter send/steer, Shift+Enter newline)" aria-label="Prompt composer"></textarea>
           <div class="composer-bar">
             <div class="composer-left">
+              <label class="sr-only" for="model-select">Active model</label>
+              <select id="model-select" class="select sm" title="Active model">
+                <option value="default">Model: default</option>
+              </select>
               <label class="sr-only" for="effort-select">Reasoning effort</label>
               <select id="effort-select" class="select sm" title="Reasoning effort">
                 <option value="off">Effort: off</option>
@@ -100,6 +107,8 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
               <span class="meta-text mono" id="composer-status"></span>
             </div>
             <div class="composer-right">
+              <button id="queue-btn" class="btn sm" type="button" hidden title="Queue as follow-up turn">Queue</button>
+              <button id="steer-btn" class="btn primary sm" type="button" hidden title="Inject steering note into active turn">Steer</button>
               <button id="stop-btn" class="btn danger sm" type="button" hidden>Stop</button>
               <button id="send-btn" class="btn primary sm" type="button">Send</button>
             </div>
@@ -108,13 +117,13 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
       </div>
     </main>
 
-    <aside class="inspector" id="inspector-pane" aria-label="Inspector">
+    <aside class="inspector" id="inspector-pane" tabindex="-1" aria-label="Inspector">
       <div class="tab-bar" role="tablist" aria-label="Inspector views">
-        <button class="tab active" role="tab" aria-selected="true" data-tab="gates" type="button">Gates <span class="tab-badge" id="gates-badge" hidden>0</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="diffs" type="button">Diffs</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="proofs" type="button">Proofs</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="byos" type="button">BYOS</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="rpc" type="button">RPC</button>
+        <button class="tab active" role="tab" aria-selected="true" tabindex="0" data-tab="gates" type="button">Gates <span class="tab-badge" id="gates-badge" hidden>0</span></button>
+        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="diffs" type="button">Diffs</button>
+        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="proofs" type="button">Proofs</button>
+        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="byos" type="button">BYOS</button>
+        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="rpc" type="button">RPC</button>
       </div>
       <div class="inspector-body" id="inspector-body"></div>
     </aside>
@@ -143,40 +152,44 @@ pub const WEB_CONSOLE_CSS: &str = r###":root {
   --rail-bg: oklch(0.10 0.007 250);
   --surface: oklch(0.14 0.008 250);
   --surface-2: oklch(0.18 0.010 250);
-  --border: oklch(1 0 0 / 0.09);
-  --border-strong: oklch(1 0 0 / 0.17);
+  --border: oklch(0.92 0.012 250 / 0.10);
+  --border-strong: oklch(0.92 0.012 250 / 0.19);
   --fg: oklch(0.94 0.007 250);
-  --muted: oklch(0.74 0.014 250);
-  --dim: oklch(0.66 0.015 250);
-  --accent: oklch(0.75 0.14 235);
+  --muted: oklch(0.75 0.014 250);
+  --dim: oklch(0.68 0.015 250);
+  --accent: oklch(0.76 0.14 235);
   --ok: oklch(0.76 0.14 155);
-  --warn: oklch(0.80 0.13 78);
-  --err: oklch(0.70 0.17 18);
+  --warn: oklch(0.81 0.13 78);
+  --err: oklch(0.72 0.16 18);
   --sel: oklch(0.22 0.022 242);
   --code-bg: oklch(0.11 0.008 250);
   --ins-bg: oklch(0.20 0.05 155);
   --del-bg: oklch(0.21 0.06 18);
   --radius: 8px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13.5px;
+  --text-lg: 15px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
   --font-mono: "SF Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
 [data-theme="light"] {
   --bg: oklch(0.985 0.004 245);
-  --rail-bg: oklch(0.960 0.006 245);
+  --rail-bg: oklch(0.962 0.006 245);
   --surface: oklch(0.992 0.003 245);
-  --surface-2: oklch(0.940 0.008 245);
-  --border: oklch(0.18 0.015 250 / 0.12);
-  --border-strong: oklch(0.18 0.015 250 / 0.24);
+  --surface-2: oklch(0.944 0.008 245);
+  --border: oklch(0.20 0.015 250 / 0.12);
+  --border-strong: oklch(0.20 0.015 250 / 0.24);
   --fg: oklch(0.18 0.015 250);
-  --muted: oklch(0.42 0.018 250);
-  --dim: oklch(0.47 0.018 250);
-  --accent: oklch(0.50 0.17 245);
-  --ok: oklch(0.48 0.14 155);
-  --warn: oklch(0.56 0.14 68);
-  --err: oklch(0.50 0.18 22);
-  --sel: oklch(0.90 0.030 242);
-  --code-bg: oklch(0.952 0.006 245);
+  --muted: oklch(0.40 0.018 250);
+  --dim: oklch(0.45 0.018 250);
+  --accent: oklch(0.45 0.17 245);
+  --ok: oklch(0.42 0.14 155);
+  --warn: oklch(0.46 0.14 64);
+  --err: oklch(0.46 0.18 22);
+  --sel: oklch(0.92 0.022 242);
+  --code-bg: oklch(0.954 0.006 245);
   --ins-bg: oklch(0.93 0.04 155);
   --del-bg: oklch(0.93 0.04 20);
 }
@@ -189,7 +202,7 @@ html, body {
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: var(--text-md);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
@@ -243,7 +256,7 @@ body {
   flex-wrap: wrap;
 }
 
-.brand { font-weight: 650; font-size: 14px; letter-spacing: 0.01em; }
+.brand { font-weight: 650; font-size: var(--text-md); letter-spacing: 0.01em; }
 
 .dot {
   width: 8px;
@@ -257,7 +270,7 @@ body {
 .dot.err { background: var(--err); }
 
 .pill {
-  font-size: 11px;
+  font-size: var(--text-xs);
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -268,11 +281,11 @@ body {
 .pill.warn { color: var(--warn); }
 .pill.err { color: var(--err); }
 
-.meta-text { font-size: 12px; color: var(--muted); }
+.meta-text { font-size: var(--text-sm); color: var(--muted); }
 
 .btn {
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 500;
   color: var(--fg);
   background: var(--surface);
@@ -282,11 +295,13 @@ body {
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
 }
-.btn.sm { font-size: 11.5px; padding: 4px 8px; }
+.btn.sm { font-size: var(--text-xs); padding: 4px 8px; }
 .btn:hover:not(:disabled) { background: var(--sel); border-color: var(--border-strong); }
 .btn:active:not(:disabled) { opacity: 0.88; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn:focus-visible, .tab:focus-visible, .input:focus-visible, .select:focus-visible, textarea:focus-visible {
+.btn:focus-visible, .tab:focus-visible, .input:focus-visible, .select:focus-visible,
+textarea:focus-visible, .session-row:focus-visible, summary:focus-visible,
+.rail:focus-visible, .canvas:focus-visible, .inspector:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -296,7 +311,7 @@ body {
 
 kbd {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   padding: 1px 4px;
   border: 1px solid var(--border-strong);
   border-radius: 4px;
@@ -317,27 +332,28 @@ kbd {
   gap: 8px;
   flex-wrap: wrap;
 }
-.pair-label { font-size: 12px; font-weight: 600; color: var(--fg); }
-.pair-hint { font-size: 12px; color: var(--muted); }
+.pair-label { font-size: var(--text-sm); font-weight: 600; color: var(--fg); }
+.pair-hint { font-size: var(--text-sm); color: var(--muted); }
 .pair-hint.err { color: var(--err); }
 
 .input, .select {
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   color: var(--fg);
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 5px 9px;
 }
-.input.sm, .select.sm { font-size: 11.5px; padding: 4px 7px; }
+.input.sm, .select.sm { font-size: var(--text-xs); padding: 4px 7px; }
 #pair-token { min-width: 240px; flex: 0 1 340px; }
+#model-select { max-width: 190px; }
 
 .workspace {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr) 360px;
+  grid-template-columns: 248px minmax(0, 1fr) 368px;
 }
 .workspace.inspector-hidden {
   grid-template-columns: 248px minmax(0, 1fr) 0px;
@@ -361,7 +377,7 @@ kbd {
 }
 .pane-title {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 650;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -399,14 +415,14 @@ kbd {
   border-color: var(--border-strong);
 }
 .session-row .s-title {
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: var(--text-sm);
+  font-weight: 550;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .session-row .s-meta {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--dim);
   font-family: var(--font-mono);
 }
@@ -422,7 +438,7 @@ kbd {
 .rail-stat {
   display: flex;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--muted);
 }
 
@@ -446,12 +462,20 @@ kbd {
 .thread-meta { display: flex; flex-direction: column; min-width: 0; }
 .thread-title {
   font-weight: 600;
-  font-size: 13.5px;
+  font-size: var(--text-md);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.thread-sub { font-size: 11px; color: var(--dim); }
+.thread-sub { font-size: var(--text-xs); color: var(--dim); }
+
+.timeline-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
 
 .timeline {
   flex: 1 1 auto;
@@ -461,6 +485,20 @@ kbd {
   padding: 16px 20px;
 }
 
+.jump-pill {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  background: var(--surface-2);
+  border-color: var(--accent);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 5px 12px;
+}
+.jump-pill[hidden] { display: none; }
+
 .empty-state {
   max-width: 58ch;
   margin: 40px auto;
@@ -469,11 +507,11 @@ kbd {
   border-radius: var(--radius);
   background: var(--surface);
 }
-.empty-state h3 { margin: 0 0 8px; font-size: 15px; }
-.empty-state p { margin: 0; color: var(--muted); font-size: 13px; }
+.empty-state h3 { margin: 0 0 8px; font-size: var(--text-lg); }
+.empty-state p { margin: 0; color: var(--muted); font-size: var(--text-md); }
 .empty-state code {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-sm);
   background: var(--code-bg);
   padding: 1px 5px;
   border-radius: 4px;
@@ -483,7 +521,7 @@ kbd {
 .msg {
   max-width: 74ch;
   margin: 0 auto 14px;
-  padding: 10px 13px;
+  padding: 10px 14px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -495,7 +533,7 @@ kbd {
 .msg.tool {
   background: var(--code-bg);
   padding: 7px 11px;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 .msg-head {
   display: flex;
@@ -503,24 +541,96 @@ kbd {
   align-items: center;
   gap: 8px;
   margin-bottom: 5px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--dim);
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
 .msg-body {
-  white-space: pre-wrap;
   word-break: break-word;
-  font-size: 13.5px;
+  font-size: var(--text-md);
 }
+.msg-body p { margin: 0 0 8px; }
+.msg-body p:last-child { margin-bottom: 0; }
+.msg-body h1, .msg-body h2, .msg-body h3 { margin: 10px 0 6px; font-size: var(--text-lg); font-weight: 650; }
+.msg-body ul, .msg-body ol { margin: 4px 0 8px; padding-left: 20px; }
+.msg-body li { margin-bottom: 2px; }
+.msg-body a { color: var(--accent); text-decoration: underline; }
 .msg-body code {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-sm);
   background: var(--code-bg);
   padding: 1px 4px;
   border-radius: 4px;
 }
-.msg.streaming .msg-body::after {
+.md-quote {
+  margin: 6px 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--accent);
+  color: var(--muted);
+}
+.md-code-wrap {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+.md-code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--rail-bg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.md-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--fg);
+}
+.md-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 8px 0;
+  font-size: var(--text-sm);
+}
+.md-table th, .md-table td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+}
+.md-table th { background: var(--rail-bg); font-weight: 600; }
+
+.tool-details {
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  padding: 5px 9px;
+  font-size: var(--text-sm);
+}
+.tool-details summary {
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.tool-details .t-ok { color: var(--ok); }
+.tool-details .t-err { color: var(--err); }
+.tool-details .t-run { color: var(--accent); }
+
+.msg.streaming .stream-body::after {
   content: "▍";
   color: var(--accent);
   animation: blink-step 1s steps(2, end) infinite;
@@ -557,18 +667,18 @@ kbd {
   border-radius: 7px;
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 .banner-card.warn { border-color: var(--warn); }
 .banner-card.err { border-color: var(--err); }
-.banner-actions { display: flex; gap: 6px; }
+.banner-actions { display: flex; gap: 6px; align-items: center; }
 
 .slash-popover {
   margin-bottom: 4px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
-  max-height: 210px;
+  max-height: 220px;
   overflow-y: auto;
   padding: 4px;
 }
@@ -579,11 +689,11 @@ kbd {
   padding: 6px 8px;
   border-radius: 5px;
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 .slash-item[aria-selected="true"], .slash-item:hover { background: var(--sel); }
 .slash-item .s-cmd { font-family: var(--font-mono); color: var(--accent); }
-.slash-item .s-desc { color: var(--muted); font-size: 11.5px; text-align: right; }
+.slash-item .s-desc { color: var(--muted); font-size: var(--text-xs); text-align: right; }
 
 .composer-box {
   background: var(--surface);
@@ -602,15 +712,17 @@ kbd {
   padding: 10px 12px 6px;
   min-height: 52px;
   max-height: 180px;
+  overflow-y: auto;
 }
 @media (pointer: fine) {
-  .composer-box textarea { font-size: 13.5px; }
+  .composer-box textarea { font-size: var(--text-md); }
 }
 .composer-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   padding: 6px 10px;
   border-top: 1px solid var(--border);
   background: var(--rail-bg);
@@ -618,7 +730,8 @@ kbd {
 .composer-left, .composer-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .inspector {
@@ -641,7 +754,7 @@ kbd {
   border-bottom: 2px solid transparent;
   color: var(--muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 550;
   padding: 9px 9px 7px;
   cursor: pointer;
@@ -653,7 +766,7 @@ kbd {
 }
 .tab-badge {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--text-xs);
   padding: 0 5px;
   border-radius: 999px;
   background: var(--warn);
@@ -666,25 +779,31 @@ kbd {
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
-  padding: 12px;
+  padding: 12px 14px;
 }
 
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 10px 11px;
-  margin-bottom: 10px;
+.insp-section {
+  padding-bottom: 12px;
 }
-.card-title {
+.insp-section + .insp-section {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.section-head {
   margin: 0 0 6px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 6px;
 }
+.insp-row {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.insp-row:first-of-type { border-top: none; }
+
 .code-pre {
   margin: 6px 0 0;
   padding: 8px 10px;
@@ -692,11 +811,28 @@ kbd {
   background: var(--code-bg);
   border: 1px solid var(--border);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   overflow-x: auto;
   white-space: pre;
   color: var(--muted);
 }
+.diff-file-details {
+  border-top: 1px solid var(--border);
+  padding: 6px 0;
+}
+.diff-file-details summary {
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  padding: 3px 0;
+}
+.diff-stats { display: flex; gap: 6px; font-family: var(--font-mono); font-size: var(--text-xs); }
+.diff-stats .st-add { color: var(--ok); }
+.diff-stats .st-del { color: var(--err); }
 .diff-line { display: block; padding: 0 4px; }
 .diff-line.add { background: var(--ins-bg); color: var(--ok); }
 .diff-line.del { background: var(--del-bg); color: var(--err); }
@@ -705,7 +841,7 @@ kbd {
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  background: oklch(0 0 0 / 0.58);
+  background: oklch(0.06 0.010 250 / 0.68);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -727,7 +863,7 @@ kbd {
   background: var(--surface);
   color: var(--fg);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-md);
   padding: 12px 14px;
 }
 .palette-input:focus { outline: none; }
@@ -739,12 +875,12 @@ kbd {
   padding: 7px 10px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
 }
 .palette-row[aria-selected="true"] { background: var(--sel); }
 .palette-row .name { font-family: var(--font-mono); color: var(--accent); }
-.palette-row .desc { color: var(--muted); font-size: 11.5px; text-align: right; }
-.palette-empty { padding: 18px 12px; text-align: center; color: var(--dim); font-size: 12.5px; }
+.palette-row .desc { color: var(--muted); font-size: var(--text-xs); text-align: right; }
+.palette-empty { padding: 18px 12px; text-align: center; color: var(--dim); font-size: var(--text-sm); }
 
 .mobile-nav { display: none; }
 
@@ -756,6 +892,7 @@ kbd {
   .workspace[data-mobile-view="rail"] .rail { display: flex; }
   .workspace[data-mobile-view="canvas"] .canvas { display: flex; }
   .workspace[data-mobile-view="inspector"] .inspector { display: flex; }
+  .btn, .tab, .mnav-btn, .session-row { min-height: 44px; }
   .mobile-nav {
     flex: 0 0 auto;
     display: grid;
@@ -768,7 +905,7 @@ kbd {
     background: transparent;
     color: var(--muted);
     padding: 10px 6px;
-    font-size: 12.5px;
+    font-size: var(--text-sm);
     font-weight: 550;
     cursor: pointer;
   }
@@ -785,7 +922,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   // =========================================================================
   // 1. Audited RFC 7748 X25519 + WebCrypto arah-e2ee-v2 Transport
-  //    Matches crates/arah-remote/src/e2ee.rs byte-for-byte.
+  //    Matches crates/arah-remote/src/e2ee.rs byte-for-byte with strict
+  //    serialized sendChain & recvChain so concurrent RPCs NEVER race seq!
   // =========================================================================
   const P25519 = (1n << 255n) - 19n;
   const A24 = 121665n;
@@ -856,7 +994,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     return btoa(bin);
   }
   function b64Decode(str) {
-    const bin = atob(str.trim());
+    const bin = atob(String(str || '').trim());
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -898,9 +1036,16 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       this.nextReqId = 1;
       this.pending = new Map();
       this.closedByUser = false;
+      this.sendChain = Promise.resolve();
+      this.recvChain = Promise.resolve();
     }
 
     async connect() {
+      if (!globalThis.crypto || !globalThis.crypto.subtle) {
+        throw new Error(
+          'WebCrypto requires HTTPS or localhost. Open via http://127.0.0.1, Tailscale Serve HTTPS, or an SSH local port forward (ssh -L).'
+        );
+      }
       const secret = new Uint8Array(32);
       crypto.getRandomValues(secret);
       const base9 = new Uint8Array(32);
@@ -911,6 +1056,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         const ws = new WebSocket(this.wsUrl);
         this.ws = ws;
         let handshook = false;
+        let settled = false;
+        const failHandshake = (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
 
         ws.addEventListener('open', () => {
           ws.send(JSON.stringify({
@@ -920,107 +1072,145 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           }));
         });
 
-        ws.addEventListener('message', async (ev) => {
-          try {
-            const raw = JSON.parse(String(ev.data));
-            if (!handshook) {
-              if (raw.ok === false || !raw.server_pub_b64) {
-                const msg = raw.error || 'E2EE handshake rejected';
-                ws.close();
-                reject(new Error(msg));
+        ws.addEventListener('message', (ev) => {
+          const dataStr = String(ev.data);
+          this.recvChain = this.recvChain.then(async () => {
+            try {
+              const raw = JSON.parse(dataStr);
+              if (!handshook) {
+                if (raw.ok === false || raw.protocol !== PROTO || !raw.server_pub_b64) {
+                  const msg = raw.error || 'E2EE handshake rejected';
+                  ws.close();
+                  failHandshake(new Error(msg));
+                  return;
+                }
+                const serverPub = b64Decode(raw.server_pub_b64);
+                if (serverPub.length !== 32) {
+                  ws.close();
+                  failHandshake(new Error('Invalid server X25519 key length'));
+                  return;
+                }
+                const sid = String(raw.session_id || '').trim();
+                if (!sid) {
+                  ws.close();
+                  failHandshake(new Error('Empty E2EE session_id in ServerHello'));
+                  return;
+                }
+                const shared = x25519(secret, serverPub);
+                if (shared.every((b) => b === 0)) {
+                  ws.close();
+                  failHandshake(new Error('Low-order X25519 shared secret'));
+                  return;
+                }
+                this.sessionId = sid;
+                const transcript = concatBytes(
+                  TE.encode(PROTO + '|'),
+                  clientPub,
+                  serverPub,
+                  TE.encode(this.sessionId),
+                );
+                const saltBuf = await crypto.subtle.digest('SHA-256', transcript);
+                const hkdfKey = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+                const c2sBits = new Uint8Array(await crypto.subtle.deriveBits(
+                  { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(saltBuf), info: TE.encode('arah-e2ee-v2/c2s') },
+                  hkdfKey,
+                  44 * 8,
+                ));
+                const s2cBits = new Uint8Array(await crypto.subtle.deriveBits(
+                  { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(saltBuf), info: TE.encode('arah-e2ee-v2/s2c') },
+                  hkdfKey,
+                  44 * 8,
+                ));
+                this.sendKey = await crypto.subtle.importKey('raw', c2sBits.slice(0, 32), 'AES-GCM', false, ['encrypt']);
+                this.sendIv = c2sBits.slice(32, 44);
+                this.recvKey = await crypto.subtle.importKey('raw', s2cBits.slice(0, 32), 'AES-GCM', false, ['decrypt']);
+                this.recvIv = s2cBits.slice(32, 44);
+                handshook = true;
+                settled = true;
+                resolve(this.sessionId);
                 return;
               }
-              const serverPub = b64Decode(raw.server_pub_b64);
-              const shared = x25519(secret, serverPub);
-              if (shared.every((b) => b === 0)) {
-                ws.close();
-                reject(new Error('Low-order X25519 shared secret'));
-                return;
-              }
-              this.sessionId = String(raw.session_id || '');
-              const transcript = concatBytes(
-                TE.encode(PROTO + '|'),
-                clientPub,
-                serverPub,
-                TE.encode(this.sessionId),
-              );
-              const saltBuf = await crypto.subtle.digest('SHA-256', transcript);
-              const hkdfKey = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
-              const c2sBits = new Uint8Array(await crypto.subtle.deriveBits(
-                { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(saltBuf), info: TE.encode('arah-e2ee-v2/c2s') },
-                hkdfKey,
-                44 * 8,
-              ));
-              const s2cBits = new Uint8Array(await crypto.subtle.deriveBits(
-                { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(saltBuf), info: TE.encode('arah-e2ee-v2/s2c') },
-                hkdfKey,
-                44 * 8,
-              ));
-              this.sendKey = await crypto.subtle.importKey('raw', c2sBits.slice(0, 32), 'AES-GCM', false, ['encrypt']);
-              this.sendIv = c2sBits.slice(32, 44);
-              this.recvKey = await crypto.subtle.importKey('raw', s2cBits.slice(0, 32), 'AES-GCM', false, ['decrypt']);
-              this.recvIv = s2cBits.slice(32, 44);
-              handshook = true;
-              resolve(this.sessionId);
-              return;
-            }
 
-            if (raw.protocol !== PROTO || raw.dir !== 's2c' || raw.seq <= this.lastRecvSeq) {
+              if (
+                raw.protocol !== PROTO ||
+                raw.dir !== 's2c' ||
+                typeof raw.seq !== 'number' ||
+                !Number.isSafeInteger(raw.seq) ||
+                raw.seq <= this.lastRecvSeq
+              ) {
+                ws.close();
+                return;
+              }
+              const nonce = deriveNonce(this.recvIv, raw.seq);
+              const aad = TE.encode(`${PROTO}|${this.sessionId}|s2c|${raw.seq}`);
+              const ct = b64Decode(raw.ciphertext_b64);
+              const ptBuf = await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: nonce, additionalData: aad },
+                this.recvKey,
+                ct,
+              );
+              this.lastRecvSeq = raw.seq;
+              const msg = JSON.parse(TD.decode(new Uint8Array(ptBuf)));
+              if (msg.event) {
+                this.handlers.onEvent(msg);
+              } else if (msg.id !== undefined && this.pending.has(String(msg.id))) {
+                const entry = this.pending.get(String(msg.id));
+                this.pending.delete(String(msg.id));
+                if (msg.ok) entry.resolve(msg.result);
+                else entry.reject(new Error(msg.error || 'RPC failed'));
+              }
+            } catch (err) {
               ws.close();
-              return;
+              if (!handshook) failHandshake(err);
             }
-            const nonce = deriveNonce(this.recvIv, raw.seq);
-            const aad = TE.encode(`${PROTO}|${this.sessionId}|s2c|${raw.seq}`);
-            const ct = b64Decode(raw.ciphertext_b64);
-            const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, this.recvKey, ct);
-            this.lastRecvSeq = raw.seq;
-            const msg = JSON.parse(TD.decode(new Uint8Array(ptBuf)));
-            if (msg.event) {
-              this.handlers.onEvent(msg);
-            } else if (msg.id !== undefined && this.pending.has(String(msg.id))) {
-              const entry = this.pending.get(String(msg.id));
-              this.pending.delete(String(msg.id));
-              if (msg.ok) entry.resolve(msg.result);
-              else entry.reject(new Error(msg.error || 'RPC failed'));
-            }
-          } catch (err) {
-            if (!handshook) reject(err);
-          }
+          });
         });
 
         ws.addEventListener('close', () => {
           for (const [, p] of this.pending) p.reject(new Error('Connection closed'));
           this.pending.clear();
-          if (!handshook) reject(new Error('WebSocket closed during handshake'));
+          if (!handshook) failHandshake(new Error('WebSocket closed during handshake'));
           else this.handlers.onClose(this.closedByUser);
         });
 
         ws.addEventListener('error', () => {
-          if (!handshook) reject(new Error('WebSocket transport error'));
+          if (!handshook) failHandshake(new Error('WebSocket transport error'));
         });
       });
     }
 
-    async call(method, params = {}) {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        throw new Error('Not connected');
-      }
-      const id = 'r_' + (this.nextReqId++);
-      const payload = TE.encode(JSON.stringify({ id, method, params }));
-      this.sendSeq += 1;
-      const seq = this.sendSeq;
-      const nonce = deriveNonce(this.sendIv, seq);
-      const aad = TE.encode(`${PROTO}|${this.sessionId}|c2s|${seq}`);
-      const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, this.sendKey, payload);
-      const env = {
-        protocol: PROTO,
-        seq,
-        dir: 'c2s',
-        ciphertext_b64: b64Encode(new Uint8Array(ctBuf)),
-      };
+    call(method, params = {}) {
       return new Promise((resolve, reject) => {
-        this.pending.set(id, { resolve, reject });
-        this.ws.send(JSON.stringify(env));
+        this.sendChain = this.sendChain.then(async () => {
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            reject(new Error('Not connected'));
+            return;
+          }
+          const id = 'r_' + (this.nextReqId++);
+          const payload = TE.encode(JSON.stringify({ id, method, params }));
+          this.sendSeq += 1;
+          const seq = this.sendSeq;
+          const nonce = deriveNonce(this.sendIv, seq);
+          const aad = TE.encode(`${PROTO}|${this.sessionId}|c2s|${seq}`);
+          const ctBuf = await crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv: nonce, additionalData: aad },
+            this.sendKey,
+            payload,
+          );
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            reject(new Error('Connection closed before send'));
+            return;
+          }
+          this.pending.set(id, { resolve, reject });
+          this.ws.send(JSON.stringify({
+            protocol: PROTO,
+            seq,
+            dir: 'c2s',
+            ciphertext_b64: b64Encode(new Uint8Array(ctBuf)),
+          }));
+        }).catch((err) => {
+          reject(err);
+        });
       });
     }
 
@@ -1030,10 +1220,14 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
+  // Export transport class in non-browser Node.js E2E harness when module/global hook is present
+  if (typeof globalThis !== 'undefined' && globalThis.__ARAH_EXPORT_E2EE_CLIENT__) {
+    globalThis.__ARAH_E2EE_CLIENT_CLASS__ = ArahE2eeClient;
+    return;
+  }
+
   // =========================================================================
-  // 2. Unidirectional External Store (Zero-Effect State Architecture)
-  //    Pure render-time view derivations; streaming leaf updates isolated
-  //    from structural workspace state.
+  // 2. Unidirectional External Store (Zero-Effect, Slice-Guarded Rendering)
   // =========================================================================
   function createStore(initial) {
     let state = initial;
@@ -1042,20 +1236,22 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       getSnapshot: () => state,
       subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
       update: (patchOrFn) => {
-        const next = typeof patchOrFn === 'function' ? patchOrFn(state) : { ...state, ...patchOrFn };
-        if (next === state) return;
+        const prev = state;
+        const next = typeof patchOrFn === 'function' ? patchOrFn(prev) : { ...prev, ...patchOrFn };
+        if (next === prev) return;
         state = next;
-        for (const fn of listeners) fn(state);
+        for (const fn of listeners) fn(state, prev);
       },
     };
   }
 
-  // Extract #pair=<token> into memory BEFORE scrubbing browser history!
   function consumeInitialPairToken() {
     let found = '';
     const hash = location.hash || '';
     const mHash = hash.match(/(?:^|[#&])(?:pair|token)=([^&]+)/);
-    if (mHash) found = decodeURIComponent(mHash[1]);
+    if (mHash) {
+      try { found = decodeURIComponent(mHash[1]); } catch (_) { found = ''; }
+    }
     if (!found && location.search) {
       const sp = new URLSearchParams(location.search);
       found = sp.get('pair') || sp.get('token') || '';
@@ -1084,6 +1280,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['workspace_diff', '{}', 'Unified workspace git diff'],
     ['list_proof_bundles', '{}', 'List sealed arah-pce-v1 proof bundles'],
     ['byos_status', '{}', 'Passive probe of Antigravity/Codex/Kimi/Claude CLIs'],
+    ['list_models', '{}', 'List available models for current provider'],
+    ['list_files', '{"limit":40}', 'List workspace files for @file mentions'],
     ['list_tools', '{}', 'List all registered tools'],
     ['vfs_read', '{"uri":"tape://list"}', 'Read internal VFS URI'],
   ];
@@ -1107,9 +1305,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     proofBundles: [],
     proofVerifyResult: null,
     byosClis: [],
+    workspaceFiles: [],
+    models: ['default'],
     provider: null,
     turnRunning: false,
     effort: 'off',
+    noticeBanner: '',
     rpcMethod: 'doctor',
     rpcParams: '{}',
     rpcOutput: '',
@@ -1117,20 +1318,26 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     paletteQuery: '',
     paletteIdx: 0,
     slashOpen: false,
+    slashMode: 'slash', // 'slash' | 'file'
     slashIdx: 0,
     slashItems: [],
   });
 
-  // Ephemeral streaming leaf state kept outside structural store to prevent whole-timeline re-renders
+  // Ephemeral streaming leaf state kept outside structural store (zero whole-timeline re-renders)
   let activeStreamText = '';
+  let activeThinkingText = '';
+  let activeTools = []; // { call_id, name, args_preview, ok, elapsed_ms, summary, done }
   let activeClient = null;
+  let connectingClient = null;
   let lastFocusedBeforePalette = null;
+  let streamLeafNodes = null;
+  let rpcTabNodes = null;
+  let userScrolledAway = false;
 
-  // DOM refs
   const el = (id) => document.getElementById(id);
   const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
 
-  // Pure derived view helpers
+  // Pure derived helpers
   function derivePendingGates(s) {
     return (s.gates || []).filter((g) => !g.winner);
   }
@@ -1166,7 +1373,6 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     return base.filter((it) => it.name.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q));
   }
 
-  // Safe DOM builders (zero innerHTML XSS)
   function clearNode(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
   }
@@ -1178,256 +1384,619 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   }
 
   // =========================================================================
-  // 3. Structural Render Projection (Subscribes Once to Store)
+  // 2b. Zero-innerHTML Safe Markdown & Per-File Diff Renderers
   // =========================================================================
-  function render(s) {
-    // Topbar
-    el('palette-kbd').textContent = isMac ? '⌘K' : 'Ctrl+K';
-    const dot = el('status-dot');
-    const e2eePill = el('e2ee-pill');
-    if (s.transport === 'connected') {
-      dot.className = 'dot ok';
-      e2eePill.textContent = 'e2ee-v2 live';
-      e2eePill.className = 'pill mono ok';
-    } else if (s.transport === 'connecting') {
-      dot.className = 'dot warn';
-      e2eePill.textContent = 'handshaking';
-      e2eePill.className = 'pill mono warn';
-    } else if (s.transport === 'error') {
-      dot.className = 'dot err';
-      e2eePill.textContent = 'auth error';
-      e2eePill.className = 'pill mono err';
-    } else {
-      dot.className = 'dot';
-      e2eePill.textContent = s.health ? 'daemon online' : 'offline';
-      e2eePill.className = 'pill mono';
-    }
-    el('profile-pill').textContent = (s.health && s.health.profile) || 'core';
-    if (s.provider && s.provider.name) {
-      el('provider-pill').textContent = `${s.provider.name} / ${s.provider.model || 'default'}`;
-    } else {
-      el('provider-pill').textContent = '';
-    }
-
-    // Pairing bar collapses once connected
-    el('pair-bar').hidden = s.transport === 'connected';
-    const pStatus = el('pair-status');
-    pStatus.textContent = s.transportError || 'All traffic uses X25519 + HKDF-SHA256 + AES-256-GCM.';
-    pStatus.className = 'pair-hint' + (s.transportError ? ' err' : '');
-
-    // Workspace layout flags
-    const wsEl = el('workspace');
-    wsEl.classList.toggle('inspector-hidden', !s.inspectorOpen);
-    wsEl.setAttribute('data-mobile-view', s.mobileView);
-    el('inspector-toggle-btn').setAttribute('aria-pressed', String(s.inspectorOpen));
-    document.querySelectorAll('.mnav-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.mobile === s.mobileView);
-    });
-
-    // Left rail: sessions + stats
-    const pendingGates = derivePendingGates(s);
-    el('stat-peers').textContent = String((s.health && s.health.connected_peers) ?? 0);
-    el('stat-gates').textContent = String(pendingGates.length);
-    el('stat-guards').textContent = String(s.guards.length);
-
-    const sList = el('session-list');
-    clearNode(sList);
-    const filtered = deriveFilteredSessions(s);
-    if (!filtered.length) {
-      sList.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No sessions yet.' : 'Connect to load sessions.'));
-    } else {
-      for (const sess of filtered) {
-        const btn = mk('button', 'session-row' + (sess.session_id === s.activeSessionId ? ' active' : ''));
-        btn.type = 'button';
-        btn.appendChild(mk('span', 's-title', sess.title || sess.session_id));
-        btn.appendChild(mk('span', 's-meta', `${sess.session_id.slice(0, 14)} · ${sess.entry_count ?? 0} entries`));
-        btn.addEventListener('click', () => switchToSession(sess.session_id));
-        sList.appendChild(btn);
+  function appendInlineMarkdown(parent, text) {
+    const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith('`')) {
+        parent.appendChild(mk('code', '', tok.slice(1, -1)));
+      } else if (tok.startsWith('**')) {
+        parent.appendChild(mk('strong', '', tok.slice(2, -2)));
+      } else if (tok.startsWith('*')) {
+        parent.appendChild(mk('em', '', tok.slice(1, -1)));
+      } else if (tok.startsWith('[')) {
+        const a = mk('a', '', m[2]);
+        a.href = m[3];
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        parent.appendChild(a);
       }
+      last = re.lastIndex;
     }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
 
-    // Center canvas header & entries
-    const activeSess = s.sessions.find((x) => x.session_id === s.activeSessionId);
-    el('active-thread-title').textContent = activeSess
-      ? (activeSess.title || activeSess.session_id)
-      : (s.transport === 'connected' ? 'Active Workspace Thread' : 'Connect to start or inspect a session');
-    el('active-thread-id').textContent = s.activeSessionId || '';
+  function renderMarkdownDom(raw) {
+    const frag = document.createDocumentFragment();
+    const lines = String(raw || '').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) { i++; continue; }
 
-    const entriesEl = el('timeline-entries');
-    clearNode(entriesEl);
-    el('empty-state').hidden = s.entries.length > 0 || Boolean(activeStreamText);
-    for (const entry of s.entries) {
-      const role = entry.role || 'assistant';
-      const card = mk('article', 'msg ' + role);
-      const head = mk('div', 'msg-head');
-      head.appendChild(mk('span', '', role === 'tool' ? ('tool: ' + ((entry.meta && entry.meta.tool_name) || 'exec')) : role));
-      if (entry.id) head.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
-      card.appendChild(head);
-      card.appendChild(mk('div', 'msg-body', String(entry.content || '')));
-      entriesEl.appendChild(card);
-    }
-
-    // Attached Priority Banner Stack (Pending Decision Gates right above composer!)
-    const bStack = el('banner-stack');
-    clearNode(bStack);
-    for (const g of pendingGates.slice(0, 3)) {
-      const card = mk('div', 'banner-card warn');
-      const left = mk('div', '');
-      left.appendChild(mk('strong', 'mono', g.gate_id + ': '));
-      left.appendChild(document.createTextNode(g.prompt || 'Approval requested'));
-      const acts = mk('div', 'banner-actions');
-      const okBtn = mk('button', 'btn ok sm', 'Approve');
-      okBtn.type = 'button';
-      okBtn.addEventListener('click', () => decideGate(g.gate_id, 'approve'));
-      const noBtn = mk('button', 'btn danger sm', 'Reject');
-      noBtn.type = 'button';
-      noBtn.addEventListener('click', () => decideGate(g.gate_id, 'reject'));
-      acts.appendChild(okBtn);
-      acts.appendChild(noBtn);
-      card.appendChild(left);
-      card.appendChild(acts);
-      bStack.appendChild(card);
-    }
-
-    // Composer controls
-    el('effort-select').value = s.effort || 'off';
-    el('send-btn').disabled = s.transport !== 'connected' || s.turnRunning;
-    el('stop-btn').hidden = !s.turnRunning;
-    el('composer-status').textContent = s.turnRunning ? 'Streaming turn...' : (s.transport === 'connected' ? 'Encrypted' : 'Connect first');
-
-    // Slash popover
-    const pop = el('slash-popover');
-    pop.hidden = !s.slashOpen || !s.slashItems.length;
-    clearNode(pop);
-    if (!pop.hidden) {
-      s.slashItems.forEach(([cmd, desc], i) => {
-        const row = mk('div', 'slash-item');
-        row.setAttribute('role', 'option');
-        row.setAttribute('aria-selected', String(i === s.slashIdx));
-        row.appendChild(mk('span', 's-cmd', cmd));
-        row.appendChild(mk('span', 's-desc', desc));
-        row.addEventListener('mousedown', (e) => {
-          e.preventDefault();
-          applySlashSelection(cmd);
+      // Fenced code block with Copy button
+      if (trimmed.startsWith('```')) {
+        const lang = trimmed.slice(3).trim() || 'code';
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const codeText = codeLines.join('\n');
+        const wrap = mk('div', 'md-code-wrap');
+        const head = mk('div', 'md-code-head');
+        head.appendChild(mk('span', '', lang));
+        const copyBtn = mk('button', 'btn sm', 'Copy');
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', () => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(codeText).then(() => {
+              copyBtn.textContent = 'Copied';
+              setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1400);
+            }).catch(() => {});
+          }
         });
-        pop.appendChild(row);
+        head.appendChild(copyBtn);
+        wrap.appendChild(head);
+        wrap.appendChild(mk('pre', 'md-pre', codeText));
+        frag.appendChild(wrap);
+        continue;
+      }
+
+      // Headings
+      const hm = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (hm) {
+        const h = mk('h' + Math.min(hm[1].length, 3), '');
+        appendInlineMarkdown(h, hm[2]);
+        frag.appendChild(h);
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith('> ')) {
+        const q = mk('blockquote', 'md-quote');
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('> ')) {
+          qLines.push(lines[i].trim().slice(2));
+          i++;
+        }
+        appendInlineMarkdown(q, qLines.join(' '));
+        frag.appendChild(q);
+        continue;
+      }
+
+      // GFM Pipe table
+      if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const parseCells = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+        const tbl = mk('table', 'md-table');
+        const thead = document.createElement('thead');
+        const htr = document.createElement('tr');
+        for (const c of parseCells(lines[i])) {
+          const th = document.createElement('th');
+          appendInlineMarkdown(th, c);
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        i += 2;
+        const tbody = document.createElement('tbody');
+        while (i < lines.length && lines[i].trim().includes('|')) {
+          const tr = document.createElement('tr');
+          for (const c of parseCells(lines[i])) {
+            const td = document.createElement('td');
+            appendInlineMarkdown(td, c);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          i++;
+        }
+        tbl.appendChild(tbody);
+        frag.appendChild(tbl);
+        continue;
+      }
+
+      // Bullet / numbered lists
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement('ul');
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const li = document.createElement('li');
+          appendInlineMarkdown(li, lines[i].trim().replace(/^[-*+]\s+/, ''));
+          ul.appendChild(li);
+          i++;
+        }
+        frag.appendChild(ul);
+        continue;
+      }
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const ol = document.createElement('ol');
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          const li = document.createElement('li');
+          appendInlineMarkdown(li, lines[i].trim().replace(/^\d+\.\s+/, ''));
+          ol.appendChild(li);
+          i++;
+        }
+        frag.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith('```') &&
+        !/^(#{1,3})\s+/.test(lines[i].trim()) &&
+        !/^[-*+]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim()) &&
+        !lines[i].trim().startsWith('> ')
+      ) {
+        pLines.push(lines[i]);
+        i++;
+      }
+      const p = document.createElement('p');
+      appendInlineMarkdown(p, pLines.join('\n'));
+      frag.appendChild(p);
+    }
+    return frag;
+  }
+
+  function splitDiffByFile(diffText) {
+    const raw = String(diffText || '').trim();
+    if (!raw) return [];
+    const chunks = raw.split(/^diff --git /m).filter((c) => c.trim());
+    if (chunks.length === 1 && !raw.startsWith('diff --git ')) {
+      const lines = raw.split('\n');
+      let adds = 0, dels = 0;
+      for (const l of lines) {
+        if (l.startsWith('+') && !l.startsWith('+++')) adds++;
+        else if (l.startsWith('-') && !l.startsWith('---')) dels++;
+      }
+      return [{ file: 'workspace.diff', adds, dels, lines }];
+    }
+    return chunks.map((chunk) => {
+      const lines = ('diff --git ' + chunk).split('\n');
+      const m = lines[0].match(/diff --git a\/(.+?) b\/(.+)/);
+      const file = m ? m[2] : lines[0];
+      let adds = 0, dels = 0;
+      for (const l of lines) {
+        if (l.startsWith('+') && !l.startsWith('+++')) adds++;
+        else if (l.startsWith('-') && !l.startsWith('---')) dels++;
+      }
+      return { file, adds, dels, lines };
+    });
+  }
+
+  // =========================================================================
+  // 3. Slice-Guarded Structural Render Projection (Zero Focus Clobber!)
+  // =========================================================================
+  function changed(s, prev, keys) {
+    if (!prev) return true;
+    for (const k of keys) if (s[k] !== prev[k]) return true;
+    return false;
+  }
+
+  function render(s, prev) {
+    // 3a. Topbar & Pair bar
+    if (changed(s, prev, ['health', 'transport', 'transportError', 'provider'])) {
+      el('palette-kbd').textContent = isMac ? '⌘K' : 'Ctrl+K';
+      const dot = el('status-dot');
+      const e2eePill = el('e2ee-pill');
+      if (s.transport === 'connected') {
+        dot.className = 'dot ok';
+        e2eePill.textContent = 'e2ee-v2 live';
+        e2eePill.className = 'pill mono ok';
+      } else if (s.transport === 'connecting') {
+        dot.className = 'dot warn';
+        e2eePill.textContent = 'handshaking';
+        e2eePill.className = 'pill mono warn';
+      } else if (s.transport === 'error') {
+        dot.className = 'dot err';
+        e2eePill.textContent = 'auth error';
+        e2eePill.className = 'pill mono err';
+      } else {
+        dot.className = 'dot';
+        e2eePill.textContent = s.health ? 'daemon online' : 'offline';
+        e2eePill.className = 'pill mono';
+      }
+      el('profile-pill').textContent = (s.health && s.health.profile) || 'core';
+      if (s.provider && s.provider.name) {
+        el('provider-pill').textContent = `${s.provider.name} / ${s.provider.model || 'default'}`;
+      } else {
+        el('provider-pill').textContent = '';
+      }
+      el('pair-bar').hidden = s.transport === 'connected';
+      const pStatus = el('pair-status');
+      pStatus.textContent = s.transportError || 'All traffic uses X25519 + HKDF-SHA256 + AES-256-GCM.';
+      pStatus.className = 'pair-hint' + (s.transportError ? ' err' : '');
+    }
+
+    // 3b. Layout & Mobile nav
+    if (changed(s, prev, ['inspectorOpen', 'mobileView'])) {
+      const wsEl = el('workspace');
+      wsEl.classList.toggle('inspector-hidden', !s.inspectorOpen);
+      wsEl.setAttribute('data-mobile-view', s.mobileView);
+      el('inspector-toggle-btn').setAttribute('aria-pressed', String(s.inspectorOpen));
+      document.querySelectorAll('.mnav-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mobile === s.mobileView);
       });
     }
 
-    // Inspector tabs & badge
-    const gBadge = el('gates-badge');
-    gBadge.hidden = pendingGates.length === 0;
-    gBadge.textContent = String(pendingGates.length);
-    document.querySelectorAll('.tab').forEach((t) => {
-      const act = t.dataset.tab === s.activeTab;
-      t.classList.toggle('active', act);
-      t.setAttribute('aria-selected', String(act));
-    });
-    renderInspectorTab(s);
+    // 3c. Left rail stats & session list (NEVER touches #session-filter input focus!)
+    const pendingGates = derivePendingGates(s);
+    if (changed(s, prev, ['health', 'gates', 'guards', 'sessions', 'activeSessionId', 'sessionFilter', 'transport'])) {
+      el('stat-peers').textContent = String((s.health && s.health.connected_peers) ?? 0);
+      el('stat-gates').textContent = String(pendingGates.length);
+      el('stat-guards').textContent = String(s.guards.length);
 
-    // Command palette
-    const palBack = el('palette-backdrop');
-    palBack.hidden = !s.paletteOpen;
-    if (s.paletteOpen) {
-      const palItems = el('palette-items');
-      clearNode(palItems);
-      const matches = derivePaletteItems(s);
-      if (!matches.length) {
-        palItems.appendChild(mk('div', 'palette-empty', 'No matching commands'));
+      const sList = el('session-list');
+      clearNode(sList);
+      const filtered = deriveFilteredSessions(s);
+      if (!filtered.length) {
+        sList.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No matching sessions.' : 'Connect to load sessions.'));
       } else {
-        const clampedIdx = Math.min(s.paletteIdx, matches.length - 1);
-        matches.forEach((it, i) => {
-          const row = mk('div', 'palette-row');
-          row.id = 'pal-opt-' + i;
+        for (const sess of filtered) {
+          const btn = mk('button', 'session-row' + (sess.session_id === s.activeSessionId ? ' active' : ''));
+          btn.type = 'button';
+          btn.appendChild(mk('span', 's-title', sess.title || sess.session_id));
+          btn.appendChild(mk('span', 's-meta', `${sess.session_id.slice(0, 14)} · ${sess.entry_count ?? 0} entries`));
+          btn.addEventListener('click', () => switchToSession(sess.session_id));
+          sList.appendChild(btn);
+        }
+      }
+    }
+
+    // 3d. Center timeline entries (only rebuilt when entries or active session actually changes!)
+    if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'transport'])) {
+      const activeSess = s.sessions.find((x) => x.session_id === s.activeSessionId);
+      el('active-thread-title').textContent = activeSess
+        ? (activeSess.title || activeSess.session_id)
+        : (s.transport === 'connected' ? 'Active Workspace Thread' : 'Connect to start or inspect a session');
+      el('active-thread-id').textContent = s.activeSessionId || '';
+
+      const entriesEl = el('timeline-entries');
+      clearNode(entriesEl);
+      el('empty-state').hidden = s.entries.length > 0 || Boolean(activeStreamText) || activeTools.length > 0;
+      for (const entry of s.entries) {
+        const role = entry.role || 'assistant';
+        if (role === 'tool') {
+          const det = mk('details', 'tool-details');
+          const sum = document.createElement('summary');
+          const tname = (entry.meta && entry.meta.tool_name) || 'tool';
+          sum.appendChild(mk('span', 't-ok', '✓ ' + tname));
+          if (entry.id) sum.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          det.appendChild(sum);
+          det.appendChild(mk('pre', 'code-pre', String(entry.content || '')));
+          const wrap = mk('div', 'msg tool');
+          wrap.appendChild(det);
+          entriesEl.appendChild(wrap);
+        } else {
+          const card = mk('article', 'msg ' + role);
+          const head = mk('div', 'msg-head');
+          head.appendChild(mk('span', '', role));
+          if (entry.id) head.appendChild(mk('span', 'mono', String(entry.id).slice(0, 10)));
+          card.appendChild(head);
+          const body = mk('div', 'msg-body');
+          if (role === 'assistant') {
+            body.appendChild(renderMarkdownDom(entry.content || ''));
+          } else {
+            body.textContent = String(entry.content || '');
+          }
+          card.appendChild(body);
+          entriesEl.appendChild(card);
+        }
+      }
+      scrollTimelineIfPinned();
+    }
+
+    // 3e. Attached Priority Banner Stack (Notice / Lag + Pending Decision Gates)
+    if (changed(s, prev, ['gates', 'noticeBanner'])) {
+      const bStack = el('banner-stack');
+      clearNode(bStack);
+      if (s.noticeBanner) {
+        const nc = mk('div', 'banner-card');
+        nc.appendChild(mk('span', 'meta-text', s.noticeBanner));
+        const dis = mk('button', 'btn sm', 'Dismiss');
+        dis.type = 'button';
+        dis.addEventListener('click', () => store.update({ noticeBanner: '' }));
+        nc.appendChild(dis);
+        bStack.appendChild(nc);
+      }
+      for (const g of pendingGates.slice(0, 3)) {
+        const card = mk('div', 'banner-card warn');
+        const left = mk('div', '');
+        left.appendChild(mk('strong', 'mono', g.gate_id + ': '));
+        left.appendChild(document.createTextNode(g.prompt || 'Approval requested'));
+        const acts = mk('div', 'banner-actions');
+        const okBtn = mk('button', 'btn ok sm', 'Approve');
+        okBtn.type = 'button';
+        okBtn.addEventListener('click', () => decideGate(g.gate_id, 'approve'));
+        const noBtn = mk('button', 'btn danger sm', 'Reject');
+        noBtn.type = 'button';
+        noBtn.addEventListener('click', () => decideGate(g.gate_id, 'reject'));
+        acts.appendChild(okBtn);
+        acts.appendChild(noBtn);
+        card.appendChild(left);
+        card.appendChild(acts);
+        bStack.appendChild(card);
+      }
+    }
+
+    // 3f. Composer controls (model selector, effort selector, live Steer/Queue vs Send)
+    if (changed(s, prev, ['effort', 'models', 'provider', 'transport', 'turnRunning'])) {
+      const mSel = el('model-select');
+      const activeModel = (s.provider && s.provider.model) || 'default';
+      if (changed(s, prev, ['models', 'provider'])) {
+        clearNode(mSel);
+        const list = (s.models && s.models.length) ? s.models : [activeModel];
+        for (const m of list) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          if (m === activeModel) opt.selected = true;
+          mSel.appendChild(opt);
+        }
+      }
+      mSel.disabled = s.transport !== 'connected';
+      el('effort-select').value = s.effort || 'off';
+      el('effort-select').disabled = s.transport !== 'connected';
+      el('send-btn').hidden = s.turnRunning;
+      el('send-btn').disabled = s.transport !== 'connected';
+      el('steer-btn').hidden = !s.turnRunning;
+      el('queue-btn').hidden = !s.turnRunning;
+      el('stop-btn').hidden = !s.turnRunning;
+      el('composer-status').textContent = s.turnRunning
+        ? 'Streaming (Enter steers live)'
+        : (s.transport === 'connected' ? 'Encrypted' : 'Connect first');
+    }
+
+    // 3g. Slash / @file autocomplete popover
+    if (changed(s, prev, ['slashOpen', 'slashIdx', 'slashItems'])) {
+      const pop = el('slash-popover');
+      pop.hidden = !s.slashOpen || !s.slashItems.length;
+      clearNode(pop);
+      if (!pop.hidden) {
+        s.slashItems.forEach(([cmd, desc], i) => {
+          const row = mk('div', 'slash-item');
           row.setAttribute('role', 'option');
-          row.setAttribute('aria-selected', String(i === clampedIdx));
-          row.appendChild(mk('span', 'name', it.name));
-          row.appendChild(mk('span', 'desc', it.desc));
+          row.setAttribute('aria-selected', String(i === s.slashIdx));
+          row.appendChild(mk('span', 's-cmd', cmd));
+          row.appendChild(mk('span', 's-desc', desc));
           row.addEventListener('mousedown', (e) => {
             e.preventDefault();
-            closePalette();
-            it.run();
+            applyCompletionSelection(cmd);
           });
-          palItems.appendChild(row);
+          pop.appendChild(row);
+          if (i === s.slashIdx && row.scrollIntoView) {
+            row.scrollIntoView({ block: 'nearest' });
+          }
         });
-        el('palette-input').setAttribute('aria-activedescendant', 'pal-opt-' + clampedIdx);
+      }
+    }
+
+    // 3h. Inspector tabs & body (slice-guarded so typing NEVER clobbers RPC inputs!)
+    if (changed(s, prev, ['gates', 'activeTab'])) {
+      const gBadge = el('gates-badge');
+      gBadge.hidden = pendingGates.length === 0;
+      gBadge.textContent = String(pendingGates.length);
+      document.querySelectorAll('.tab').forEach((t) => {
+        const act = t.dataset.tab === s.activeTab;
+        t.classList.toggle('active', act);
+        t.setAttribute('aria-selected', String(act));
+        t.setAttribute('tabindex', act ? '0' : '-1');
+      });
+    }
+    const inspectorSliceKeys = {
+      gates: ['activeTab', 'transport', 'gates'],
+      diffs: ['activeTab', 'transport', 'diffText'],
+      proofs: ['activeTab', 'transport', 'guards', 'proofBundles', 'proofVerifyResult'],
+      byos: ['activeTab', 'transport', 'byosClis'],
+      rpc: ['activeTab', 'transport', 'rpcMethod', 'rpcOutput'],
+    };
+    if (changed(s, prev, inspectorSliceKeys[s.activeTab] || ['activeTab'])) {
+      renderInspectorTab(s, prev);
+    }
+
+    // 3i. Command palette
+    if (changed(s, prev, ['paletteOpen', 'paletteQuery', 'paletteIdx'])) {
+      const palBack = el('palette-backdrop');
+      palBack.hidden = !s.paletteOpen;
+      if (s.paletteOpen) {
+        const palItems = el('palette-items');
+        clearNode(palItems);
+        const matches = derivePaletteItems(s);
+        if (!matches.length) {
+          palItems.appendChild(mk('div', 'palette-empty', 'No matching commands'));
+        } else {
+          const clampedIdx = Math.min(s.paletteIdx, matches.length - 1);
+          matches.forEach((it, i) => {
+            const row = mk('div', 'palette-row');
+            row.id = 'pal-opt-' + i;
+            row.setAttribute('role', 'option');
+            row.setAttribute('aria-selected', String(i === clampedIdx));
+            row.appendChild(mk('span', 'name', it.name));
+            row.appendChild(mk('span', 'desc', it.desc));
+            row.addEventListener('mousedown', (e) => {
+              e.preventDefault();
+              closePalette();
+              it.run();
+            });
+            palItems.appendChild(row);
+            if (i === clampedIdx && row.scrollIntoView) {
+              row.scrollIntoView({ block: 'nearest' });
+            }
+          });
+          el('palette-input').setAttribute('aria-activedescendant', 'pal-opt-' + clampedIdx);
+        }
       }
     }
   }
 
-  function renderInspectorTab(s) {
+  function renderInspectorTab(s, prev) {
     const body = el('inspector-body');
+
+    // RPC tab uses persistent DOM inputs so typing NEVER loses focus!
+    if (s.activeTab === 'rpc') {
+      if (!prev || prev.activeTab !== 'rpc' || !rpcTabNodes) {
+        clearNode(body);
+        const sec = mk('section', 'insp-section');
+        sec.appendChild(mk('div', 'section-head', 'Live E2EE v2 RPC Runner'));
+        const sel = mk('select', 'select sm');
+        sel.style.width = '100%';
+        sel.style.marginBottom = '6px';
+        for (const [m] of RPCS) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          sel.appendChild(opt);
+        }
+        const pInp = mk('input', 'input sm mono');
+        pInp.style.width = '100%';
+        pInp.style.marginBottom = '8px';
+        pInp.setAttribute('aria-label', 'RPC JSON params');
+        sel.addEventListener('change', () => {
+          const found = RPCS.find((r) => r[0] === sel.value);
+          const nextParams = found ? found[1] : '{}';
+          pInp.value = nextParams;
+          store.update({ rpcMethod: sel.value, rpcParams: nextParams });
+        });
+        pInp.addEventListener('input', () => {
+          store.update({ rpcParams: pInp.value });
+        });
+        const runBtn = mk('button', 'btn primary sm', 'Execute over E2EE');
+        runBtn.type = 'button';
+        runBtn.addEventListener('click', () => runInspectorRpc(sel.value, pInp.value));
+        const pre = mk('pre', 'code-pre', '');
+        pre.hidden = true;
+        sec.appendChild(sel);
+        sec.appendChild(pInp);
+        sec.appendChild(runBtn);
+        sec.appendChild(pre);
+        body.appendChild(sec);
+        rpcTabNodes = { sel, pInp, runBtn, pre };
+      }
+      rpcTabNodes.sel.value = s.rpcMethod;
+      if (document.activeElement !== rpcTabNodes.pInp && rpcTabNodes.pInp.value !== s.rpcParams) {
+        rpcTabNodes.pInp.value = s.rpcParams;
+      }
+      rpcTabNodes.runBtn.disabled = s.transport !== 'connected';
+      rpcTabNodes.pre.hidden = !s.rpcOutput;
+      rpcTabNodes.pre.textContent = s.rpcOutput || '';
+      return;
+    }
+
+    rpcTabNodes = null;
     clearNode(body);
 
     if (s.activeTab === 'gates') {
-      const hdr = mk('div', 'card');
-      const t = mk('div', 'card-title');
+      const sec = mk('section', 'insp-section');
+      const t = mk('div', 'section-head');
       t.appendChild(mk('span', '', 'SQLite WAL Decision Gates'));
       const refBtn = mk('button', 'btn sm', 'Refresh');
       refBtn.type = 'button';
       refBtn.addEventListener('click', () => syncGates());
       t.appendChild(refBtn);
-      hdr.appendChild(t);
-      hdr.appendChild(mk('div', 'meta-text', 'First-write-wins atomic approval across desktop, phone, and TUI.'));
-      body.appendChild(hdr);
+      sec.appendChild(t);
+      sec.appendChild(mk('div', 'meta-text', 'First-write-wins atomic approval across desktop, phone, and TUI. Alt+Shift+A approves top pending gate.'));
+      body.appendChild(sec);
 
+      const listSec = mk('section', 'insp-section');
       if (!s.gates.length) {
-        body.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No decision gates recorded yet.' : 'Connect E2EE to view live gates.'));
+        listSec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No decision gates recorded yet.' : 'Connect E2EE to view live gates.'));
       }
       for (const g of s.gates) {
-        const c = mk('div', 'card');
-        const ct = mk('div', 'card-title');
+        const row = mk('div', 'insp-row');
+        const ct = mk('div', 'section-head');
         ct.appendChild(mk('span', 'mono', g.gate_id));
         const st = g.winner ? `${g.winner} (${g.decided_by || 'peer'})` : 'pending';
         ct.appendChild(mk('span', 'pill ' + (g.winner === 'approve' ? 'ok' : (g.winner ? 'err' : 'warn')), st));
-        c.appendChild(ct);
-        c.appendChild(mk('div', 'meta-text', g.prompt || ''));
+        row.appendChild(ct);
+        row.appendChild(mk('div', 'meta-text', g.prompt || ''));
         if (!g.winner) {
-          const row = mk('div', 'banner-actions');
-          row.style.marginTop = '8px';
+          const acts = mk('div', 'banner-actions');
+          acts.style.marginTop = '8px';
           const okB = mk('button', 'btn ok sm', 'Approve');
           okB.type = 'button';
           okB.addEventListener('click', () => decideGate(g.gate_id, 'approve'));
           const noB = mk('button', 'btn danger sm', 'Reject');
           noB.type = 'button';
           noB.addEventListener('click', () => decideGate(g.gate_id, 'reject'));
-          row.appendChild(okB);
-          row.appendChild(noB);
-          c.appendChild(row);
+          acts.appendChild(okB);
+          acts.appendChild(noB);
+          row.appendChild(acts);
         }
-        body.appendChild(c);
+        listSec.appendChild(row);
       }
+      body.appendChild(listSec);
       return;
     }
 
     if (s.activeTab === 'diffs') {
-      const c = mk('div', 'card');
-      const ct = mk('div', 'card-title');
+      const sec = mk('section', 'insp-section');
+      const ct = mk('div', 'section-head');
       ct.appendChild(mk('span', '', 'Workspace Git Diff'));
       const b = mk('button', 'btn sm', 'Refresh');
       b.type = 'button';
       b.addEventListener('click', () => syncDiff());
       ct.appendChild(b);
-      c.appendChild(ct);
-      if (!s.diffText.trim()) {
-        c.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'Working tree clean.' : 'Connect E2EE to inspect diffs.'));
+      sec.appendChild(ct);
+
+      const files = splitDiffByFile(s.diffText);
+      if (!files.length) {
+        sec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'Working tree clean.' : 'Connect E2EE to inspect diffs.'));
       } else {
-        const pre = mk('pre', 'code-pre');
-        for (const line of s.diffText.split('\n').slice(0, 400)) {
-          const cls = line.startsWith('+') && !line.startsWith('+++') ? 'diff-line add'
-            : line.startsWith('-') && !line.startsWith('---') ? 'diff-line del'
-            : line.startsWith('@@') ? 'diff-line hunk' : 'diff-line';
-          pre.appendChild(mk('span', cls, line));
+        for (const f of files) {
+          const det = mk('details', 'diff-file-details');
+          det.open = files.length <= 3;
+          const sum = document.createElement('summary');
+          sum.appendChild(mk('span', '', f.file));
+          const stats = mk('span', 'diff-stats');
+          stats.appendChild(mk('span', 'st-add', '+' + f.adds));
+          stats.appendChild(mk('span', 'st-del', '-' + f.dels));
+          sum.appendChild(stats);
+          det.appendChild(sum);
+
+          const pre = mk('pre', 'code-pre');
+          const renderLines = (subset) => {
+            clearNode(pre);
+            for (const line of subset) {
+              const cls = line.startsWith('+') && !line.startsWith('+++') ? 'diff-line add'
+                : line.startsWith('-') && !line.startsWith('---') ? 'diff-line del'
+                : line.startsWith('@@') ? 'diff-line hunk' : 'diff-line';
+              pre.appendChild(mk('span', cls, line));
+            }
+          };
+          const LIMIT = 200;
+          renderLines(f.lines.slice(0, LIMIT));
+          det.appendChild(pre);
+          if (f.lines.length > LIMIT) {
+            const moreBtn = mk('button', 'btn sm', `Show remaining ${f.lines.length - LIMIT} lines`);
+            moreBtn.type = 'button';
+            moreBtn.style.marginTop = '6px';
+            moreBtn.addEventListener('click', () => {
+              renderLines(f.lines);
+              moreBtn.remove();
+            });
+            det.appendChild(moreBtn);
+          }
+          sec.appendChild(det);
         }
-        c.appendChild(pre);
       }
-      body.appendChild(c);
+      body.appendChild(sec);
       return;
     }
 
     if (s.activeTab === 'proofs') {
-      const gc = mk('div', 'card');
-      gc.appendChild(mk('div', 'card-title', 'Locked Monotonic Guards (' + s.guards.length + ')'));
+      const gc = mk('section', 'insp-section');
+      gc.appendChild(mk('div', 'section-head', 'Locked Monotonic Guards (' + s.guards.length + ')'));
       if (!s.guards.length) {
         gc.appendChild(mk('div', 'meta-text', 'No profile guards loaded.'));
       } else {
@@ -1435,8 +2004,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       }
       body.appendChild(gc);
 
-      const pc = mk('div', 'card');
-      const pt = mk('div', 'card-title');
+      const pc = mk('section', 'insp-section');
+      const pt = mk('div', 'section-head');
       pt.appendChild(mk('span', '', 'Proof Bundles (arah-pce-v1)'));
       const pb = mk('button', 'btn sm', 'Scan');
       pb.type = 'button';
@@ -1447,7 +2016,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         pc.appendChild(mk('div', 'meta-text', 'No sealed proof bundles in .arah-agent/proof_bundles/ yet.'));
       } else {
         for (const bp of s.proofBundles) {
-          const row = mk('div', 'card-title');
+          const row = mk('div', 'section-head');
           row.appendChild(mk('span', 'mono meta-text', bp));
           const vb = mk('button', 'btn sm primary', 'Verify');
           vb.type = 'button';
@@ -1464,8 +2033,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
 
     if (s.activeTab === 'byos') {
-      const bc = mk('div', 'card');
-      const bt = mk('div', 'card-title');
+      const bc = mk('section', 'insp-section');
+      const bt = mk('div', 'section-head');
       bt.appendChild(mk('span', '', 'BYOS Subscription Bridges'));
       const bb = mk('button', 'btn sm', 'Probe');
       bb.type = 'button';
@@ -1475,72 +2044,94 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       bc.appendChild(mk('div', 'meta-text', 'Official ACP & CLI app-server adapters (zero OAuth token spoofing).'));
       body.appendChild(bc);
 
+      const listSec = mk('section', 'insp-section');
+      if (!s.byosClis.length) {
+        listSec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No BYOS CLIs probed yet.' : 'Connect E2EE to inspect local subscription CLIs.'));
+      }
       for (const cli of s.byosClis) {
-        const c = mk('div', 'card');
-        const ct = mk('div', 'card-title');
+        const row = mk('div', 'insp-row');
+        const ct = mk('div', 'section-head');
         ct.appendChild(mk('span', '', cli.display_name));
         const badge = cli.installed && cli.credentials_detected ? ['ready', 'ok']
           : cli.installed ? ['login needed', 'warn'] : ['not installed', ''];
         ct.appendChild(mk('span', 'pill ' + badge[1], badge[0]));
-        c.appendChild(ct);
-        c.appendChild(mk('div', 'mono meta-text', cli.protocol + ' · ' + cli.login_command));
-        c.appendChild(mk('div', 'meta-text', cli.compliance_note));
-        body.appendChild(c);
+        row.appendChild(ct);
+        row.appendChild(mk('div', 'mono meta-text', cli.protocol + ' · ' + cli.login_command));
+        row.appendChild(mk('div', 'meta-text', cli.compliance_note));
+        listSec.appendChild(row);
       }
-      return;
+      body.appendChild(listSec);
     }
-
-    // Live RPC runner tab
-    const rc = mk('div', 'card');
-    rc.appendChild(mk('div', 'card-title', 'Live E2EE v2 RPC Runner'));
-    const sel = mk('select', 'select sm');
-    sel.style.width = '100%';
-    sel.style.marginBottom = '6px';
-    for (const [m] of RPCS) {
-      const opt = document.createElement('option');
-      opt.value = m;
-      opt.textContent = m;
-      if (m === s.rpcMethod) opt.selected = true;
-      sel.appendChild(opt);
-    }
-    const pInp = mk('input', 'input sm mono');
-    pInp.style.width = '100%';
-    pInp.style.marginBottom = '8px';
-    pInp.value = s.rpcParams;
-    sel.addEventListener('change', () => {
-      const found = RPCS.find((r) => r[0] === sel.value);
-      store.update({ rpcMethod: sel.value, rpcParams: found ? found[1] : '{}' });
-    });
-    pInp.addEventListener('input', () => store.update({ rpcParams: pInp.value }));
-    const runBtn = mk('button', 'btn primary sm', 'Execute over E2EE');
-    runBtn.type = 'button';
-    runBtn.disabled = s.transport !== 'connected';
-    runBtn.addEventListener('click', () => runInspectorRpc(sel.value, pInp.value));
-    rc.appendChild(sel);
-    rc.appendChild(pInp);
-    rc.appendChild(runBtn);
-    if (s.rpcOutput) {
-      rc.appendChild(mk('pre', 'code-pre', s.rpcOutput));
-    }
-    body.appendChild(rc);
   }
 
-  function updateStreamLeaf(deltaText, reset) {
-    if (reset) activeStreamText = '';
-    else activeStreamText += deltaText;
+  // Persistent streaming leaf (updates textContent / tool list without rebuilding DOM!)
+  function ensureStreamLeaf() {
+    if (streamLeafNodes) return streamLeafNodes;
     const leaf = el('stream-leaf');
-    if (!activeStreamText) {
-      leaf.hidden = true;
-      clearNode(leaf);
-      return;
-    }
-    leaf.hidden = false;
-    el('empty-state').hidden = true;
     clearNode(leaf);
-    leaf.appendChild(mk('div', 'msg-head', 'assistant (streaming)'));
-    leaf.appendChild(mk('div', 'msg-body', activeStreamText));
+    const head = mk('div', 'msg-head', 'assistant (streaming)');
+    const thinkDet = mk('details', 'tool-details');
+    thinkDet.hidden = true;
+    const thinkSum = mk('summary', '', 'Thinking');
+    const thinkPre = mk('pre', 'code-pre', '');
+    thinkDet.appendChild(thinkSum);
+    thinkDet.appendChild(thinkPre);
+    const toolsWrap = mk('div', '');
+    const body = mk('div', 'msg-body stream-body', '');
+    leaf.appendChild(head);
+    leaf.appendChild(thinkDet);
+    leaf.appendChild(toolsWrap);
+    leaf.appendChild(body);
+    streamLeafNodes = { leaf, thinkDet, thinkSum, thinkPre, toolsWrap, body };
+    return streamLeafNodes;
+  }
+
+  function scrollTimelineIfPinned() {
     const tl = el('timeline');
-    tl.scrollTop = tl.scrollHeight;
+    if (!userScrolledAway) {
+      tl.scrollTop = tl.scrollHeight;
+      el('jump-latest-btn').hidden = true;
+    } else {
+      el('jump-latest-btn').hidden = false;
+    }
+  }
+
+  function renderStreamLeaf() {
+    const nodes = ensureStreamLeaf();
+    const hasContent = Boolean(activeStreamText || activeThinkingText || activeTools.length);
+    nodes.leaf.hidden = !hasContent;
+    if (!hasContent) return;
+    el('empty-state').hidden = true;
+
+    nodes.thinkDet.hidden = !activeThinkingText;
+    if (activeThinkingText) {
+      nodes.thinkSum.textContent = `Thinking (${activeThinkingText.length} chars)`;
+      nodes.thinkPre.textContent = activeThinkingText;
+    }
+
+    clearNode(nodes.toolsWrap);
+    for (const t of activeTools) {
+      const det = mk('details', 'tool-details');
+      const sum = document.createElement('summary');
+      const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
+      const cls = !t.done ? 't-run' : (t.ok ? 't-ok' : 't-err');
+      sum.appendChild(mk('span', cls, icon + t.name));
+      sum.appendChild(mk('span', 'mono', t.done ? `${t.elapsed_ms || 0}ms` : 'running'));
+      det.appendChild(sum);
+      const detailText = [t.args_preview, t.summary, t.output_preview].filter(Boolean).join('\n');
+      if (detailText) det.appendChild(mk('pre', 'code-pre', detailText));
+      nodes.toolsWrap.appendChild(det);
+    }
+
+    nodes.body.textContent = activeStreamText;
+    scrollTimelineIfPinned();
+  }
+
+  function resetStreamLeaf() {
+    activeStreamText = '';
+    activeThinkingText = '';
+    activeTools = [];
+    renderStreamLeaf();
   }
 
   store.subscribe(render);
@@ -1554,11 +2145,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       store.update({ transportError: 'Enter a valid pairing token from `arah-agent daemon`.' });
       return;
     }
+    if (connectingClient) { connectingClient.close(); connectingClient = null; }
     if (activeClient) { activeClient.close(); activeClient = null; }
     store.update({ transport: 'connecting', transportError: '' });
     const client = new ArahE2eeClient(wsUrl, clean, {
       onEvent: handleLiveEvent,
       onClose: (intentional) => {
+        if (connectingClient === client) connectingClient = null;
         if (activeClient === client) activeClient = null;
         store.update({
           transport: intentional ? 'disconnected' : 'error',
@@ -1567,13 +2160,20 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         });
       },
     });
+    connectingClient = client;
     try {
       const sid = await client.connect();
+      if (connectingClient !== client) {
+        client.close();
+        return;
+      }
+      connectingClient = null;
       activeClient = client;
       store.update({ transport: 'connected', transportError: '', sessionId: sid });
       await client.call('subscribe_events', {});
       await syncAllData();
     } catch (err) {
+      if (connectingClient === client) connectingClient = null;
       store.update({ transport: 'error', transportError: String(err.message || err) });
     }
   }
@@ -1582,42 +2182,113 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const topic = ev.event;
     const p = ev.payload || {};
     if (topic === 'turn.delta' && p.text) {
-      updateStreamLeaf(String(p.text), false);
+      activeStreamText += String(p.text);
+      renderStreamLeaf();
+    } else if (topic === 'turn.thinking' && p.text) {
+      activeThinkingText += String(p.text);
+      renderStreamLeaf();
+    } else if (topic === 'tool.start') {
+      activeTools.push({
+        call_id: p.call_id || String(activeTools.length),
+        name: p.name || 'tool',
+        args_preview: p.args_preview || '',
+        done: false,
+        ok: true,
+        elapsed_ms: 0,
+        summary: '',
+        output_preview: '',
+      });
+      renderStreamLeaf();
+    } else if (topic === 'tool.end') {
+      const found = activeTools.find((t) => t.call_id === p.call_id && !t.done);
+      if (found) {
+        found.done = true;
+        found.ok = p.ok !== false;
+        found.elapsed_ms = p.elapsed_ms || 0;
+        found.summary = p.summary || '';
+        found.output_preview = p.output_preview || '';
+      } else {
+        activeTools.push({
+          call_id: p.call_id || String(activeTools.length),
+          name: p.name || 'tool',
+          args_preview: '',
+          done: true,
+          ok: p.ok !== false,
+          elapsed_ms: p.elapsed_ms || 0,
+          summary: p.summary || '',
+          output_preview: p.output_preview || '',
+        });
+      }
+      renderStreamLeaf();
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
+    } else if (topic === 'peer.connected' || topic === 'peer.disconnected') {
+      pollHealthOnce();
+    } else if (topic === 'stream.lagged') {
+      store.update({ noticeBanner: `Event stream skipped ${p.dropped || 0} messages under load. Synced latest state.` });
+      syncAllData();
+    } else if (topic === 'provider.updated') {
+      syncAllData();
+    } else if (topic === 'turn.steered') {
+      store.update({ noticeBanner: 'Steering note queued for next step: ' + String(p.text || '').slice(0, 80) });
+    } else if (topic === 'turn.queued') {
+      store.update({ noticeBanner: 'Follow-up queued: ' + String(p.text || '').slice(0, 80) });
     } else if (topic === 'session.updated' || topic === 'turn.completed') {
-      updateStreamLeaf('', true);
+      resetStreamLeaf();
       syncAllData();
     }
   }
 
   async function syncAllData() {
     if (!activeClient) return;
-    try {
-      const [doc, sessions, gates, guards, diffRes, bundles, byos] = await Promise.all([
-        activeClient.call('doctor', {}),
-        activeClient.call('list_sessions', {}),
-        activeClient.call('list_gates', {}),
-        activeClient.call('list_guards', {}),
-        activeClient.call('workspace_diff', {}),
-        activeClient.call('list_proof_bundles', {}),
-        activeClient.call('byos_status', {}),
-      ]);
-      const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || store.getSnapshot().activeSessionId;
-      const entriesRes = activeId ? await activeClient.call('get_session_entries', { session_id: activeId, limit: 80 }) : { entries: [] };
-      store.update({
-        provider: (doc && doc.provider) || null,
-        effort: (doc && doc.provider && doc.provider.reasoning_effort) || 'off',
-        sessions: Array.isArray(sessions) ? sessions : [],
-        activeSessionId: activeId || '',
-        entries: (entriesRes && Array.isArray(entriesRes.entries)) ? entriesRes.entries : [],
-        gates: Array.isArray(gates) ? gates : [],
-        guards: (guards && Array.isArray(guards.guards)) ? guards.guards : [],
-        diffText: (diffRes && diffRes.diff) || '',
-        proofBundles: (bundles && Array.isArray(bundles.bundles)) ? bundles.bundles : [],
-        byosClis: Array.isArray(byos) ? byos : [],
-      });
-    } catch (_) {}
+    const results = await Promise.allSettled([
+      activeClient.call('doctor', {}),
+      activeClient.call('list_sessions', {}),
+      activeClient.call('list_gates', {}),
+      activeClient.call('list_guards', {}),
+      activeClient.call('workspace_diff', {}),
+      activeClient.call('list_proof_bundles', {}),
+      activeClient.call('byos_status', {}),
+      activeClient.call('list_models', {}),
+      activeClient.call('list_files', { limit: 120 }),
+    ]);
+    const val = (i) => (results[i] && results[i].status === 'fulfilled' ? results[i].value : null);
+    const doc = val(0);
+    const sessions = val(1);
+    const gates = val(2);
+    const guards = val(3);
+    const diffRes = val(4);
+    const bundles = val(5);
+    const byos = val(6);
+    const modelsRes = val(7);
+    const filesRes = val(8);
+
+    const cur = store.getSnapshot();
+    const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || cur.activeSessionId;
+    let entries = cur.entries;
+    if (activeId) {
+      try {
+        const er = await activeClient.call('get_session_entries', { session_id: activeId, limit: 80 });
+        if (er && Array.isArray(er.entries)) entries = er.entries;
+      } catch (_) {}
+    }
+    const patch = {
+      activeSessionId: activeId || '',
+      entries,
+    };
+    if (doc && doc.provider) {
+      patch.provider = doc.provider;
+      patch.effort = doc.provider.reasoning_effort || 'off';
+    }
+    if (Array.isArray(sessions)) patch.sessions = sessions;
+    if (Array.isArray(gates)) patch.gates = gates;
+    if (guards && Array.isArray(guards.guards)) patch.guards = guards.guards;
+    if (diffRes && typeof diffRes.diff === 'string') patch.diffText = diffRes.diff;
+    if (bundles && Array.isArray(bundles.bundles)) patch.proofBundles = bundles.bundles;
+    if (Array.isArray(byos)) patch.byosClis = byos;
+    if (modelsRes && Array.isArray(modelsRes.models)) patch.models = modelsRes.models;
+    if (filesRes && Array.isArray(filesRes.files)) patch.workspaceFiles = filesRes.files;
+    store.update(patch);
   }
 
   async function syncGates() {
@@ -1675,6 +2346,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     try {
       await activeClient.call('switch_session', { session_id: sessionId });
       const res = await activeClient.call('get_session_entries', { session_id: sessionId, limit: 80 });
+      userScrolledAway = false;
       store.update({
         activeSessionId: sessionId,
         entries: (res && Array.isArray(res.entries)) ? res.entries : [],
@@ -1688,6 +2360,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     try {
       const created = await activeClient.call('create_session', {});
       const sid = created && created.session_id ? created.session_id : '';
+      userScrolledAway = false;
       store.update({ activeSessionId: sid, entries: [], mobileView: 'canvas' });
       await syncAllData();
     } catch (_) {}
@@ -1704,32 +2377,73 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
+  function resizeComposer() {
+    const inp = el('composer-input');
+    inp.style.height = 'auto';
+    inp.style.height = Math.min(Math.max(inp.scrollHeight, 52), 180) + 'px';
+  }
+
+  async function sendLiveSteer(asFollowup) {
+    const inp = el('composer-input');
+    const text = inp.value.trim();
+    if (!text || !activeClient) return;
+    inp.value = '';
+    resizeComposer();
+    try {
+      await activeClient.call(asFollowup ? 'queue_followup' : 'steer_turn', { text });
+    } catch (err) {
+      inp.value = text;
+      resizeComposer();
+      store.update({ noticeBanner: String(err.message || err) });
+    }
+  }
+
   async function sendPrompt() {
+    const s = store.getSnapshot();
+    if (s.turnRunning) {
+      await sendLiveSteer(false);
+      return;
+    }
     const inp = el('composer-input');
     const text = inp.value.trim();
     if (!text) return;
-    inp.value = '';
     store.update({ slashOpen: false });
 
-    if (text === '/diff') { selectTab('diffs'); await syncDiff(); return; }
-    if (text === '/gates') { selectTab('gates'); await syncGates(); return; }
-    if (text === '/verify') { selectTab('proofs'); await syncProofs(); return; }
-    if (text === '/byos') { selectTab('byos'); await syncByos(); return; }
-    if (text === '/new') { await createNewSession(); return; }
-    if (text === '/doctor') { store.update({ activeTab: 'rpc', inspectorOpen: true, rpcMethod: 'doctor', rpcParams: '{}' }); await runInspectorRpc('doctor', '{}'); return; }
-
-    if (!activeClient) {
-      store.update({ transportError: 'Connect your pairing token before sending prompts.' });
+    if (text === '/diff') { inp.value = ''; resizeComposer(); selectTab('diffs'); await syncDiff(); return; }
+    if (text === '/gates') { inp.value = ''; resizeComposer(); selectTab('gates'); await syncGates(); return; }
+    if (text === '/verify') { inp.value = ''; resizeComposer(); selectTab('proofs'); await syncProofs(); return; }
+    if (text === '/byos') { inp.value = ''; resizeComposer(); selectTab('byos'); await syncByos(); return; }
+    if (text === '/new') { inp.value = ''; resizeComposer(); await createNewSession(); return; }
+    if (text === '/doctor') {
+      inp.value = '';
+      resizeComposer();
+      store.update({ activeTab: 'rpc', inspectorOpen: true, rpcMethod: 'doctor', rpcParams: '{}' });
+      await runInspectorRpc('doctor', '{}');
       return;
     }
-    store.update({ turnRunning: true });
-    updateStreamLeaf('', true);
+
+    if (!activeClient) {
+      // Preserve draft when disconnected!
+      store.update({ transportError: 'Connect your pairing token before sending prompts (draft preserved).' });
+      return;
+    }
+
+    inp.value = '';
+    resizeComposer();
+    userScrolledAway = false;
+    store.update({ turnRunning: true, noticeBanner: '' });
+    resetStreamLeaf();
     try {
       await activeClient.call('run_prompt', { prompt: text });
     } catch (err) {
-      store.update({ transportError: String(err.message || err) });
+      // Restore draft if submission failed!
+      if (!inp.value.trim()) {
+        inp.value = text;
+        resizeComposer();
+      }
+      store.update({ noticeBanner: 'Turn error: ' + String(err.message || err) });
     } finally {
-      updateStreamLeaf('', true);
+      resetStreamLeaf();
       store.update({ turnRunning: false });
       await syncAllData();
     }
@@ -1744,10 +2458,21 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     store.update({ activeTab: tab, inspectorOpen: true, mobileView: 'inspector' });
   }
 
-  function applySlashSelection(cmd) {
+  function applyCompletionSelection(value) {
     const inp = el('composer-input');
-    inp.value = cmd;
+    const s = store.getSnapshot();
+    if (s.slashMode === 'file') {
+      const pos = inp.selectionStart ?? inp.value.length;
+      const before = inp.value.slice(0, pos);
+      const after = inp.value.slice(pos);
+      const replaced = before.replace(/@[^\s@]*$/, value + ' ');
+      inp.value = replaced + after;
+      inp.setSelectionRange(replaced.length, replaced.length);
+    } else {
+      inp.value = value;
+    }
     store.update({ slashOpen: false });
+    resizeComposer();
     inp.focus();
   }
 
@@ -1803,8 +2528,19 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   el('new-session-btn').addEventListener('click', createNewSession);
   el('refresh-all-btn').addEventListener('click', syncAllData);
   el('send-btn').addEventListener('click', sendPrompt);
+  el('steer-btn').addEventListener('click', () => sendLiveSteer(false));
+  el('queue-btn').addEventListener('click', () => sendLiveSteer(true));
   el('stop-btn').addEventListener('click', cancelActiveTurn);
   el('session-filter').addEventListener('input', (e) => store.update({ sessionFilter: e.target.value }));
+  el('model-select').addEventListener('change', async (e) => {
+    const model = e.target.value;
+    if (activeClient) {
+      try {
+        await activeClient.call('set_model', { model });
+        store.update((s) => ({ ...s, provider: s.provider ? { ...s.provider, model } : { name: 'provider', model } }));
+      } catch (_) {}
+    }
+  });
   el('effort-select').addEventListener('change', async (e) => {
     const eff = e.target.value;
     store.update({ effort: eff });
@@ -1813,22 +2549,66 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   });
 
-  document.querySelectorAll('.tab').forEach((t) => {
-    t.addEventListener('click', () => selectTab(t.dataset.tab));
+  // Smart scroll pinning & Jump-to-latest pill
+  const timelineEl = el('timeline');
+  timelineEl.addEventListener('scroll', () => {
+    const dist = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
+    userScrolledAway = dist > 64;
+    if (!userScrolledAway) el('jump-latest-btn').hidden = true;
   });
+  el('jump-latest-btn').addEventListener('click', () => {
+    userScrolledAway = false;
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+    el('jump-latest-btn').hidden = true;
+  });
+
+  // WAI-ARIA Tablist keyboard navigation (ArrowLeft / ArrowRight / Home / End)
+  const tabs = Array.from(document.querySelectorAll('.tab'));
+  tabs.forEach((t, idx) => {
+    t.addEventListener('click', () => selectTab(t.dataset.tab));
+    t.addEventListener('keydown', (e) => {
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        selectTab(tabs[nextIdx].dataset.tab);
+        tabs[nextIdx].focus();
+      }
+    });
+  });
+
   document.querySelectorAll('.mnav-btn').forEach((b) => {
     b.addEventListener('click', () => store.update({ mobileView: b.dataset.mobile }));
   });
 
-  // Composer slash trigger (with t3code isPathWord guard!)
+  // Composer auto-grow + `/` slash & `@file` live autocomplete (with isPathWord guard!)
   const composerEl = el('composer-input');
   composerEl.addEventListener('input', () => {
+    resizeComposer();
     const v = composerEl.value;
+    const pos = composerEl.selectionStart ?? v.length;
+    const before = v.slice(0, pos);
     if (v.startsWith('/') && !v.includes('\n') && !v.includes(' ') && !v.slice(1).includes('/')) {
       const q = v.slice(1).toLowerCase();
       const items = SLASH_COMMANDS.filter(([c, d]) => c.slice(1).includes(q) || d.toLowerCase().includes(q));
-      store.update({ slashOpen: items.length > 0, slashItems: items, slashIdx: 0 });
-    } else if (store.getSnapshot().slashOpen) {
+      store.update({ slashOpen: items.length > 0, slashMode: 'slash', slashItems: items, slashIdx: 0 });
+      return;
+    }
+    const atMatch = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (atMatch) {
+      const q = atMatch[1].toLowerCase();
+      const files = store.getSnapshot().workspaceFiles || [];
+      const items = files
+        .filter((f) => !q || f.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((f) => ['@' + f, 'attach workspace file']);
+      store.update({ slashOpen: items.length > 0, slashMode: 'file', slashItems: items, slashIdx: 0 });
+      return;
+    }
+    if (store.getSnapshot().slashOpen) {
       store.update({ slashOpen: false });
     }
   });
@@ -1837,14 +2617,20 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (s.slashOpen && s.slashItems.length) {
       if (e.key === 'ArrowDown') { e.preventDefault(); store.update({ slashIdx: (s.slashIdx + 1) % s.slashItems.length }); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); store.update({ slashIdx: (s.slashIdx - 1 + s.slashItems.length) % s.slashItems.length }); return; }
-      if (e.key === 'Tab') { e.preventDefault(); applySlashSelection(s.slashItems[s.slashIdx][0]); return; }
+      if (e.key === 'Tab') { e.preventDefault(); applyCompletionSelection(s.slashItems[s.slashIdx][0]); return; }
       if (e.key === 'Escape') { e.preventDefault(); store.update({ slashOpen: false }); return; }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        applySlashSelection(s.slashItems[s.slashIdx][0]);
-        sendPrompt();
+        const mode = s.slashMode;
+        applyCompletionSelection(s.slashItems[s.slashIdx][0]);
+        if (mode === 'slash') sendPrompt();
         return;
       }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && e.altKey && s.turnRunning) {
+      e.preventDefault();
+      sendLiveSteer(true);
+      return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1859,7 +2645,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const s = store.getSnapshot();
     const matches = derivePaletteItems(s);
     if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
-    if (e.key === 'Tab') { e.preventDefault(); return; } // focus trap inside palette
+    if (e.key === 'Tab') { e.preventDefault(); return; }
     if (e.key === 'ArrowDown' && matches.length) { e.preventDefault(); store.update({ paletteIdx: (s.paletteIdx + 1) % matches.length }); return; }
     if (e.key === 'ArrowUp' && matches.length) { e.preventDefault(); store.update({ paletteIdx: (s.paletteIdx - 1 + matches.length) % matches.length }); return; }
     if (e.key === 'Enter' && matches.length) {
@@ -1870,15 +2656,39 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   });
 
+  // Global keyboard shortcuts: Cmd/Ctrl+K palette, F6/Shift+F6 pane cycling, Alt+Shift+A/R pending gate
+  const paneIds = ['rail-pane', 'canvas-pane', 'inspector-pane'];
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (store.getSnapshot().paletteOpen) closePalette(); else openPalette();
+      return;
+    }
+    if (e.key === 'F6') {
+      e.preventDefault();
+      const s = store.getSnapshot();
+      const visible = s.inspectorOpen ? paneIds : ['rail-pane', 'canvas-pane'];
+      const curIdx = visible.findIndex((id) => {
+        const p = el(id);
+        return p && (p === document.activeElement || p.contains(document.activeElement));
+      });
+      const step = e.shiftKey ? -1 : 1;
+      const nextId = visible[(curIdx + step + visible.length) % visible.length];
+      const target = el(nextId);
+      if (target) target.focus();
+      return;
+    }
+    if (e.altKey && e.shiftKey && (e.key.toLowerCase() === 'a' || e.key.toLowerCase() === 'r')) {
+      const pending = derivePendingGates(store.getSnapshot());
+      if (pending.length) {
+        e.preventDefault();
+        decideGate(pending[0].gate_id, e.key.toLowerCase() === 'a' ? 'approve' : 'reject');
+      }
     }
   });
 
   // Initial synchronous render + one-shot health check + auto-connect if #pair= was supplied
-  render(store.getSnapshot());
+  render(store.getSnapshot(), null);
   pollHealthOnce();
   const initialToken = consumeInitialPairToken();
   if (initialToken) {
@@ -1890,7 +2700,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
 /// Self-contained interactive Antigravity MCP App (`ui://arah-agent/console.html`, MIME
 /// `text/html;profile=mcp-app`) implementing the `io.modelcontextprotocol/ui` postMessage bridge:
-/// inherits host theme tokens, calls `arah-agent` MCP tools directly, and pushes verified context
+/// inherits host theme tokens dynamically, verifies `ev.source === window.parent`, handles
+/// `ui/resource-teardown`, invokes `arah-agent` MCP tools directly, and pushes verified context
 /// back to Antigravity via `ui/update-model-context`.
 pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
 <html lang="en">
@@ -1902,25 +2713,26 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
   :root {
     --bg: var(--color-background-primary, oklch(0.11 0.007 250));
     --surface: var(--color-background-secondary, oklch(0.16 0.009 250));
-    --border: var(--color-border-primary, oklch(1 0 0 / 0.12));
+    --border: var(--color-border-primary, oklch(0.92 0.012 250 / 0.14));
     --fg: var(--color-text-primary, oklch(0.94 0.008 250));
-    --muted: var(--color-text-secondary, oklch(0.72 0.015 250));
-    --accent: var(--color-accent-primary, oklch(0.75 0.14 235));
+    --muted: var(--color-text-secondary, oklch(0.75 0.014 250));
+    --accent: var(--color-accent-primary, oklch(0.76 0.14 235));
     --ok: oklch(0.76 0.14 155);
-    --warn: oklch(0.80 0.13 78);
-    --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
-    --font-mono: var(--font-mono, "SF Mono", Menlo, Consolas, monospace);
+    --warn: oklch(0.81 0.13 78);
+    --app-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+    --app-font-mono: var(--font-mono, "SF Mono", Menlo, Consolas, monospace);
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 12px; background: var(--bg); color: var(--fg); font-family: var(--font-sans); font-size: 13px; }
+  body { margin: 0; padding: 12px; background: var(--bg); color: var(--fg); font-family: var(--app-font-sans); font-size: 13px; }
   .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
   .title { font-weight: 650; font-size: 14px; }
-  .bar { display: flex; gap: 6px; flex-wrap: wrap; }
+  .bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
   button { font-family: inherit; font-size: 12px; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
-  pre { margin: 6px 0 0; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
-  .status { font-size: 11.5px; color: var(--ok); font-family: var(--font-mono); }
+  pre { margin: 6px 0 0; font-family: var(--app-font-mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
+  .status { font-size: 11.5px; color: var(--ok); font-family: var(--app-font-mono); }
 </style>
 </head>
 <body>
@@ -1929,8 +2741,10 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
     <span class="status" id="mcp-status">ready</span>
   </div>
   <div class="bar">
+    <button type="button" data-tool="arah_console">Doctor &amp; Gates</button>
     <button type="button" data-tool="watchdog_status">Compute Watchdog</button>
     <button type="button" data-tool="vfs_read" data-args='{"uri":"tape://list"}'>Tape Drops</button>
+    <button type="button" data-tool="vfs_read" data-args='{"uri":"arah://bundles"}'>Proof Bundles</button>
     <button type="button" id="attach-btn">Attach Status to Model Context</button>
   </div>
   <div class="card">
@@ -1948,14 +2762,34 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
           window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
         });
       }
+      function applyHostVariables(ctx) {
+        const vars = ctx && ctx.styles && ctx.styles.variables;
+        if (!vars || typeof vars !== 'object') return;
+        const root = document.documentElement.style;
+        for (const [k, v] of Object.entries(vars)) {
+          if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+            root.setProperty(k, v);
+          }
+        }
+      }
       window.addEventListener('message', (ev) => {
+        if (ev.source !== window.parent) return;
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
-        if (msg.id && pending.has(msg.id)) {
+        if (msg.method === 'ui/resource-teardown' && msg.id !== undefined) {
+          window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+          return;
+        }
+        if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
+          applyHostVariables(msg.params.hostContext || msg.params);
+          return;
+        }
+        if (msg.id !== undefined && pending.has(msg.id)) {
           const h = pending.get(msg.id);
           pending.delete(msg.id);
           if (msg.error) h.reject(new Error(msg.error.message || 'MCP App RPC error'));
           else h.resolve(msg.result);
+          return;
         }
         if (msg.method === 'ui/notifications/tool-result' && msg.params) {
           lastResult = JSON.stringify(msg.params, null, 2);
@@ -1966,7 +2800,8 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         appInfo: { name: 'arah-agent-console', version: '0.4.0' },
         appCapabilities: {},
         protocolVersion: '2026-01-26'
-      }).then(() => {
+      }).then((res) => {
+        if (res && res.hostContext) applyHostVariables(res.hostContext);
         window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
         document.getElementById('mcp-status').textContent = 'connected';
       }).catch(() => {});

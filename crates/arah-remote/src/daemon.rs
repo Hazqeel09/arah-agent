@@ -14,13 +14,14 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use arah_config::RemoteConfig;
@@ -106,6 +107,7 @@ pub struct DaemonState {
     pub rpc: Arc<dyn RpcHandler>,
     pub events: Arc<EventStreamRing>,
     shutting_down: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
     tokens: Mutex<HashMap<String, TokenRecord>>,
     peers: Mutex<HashMap<String, ConnectedPeerInfo>>,
     last_activity: Mutex<Instant>,
@@ -116,6 +118,7 @@ impl DaemonState {
         let generation = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs());
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             config,
             profile: profile.into(),
@@ -125,10 +128,15 @@ impl DaemonState {
                 DEFAULT_EVENT_RING_CAPACITY,
             )),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx,
             tokens: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
         }
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub async fn touch_activity(&self) {
@@ -212,23 +220,30 @@ impl DaemonState {
 
     pub async fn issue_peer_ticket(&self, ttl_s: Option<u64>) -> String {
         let tok = format!("ticket_{}", Uuid::new_v4().simple());
-        let ttl = ttl_s.unwrap_or(self.config.peer_ticket_ttl_s.max(2));
+        let max_ttl = self.config.peer_ticket_ttl_s.max(300);
+        let ttl = ttl_s
+            .unwrap_or(self.config.peer_ticket_ttl_s.max(2))
+            .clamp(1, max_ttl);
         let mut map = self.tokens.lock().await;
         Self::prune_tokens(&mut map);
         if map.len() >= 1024 {
-            // Evict oldest expiring ticket under spam load
+            // Evict oldest expiring single-use ticket ONLY (never evict multi-use pairing tokens!)
             if let Some(oldest_k) = map
                 .iter()
+                .filter(|(_, r)| r.single_use)
                 .min_by_key(|(_, r)| r.expires_at)
                 .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest_k);
             }
         }
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(ttl))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(300));
         map.insert(
             tok.clone(),
             TokenRecord {
-                expires_at: Instant::now() + Duration::from_secs(ttl),
+                expires_at,
                 revoked: false,
                 single_use: true,
                 used: false,
@@ -266,6 +281,7 @@ impl DaemonState {
 
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -304,10 +320,19 @@ pub async fn start_daemon(
     profile: impl Into<String>,
     rpc: Arc<dyn RpcHandler>,
 ) -> Result<RunningDaemon> {
-    let bind_addr = format!("{}:{}", config.host, config.port);
-    let parsed: SocketAddr = bind_addr
-        .parse()
-        .map_err(|e| ArahError::Remote(format!("invalid bind address '{bind_addr}': {e}")))?;
+    let parsed: SocketAddr = if let Ok(ip) = config
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+    {
+        SocketAddr::new(ip, config.port)
+    } else {
+        let bind_addr = format!("{}:{}", config.host, config.port);
+        bind_addr
+            .parse()
+            .map_err(|e| ArahError::Remote(format!("invalid bind address '{bind_addr}': {e}")))?
+    };
     if !config.allow_public && !is_private_ip(parsed.ip()) {
         return Err(ArahError::Security(format!(
             "refusing to bind public IP {} with remote.allow_public=false",
@@ -457,12 +482,64 @@ async fn handle_health(
         .into_response()
 }
 
+fn check_ws_origin(headers: &HeaderMap, allow_public: bool) -> std::result::Result<(), StatusCode> {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let Ok(origin) = origin_val.to_str() else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if allow_public {
+        return Ok(());
+    }
+    let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let origin_host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    if origin_host_port.eq_ignore_ascii_case(host_val.trim()) {
+        return Ok(());
+    }
+    fn split_hp(hp: &str) -> (&str, Option<&str>) {
+        if let Some(rest) = hp.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            let h = &rest[..end];
+            let p = rest[end + 1..].strip_prefix(':');
+            return (h, p);
+        }
+        match hp.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hp, None),
+        }
+    }
+    let is_loopback_host =
+        |h: &str| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
+    let (oh, op) = split_hp(origin_host_port);
+    let (hh, hp) = split_hp(host_val.trim());
+    if is_loopback_host(oh) && is_loopback_host(hh) && op == hp {
+        return Ok(());
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     State(state): State<Arc<DaemonState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
 ) -> impl IntoResponse {
     if let Err(code) = check_admission(&state, remote) {
+        return code.into_response();
+    }
+    if let Err(code) = check_ws_origin(&headers, state.config.allow_public) {
         return code.into_response();
     }
     ws.max_message_size(2 * 1024 * 1024)
@@ -584,7 +661,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         Pong(axum::body::Bytes),
         Close,
     }
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<OutFrame>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<OutFrame>(256);
     let writer_handle = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             match frame {
@@ -613,18 +690,41 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
     });
 
     let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut rpc_tasks = JoinSet::new();
+    let rpc_sem = Arc::new(Semaphore::new(16));
+    let mut shutdown_rx = state.subscribe_shutdown();
 
-    // Multiplexed encrypted RPC loop
-    while let Some(Ok(msg)) = receiver.next().await {
+    // Multiplexed encrypted RPC loop (wakes immediately on daemon shutdown so stop() never hangs!)
+    loop {
+        // Reap finished RPC tasks without blocking
+        while rpc_tasks.try_join_next().is_some() {}
+
+        let next_msg = tokio::select! {
+            biased;
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                let _ = out_tx.try_send(OutFrame::Close);
+                break;
+            }
+            m = receiver.next() => m,
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         if state.is_shutting_down() {
-            let _ = out_tx.send(OutFrame::Close);
+            let _ = out_tx.try_send(OutFrame::Close);
             break;
         }
         state.touch_peer(&session_id).await;
         let raw_txt = match msg {
             Message::Text(t) => t,
             Message::Ping(payload) => {
-                let _ = out_tx.send(OutFrame::Pong(payload));
+                let _ = out_tx.send(OutFrame::Pong(payload)).await;
                 continue;
             }
             Message::Pong(_) => continue,
@@ -635,8 +735,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         let env: EncryptedEnvelope = match serde_json::from_str(&raw_txt) {
             Ok(e) => e,
             Err(_) => {
-                // Reject unencrypted frames immediately
-                let _ = out_tx.send(OutFrame::Close);
+                let _ = out_tx.try_send(OutFrame::Close);
                 break;
             }
         };
@@ -644,8 +743,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
         let req = match e2ee_rx.decrypt_json(&env) {
             Ok(v) => v,
             Err(_) => {
-                // Tampered / replayed / reflected frame -> close immediately
-                let _ = out_tx.send(OutFrame::Close);
+                let _ = out_tx.try_send(OutFrame::Close);
                 break;
             }
         };
@@ -673,28 +771,39 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
                                     "timestamp_ms": ev.timestamp_ms,
                                     "payload": ev.payload,
                                 });
-                                if tx_ev.send(OutFrame::Encrypted(frame)).is_err() {
+                                if tx_ev.send(OutFrame::Encrypted(frame)).await.is_err() {
                                     break;
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let _ = tx_ev.try_send(OutFrame::Encrypted(json!({
+                                    "event": "stream.lagged",
+                                    "payload": {"skipped": skipped}
+                                })));
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }));
             }
-            let _ = out_tx.send(OutFrame::Encrypted(json!({
-                "id": req_id,
-                "ok": true,
-                "result": {"subscribed": true, "generation": state.events.generation()}
-            })));
+            let _ = out_tx
+                .send(OutFrame::Encrypted(json!({
+                    "id": req_id,
+                    "ok": true,
+                    "result": {"subscribed": true, "generation": state.events.generation()}
+                })))
+                .await;
             continue;
         }
 
         let state_c = Arc::clone(&state);
         let session_c = session_id.clone();
         let tx_c = out_tx.clone();
-        tokio::spawn(async move {
+        let sem_c = Arc::clone(&rpc_sem);
+        rpc_tasks.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return;
+            };
             let rpc_res = match method.as_str() {
                 "poll_events" => {
                     let since: Option<EventCursor> = params
@@ -736,10 +845,11 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: So
                 Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
                 Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
             };
-            let _ = tx_c.send(OutFrame::Encrypted(resp_payload));
+            let _ = tx_c.send(OutFrame::Encrypted(resp_payload)).await;
         });
     }
 
+    rpc_tasks.abort_all();
     if let Some(pt) = push_task {
         pt.abort();
     }

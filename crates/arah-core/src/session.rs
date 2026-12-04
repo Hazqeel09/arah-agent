@@ -88,6 +88,22 @@ pub struct SessionStore {
     created_ms: u64,
 }
 
+/// Validates a session identifier against path traversal and control-character injection.
+pub fn validate_session_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ArahError::Security(format!(
+            "invalid session_id '{raw}': must match [A-Za-z0-9_-]{{1,128}}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 impl SessionStore {
     pub fn open_or_create(
         dir: impl AsRef<Path>,
@@ -97,10 +113,10 @@ impl SessionStore {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         let blobs_dir = dir.join("blobs");
-        let sid = session_id
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+        let sid = match session_id.filter(|s| !s.trim().is_empty()) {
+            Some(raw) => validate_session_id(raw)?,
+            None => format!("sess_{}", Uuid::new_v4().simple()),
+        };
         let path = dir.join(format!("{sid}.jsonl"));
 
         if path.exists() {
@@ -123,6 +139,17 @@ impl SessionStore {
                 created_ms,
             })
         }
+    }
+
+    /// Read-only opener for an existing session ID (never creates files on disk!).
+    pub fn open_existing(dir: impl AsRef<Path>, session_id: &str) -> Result<Self> {
+        let sid = validate_session_id(session_id)?;
+        let dir = dir.as_ref();
+        let path = dir.join(format!("{sid}.jsonl"));
+        if !path.is_file() {
+            return Err(ArahError::Runtime(format!("session '{sid}' not found")));
+        }
+        Self::load_existing(path, dir.join("blobs"), DEFAULT_BLOB_SPILL_BYTES)
     }
 
     pub fn with_spill_threshold(mut self, bytes: usize) -> Self {

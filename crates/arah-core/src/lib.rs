@@ -14,8 +14,8 @@ pub mod vfs;
 
 pub use byos::{
     AcpSubscriptionProvider, ByosKind, ByosProbeReport, ClaudeCliProvider, CodexAppServerProvider,
-    default_arah_mcp_injection, find_executable_in_path, format_messages_for_cli_turn,
-    is_byos_provider_name, probe_all_byos_clis, probe_byos_cli,
+    default_arah_mcp_injection, default_arah_mcp_injection_for, find_executable_in_path,
+    format_messages_for_cli_turn, is_byos_provider_name, probe_all_byos_clis, probe_byos_cli,
 };
 pub use context_mgr::{ContextBuildResult, ContextManager};
 pub use continual::{ContinualHarness, EntryKind, EntryScope, HarnessRevision};

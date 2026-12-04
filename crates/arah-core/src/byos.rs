@@ -13,7 +13,8 @@
 //! - Every child process uses `kill_on_drop(true)`, bounded stderr draining, and cooperative `AbortSignal`.
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -146,7 +147,25 @@ pub struct ByosProbeReport {
     pub compliance_note: String,
 }
 
-/// Pure-Rust PATH binary lookup (zero subprocess spawning, cross-platform).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Pure-Rust PATH binary lookup (zero subprocess spawning, cross-platform, checks execute bit on Unix).
 pub fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
     let trimmed = binary.trim();
     if trimmed.is_empty() {
@@ -154,12 +173,12 @@ pub fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
     }
     let direct = Path::new(trimmed);
     if direct.components().count() > 1 {
-        return direct.is_file().then(|| direct.to_path_buf());
+        return is_executable_file(direct).then(|| direct.to_path_buf());
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(trimmed);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
@@ -173,6 +192,71 @@ pub fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn safe_timeout(timeout_s: f64) -> Duration {
+    let secs = if timeout_s.is_finite() {
+        timeout_s.clamp(10.0, 600.0)
+    } else {
+        120.0
+    };
+    Duration::from_secs_f64(secs)
+}
+
+fn byos_writes_allowed() -> bool {
+    env::var("ARAH_BYOS_ALLOW_WRITES")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Quote-aware command splitter that preserves executable paths containing spaces.
+fn split_cli_command(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Exact existing binary path with spaces (e.g. `/Users/me/My Tools/agy`)
+    if Path::new(trimmed).is_file() {
+        return vec![trimmed.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -249,6 +333,14 @@ pub fn probe_all_byos_clis() -> Vec<ByosProbeReport> {
 /// Resolves the `arah-agent` executable & args to inject as an MCP server into BYOS sessions,
 /// ONLY when running as an actual `arah-agent*` binary (never injects a `cargo test` binary!).
 pub fn default_arah_mcp_injection() -> Option<(String, Vec<String>)> {
+    default_arah_mcp_injection_for(None, None)
+}
+
+/// Resolves the `arah-agent` executable & args pinned to an explicit profile and workspace.
+pub fn default_arah_mcp_injection_for(
+    profile: Option<&str>,
+    workspace: Option<&Path>,
+) -> Option<(String, Vec<String>)> {
     if env::var("ARAH_DISABLE_BYOS_MCP_INJECT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -258,7 +350,17 @@ pub fn default_arah_mcp_injection() -> Option<(String, Vec<String>)> {
     let exe = env::current_exe().ok()?;
     let stem = exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
     if stem.starts_with("arah-agent") {
-        Some((exe.display().to_string(), vec!["mcp".to_string()]))
+        let mut args = Vec::new();
+        if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--profile".to_string());
+            args.push(p.to_string());
+        }
+        if let Some(ws) = workspace {
+            args.push("--workspace".to_string());
+            args.push(ws.display().to_string());
+        }
+        args.push("mcp".to_string());
+        Some((exe.display().to_string(), args))
     } else {
         None
     }
@@ -295,8 +397,8 @@ pub fn format_messages_for_cli_turn(messages: &[ChatMessage]) -> String {
         return messages
             .iter()
             .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.clone())
+            .find(|m| !m.content.trim().is_empty() && m.role != "system")
+            .map(|m| m.content.trim().to_string())
             .unwrap_or_default();
     }
     out.push_str(&conv_parts[start..].join("\n\n"));
@@ -433,11 +535,13 @@ impl AcpSubscriptionProvider {
                     .into(),
             ));
         }
-        // Support simple space-separated command + args in `cli_binary` for custom ACP / test harnesses
-        let parts: Vec<String> = raw_bin
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
+        // Quote-aware split supporting exact binary paths with spaces & custom ACP test harnesses
+        let parts = split_cli_command(&raw_bin);
+        if parts.is_empty() {
+            return Err(ArahError::Config(
+                "BYOS ACP provider requires `provider.cli_binary`".into(),
+            ));
+        }
         let bin = parts[0].clone();
         let mut args = if parts.len() > 1 {
             parts[1..].to_vec()
@@ -460,22 +564,48 @@ impl AcpSubscriptionProvider {
         Ok((bin, args))
     }
 
+    fn is_safe_acp_permission(msg: &Value) -> bool {
+        if byos_writes_allowed() {
+            return true;
+        }
+        let tc = &msg["params"]["toolCall"];
+        let kind = tc["kind"].as_str().unwrap_or_default().to_ascii_lowercase();
+        if matches!(kind.as_str(), "read" | "search" | "think" | "fetch") {
+            return true;
+        }
+        let title = tc["title"]
+            .as_str()
+            .or_else(|| tc["name"].as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        title.contains("arah-agent")
+            || title.starts_with("arah_")
+            || title.starts_with("demotic_")
+            || matches!(
+                title.as_str(),
+                "vfs_read" | "hashline_read" | "tape_verify_graph" | "watchdog_status"
+            )
+    }
+
     fn handle_acp_server_request(msg: &Value) -> Option<Value> {
         let id = msg.get("id")?.clone();
         let method = msg.get("method").and_then(Value::as_str)?;
         match method {
             "session/request_permission" => {
-                // Pick the first non-reject allow_once option if present, else cancel
+                // Security invariant (P0-3): NEVER auto-select `allow_always` or blindly fall back
+                // to `opts.first()`. Only select `allow_once` for safe read-only / arah-agent MCP
+                // calls (or when `ARAH_BYOS_ALLOW_WRITES=1`); otherwise reject/cancel cleanly.
+                let safe = Self::is_safe_acp_permission(msg);
                 let chosen = msg["params"]["options"].as_array().and_then(|opts| {
-                    opts.iter()
-                        .find(|o| {
-                            matches!(
-                                o["kind"].as_str(),
-                                Some("allow_once" | "allow_always" | "allow")
-                            )
-                        })
-                        .or_else(|| opts.first())
-                        .and_then(|o| o["optionId"].as_str())
+                    if safe {
+                        opts.iter()
+                            .find(|o| matches!(o["kind"].as_str(), Some("allow_once" | "allow")))
+                            .and_then(|o| o["optionId"].as_str())
+                    } else {
+                        opts.iter()
+                            .find(|o| matches!(o["kind"].as_str(), Some("reject_once" | "reject")))
+                            .and_then(|o| o["optionId"].as_str())
+                    }
                 });
                 let result = if let Some(opt_id) = chosen {
                     json!({"outcome": {"outcome": "selected", "optionId": opt_id}})
@@ -541,7 +671,7 @@ impl LlmProvider for AcpSubscriptionProvider {
             .ok_or_else(|| ArahError::Runtime("ACP stdout unavailable".into()))?;
         let stderr_buf = spawn_stderr_drain(child.stderr.take());
         let mut reader = BufReader::new(stdout);
-        let timeout = Duration::from_secs_f64(self.config.timeout_s.clamp(10.0, 600.0));
+        let timeout = safe_timeout(self.config.timeout_s);
 
         // 1. ACP initialize
         write_ndjson_line(
@@ -583,6 +713,13 @@ impl LlmProvider for AcpSubscriptionProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
+            // Always service server-to-client requests FIRST so their IDs never collide with client IDs!
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                if let Some(reply) = Self::handle_acp_server_request(&msg) {
+                    let _ = write_ndjson_line(&mut stdin, &reply).await;
+                }
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(1) {
                 if let Some(err) = msg.get("error") {
                     kill_child_gracefully(&mut child);
@@ -636,6 +773,12 @@ impl LlmProvider for AcpSubscriptionProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                if let Some(reply) = Self::handle_acp_server_request(&msg) {
+                    let _ = write_ndjson_line(&mut stdin, &reply).await;
+                }
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(2) {
                 if let Some(err) = msg.get("error") {
                     kill_child_gracefully(&mut child);
@@ -653,40 +796,57 @@ impl LlmProvider for AcpSubscriptionProvider {
         }
         let sid = session_id.unwrap_or_else(|| "default".to_string());
 
-        // 3. Optional model / reasoning_effort config option (best-effort)
+        // 3. Optional model / reasoning_effort config options (awaited synchronously so responses
+        // never leak into the prompt stream; unsupported configIds are tolerated cleanly).
         let mut next_id: i64 = 3;
+        let mut config_opts: Vec<(&str, &str)> = Vec::new();
         if !self.config.model.trim().is_empty() && self.config.model != "default" {
-            let cid = next_id;
-            next_id += 1;
-            let _ = write_ndjson_line(
-                &mut stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": cid,
-                    "method": "session/set_config_option",
-                    "params": {"sessionId": sid, "configId": "model", "value": self.config.model}
-                }),
-            )
-            .await;
+            config_opts.push(("model", self.config.model.trim()));
         }
         if !self.config.reasoning_effort.trim().is_empty() && self.config.reasoning_effort != "off"
         {
+            config_opts.push(("thinking_level", self.config.reasoning_effort.trim()));
+        }
+        for (cfg_id, cfg_val) in config_opts {
             let cid = next_id;
             next_id += 1;
-            let _ = write_ndjson_line(
+            write_ndjson_line(
                 &mut stdin,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": cid,
                     "method": "session/set_config_option",
-                    "params": {
-                        "sessionId": sid,
-                        "configId": "thinking_level",
-                        "value": self.config.reasoning_effort
-                    }
+                    "params": {"sessionId": sid, "configId": cfg_id, "value": cfg_val}
                 }),
             )
-            .await;
+            .await?;
+            let opt_timeout = Duration::from_secs(5);
+            loop {
+                match read_line_abortable(&mut reader, &mut line, &mut abort, opt_timeout).await {
+                    Ok(Some(0)) => break,
+                    Ok(Some(_)) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        if msg.get("method").is_some() && msg.get("id").is_some() {
+                            if let Some(reply) = Self::handle_acp_server_request(&msg) {
+                                let _ = write_ndjson_line(&mut stdin, &reply).await;
+                            }
+                            continue;
+                        }
+                        if msg.get("id").and_then(Value::as_i64) == Some(cid) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        kill_child_gracefully(&mut child);
+                        return Err(ArahError::Runtime(
+                            "ACP turn aborted during set_config_option".into(),
+                        ));
+                    }
+                    Err(_) => break, // best-effort config option timeout
+                }
+            }
         }
 
         // 4. Send session/prompt
@@ -709,6 +869,7 @@ impl LlmProvider for AcpSubscriptionProvider {
         let mut text = String::new();
         let mut thinking = String::new();
         let mut finish_reason = "stop".to_string();
+        let mut completed = false;
 
         loop {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
@@ -783,10 +944,18 @@ impl LlmProvider for AcpSubscriptionProvider {
                                 .or_else(|| upd["name"].as_str())
                                 .unwrap_or("tool")
                                 .to_string();
-                            let args_preview = upd["rawInput"]
-                                .as_str()
-                                .map(ToString::to_string)
-                                .unwrap_or_default();
+                            let raw_in = &upd["rawInput"];
+                            let args_preview = if let Some(s) = raw_in.as_str() {
+                                s.chars().take(160).collect()
+                            } else if !raw_in.is_null() {
+                                serde_json::to_string(raw_in)
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(160)
+                                    .collect()
+                            } else {
+                                String::new()
+                            };
                             sink(StreamEvent::ToolStart {
                                 call_id,
                                 name,
@@ -841,6 +1010,7 @@ impl LlmProvider for AcpSubscriptionProvider {
                         sink(StreamEvent::TextDelta(t.to_string()));
                     }
                 }
+                completed = true;
                 break;
             }
         }
@@ -848,6 +1018,14 @@ impl LlmProvider for AcpSubscriptionProvider {
         drop(stdin);
         kill_child_gracefully(&mut child);
         let _ = child.wait().await;
+
+        if !completed {
+            let err_tail = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            return Err(ArahError::Runtime(format!(
+                "ACP agent `{bin}` terminated unexpectedly before completing turn. stderr: {}",
+                err_tail.trim()
+            )));
+        }
 
         Ok(ModelResponse {
             content: text,
@@ -901,8 +1079,11 @@ impl CodexAppServerProvider {
         } else {
             "codex".to_string()
         };
-        let parts: Vec<String> = raw.split_whitespace().map(ToString::to_string).collect();
-        let bin = parts[0].clone();
+        let parts = split_cli_command(&raw);
+        let bin = parts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "codex".to_string());
         let mut args = if parts.len() > 1 {
             parts[1..].to_vec()
         } else {
@@ -924,6 +1105,31 @@ impl CodexAppServerProvider {
             args.push(format!("mcp_servers.arah_agent.args={args_toml}"));
         }
         (bin, args)
+    }
+
+    fn handle_codex_server_request(msg: &Value) -> Option<Value> {
+        let id = msg.get("id")?.clone();
+        let method = msg.get("method").and_then(Value::as_str)?;
+        let allow_writes = byos_writes_allowed();
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                let decision = if allow_writes { "accept" } else { "decline" };
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": {"decision": decision}}))
+            }
+            "execCommandApproval" | "applyPatchApproval" => {
+                let decision = if allow_writes { "approved" } else { "denied" };
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": {"decision": decision}}))
+            }
+            "item/tool/requestUserInput" => {
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": {"answers": {}}}))
+            }
+            "ping" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": format!("unsupported client method '{method}'")}
+            })),
+        }
     }
 }
 
@@ -969,7 +1175,7 @@ impl LlmProvider for CodexAppServerProvider {
             .ok_or_else(|| ArahError::Runtime("Codex stdout unavailable".into()))?;
         let stderr_buf = spawn_stderr_drain(child.stderr.take());
         let mut reader = BufReader::new(stdout);
-        let timeout = Duration::from_secs_f64(self.config.timeout_s.clamp(10.0, 600.0));
+        let timeout = safe_timeout(self.config.timeout_s);
         let mut line = String::new();
 
         // 1. initialize
@@ -1008,6 +1214,12 @@ impl LlmProvider for CodexAppServerProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                if let Some(reply) = Self::handle_codex_server_request(&msg) {
+                    let _ = write_ndjson_line(&mut stdin, &reply).await;
+                }
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(1) {
                 if let Some(err) = msg.get("error") {
                     kill_child_gracefully(&mut child);
@@ -1024,8 +1236,16 @@ impl LlmProvider for CodexAppServerProvider {
         )
         .await;
 
-        // 2. thread/start
-        let mut thread_params = json!({"cwd": self.workspace.display().to_string()});
+        // 2. thread/start (explicit approvalPolicy so headless sessions never deadlock)
+        let approval_policy = if byos_writes_allowed() {
+            "never"
+        } else {
+            "on-request"
+        };
+        let mut thread_params = json!({
+            "cwd": self.workspace.display().to_string(),
+            "approvalPolicy": approval_policy
+        });
         if !self.config.model.trim().is_empty() && self.config.model != "default" {
             thread_params["model"] = Value::String(self.config.model.clone());
         }
@@ -1059,6 +1279,12 @@ impl LlmProvider for CodexAppServerProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                if let Some(reply) = Self::handle_codex_server_request(&msg) {
+                    let _ = write_ndjson_line(&mut stdin, &reply).await;
+                }
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(2) {
                 if let Some(err) = msg.get("error") {
                     kill_child_gracefully(&mut child);
@@ -1075,7 +1301,7 @@ impl LlmProvider for CodexAppServerProvider {
         }
         let tid = thread_id.unwrap_or_else(|| "thr_default".to_string());
 
-        // 3. turn/start
+        // 3. turn/start (Codex schema uses `"effort"`, mapping `"max"` -> `"xhigh"`)
         let prompt_text = format_messages_for_cli_turn(messages);
         let mut turn_params = json!({
             "threadId": tid,
@@ -1083,7 +1309,11 @@ impl LlmProvider for CodexAppServerProvider {
         });
         if !self.config.reasoning_effort.trim().is_empty() && self.config.reasoning_effort != "off"
         {
-            turn_params["reasoningEffort"] = Value::String(self.config.reasoning_effort.clone());
+            let codex_effort = match self.config.reasoning_effort.trim() {
+                "max" => "xhigh",
+                other => other,
+            };
+            turn_params["effort"] = Value::String(codex_effort.to_string());
         }
         write_ndjson_line(
             &mut stdin,
@@ -1099,6 +1329,7 @@ impl LlmProvider for CodexAppServerProvider {
         let mut text = String::new();
         let mut thinking = String::new();
         let mut turn_id: Option<String> = None;
+        let mut completed = false;
 
         loop {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
@@ -1108,6 +1339,7 @@ impl LlmProvider for CodexAppServerProvider {
                         &mut stdin,
                         &json!({
                             "jsonrpc": "2.0",
+                            "id": 4,
                             "method": "turn/interrupt",
                             "params": {"threadId": tid, "turnId": t}
                         }),
@@ -1126,6 +1358,13 @@ impl LlmProvider for CodexAppServerProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
+            // Service server-to-client approval / user-input requests FIRST (prevents ID collision & deadlock!)
+            if msg.get("method").is_some() && msg.get("id").is_some() {
+                if let Some(reply) = Self::handle_codex_server_request(&msg) {
+                    let _ = write_ndjson_line(&mut stdin, &reply).await;
+                }
+                continue;
+            }
             if msg.get("id").and_then(Value::as_i64) == Some(3) {
                 if let Some(err) = msg.get("error") {
                     kill_child_gracefully(&mut child);
@@ -1209,7 +1448,19 @@ impl LlmProvider for CodexAppServerProvider {
                             }
                         }
                     }
-                    "turn/completed" => break,
+                    "turn/completed" => {
+                        let status = msg["params"]["turn"]["status"]
+                            .as_str()
+                            .or_else(|| msg["params"]["status"].as_str())
+                            .unwrap_or("completed");
+                        if matches!(status, "failed" | "error") {
+                            let detail = msg["params"].to_string();
+                            kill_child_gracefully(&mut child);
+                            return Err(ArahError::Runtime(format!("Codex turn failed: {detail}")));
+                        }
+                        completed = true;
+                        break;
+                    }
                     "turn/failed" | "error" => {
                         let detail = msg["params"].to_string();
                         kill_child_gracefully(&mut child);
@@ -1223,6 +1474,14 @@ impl LlmProvider for CodexAppServerProvider {
         drop(stdin);
         kill_child_gracefully(&mut child);
         let _ = child.wait().await;
+
+        if !completed {
+            let err_tail = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            return Err(ArahError::Runtime(format!(
+                "codex app-server terminated unexpectedly before turn/completed. stderr: {}",
+                err_tail.trim()
+            )));
+        }
 
         Ok(ModelResponse {
             content: text,
@@ -1294,12 +1553,16 @@ impl ClaudeCliProvider {
             }
         });
         let bytes = serde_json::to_vec_pretty(&payload).ok()?;
-        fs::write(&path, bytes).ok()?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&path).ok()?;
+        file.write_all(&bytes).ok()?;
+        let _ = file.flush();
         Some(TempFileGuard(path))
     }
 }
@@ -1326,8 +1589,11 @@ impl LlmProvider for ClaudeCliProvider {
         } else {
             "claude".to_string()
         };
-        let parts: Vec<String> = raw.split_whitespace().map(ToString::to_string).collect();
-        let bin = parts[0].clone();
+        let parts = split_cli_command(&raw);
+        let bin = parts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "claude".to_string());
         let mut args = if parts.len() > 1 {
             parts[1..].to_vec()
         } else {
@@ -1342,11 +1608,12 @@ impl LlmProvider for ClaudeCliProvider {
         };
 
         if parts.len() == 1 {
+            // Pass prompt over piped stdin (never argv: avoids ps leak and ARG_MAX truncation!)
             args.push("-p".into());
-            args.push(prompt_text);
             args.push("--output-format".into());
             args.push("stream-json".into());
             args.push("--verbose".into());
+            args.push("--include-partial-messages".into());
             if !self.config.model.trim().is_empty() && self.config.model != "default" {
                 args.push("--model".into());
                 args.push(self.config.model.clone());
@@ -1363,19 +1630,25 @@ impl LlmProvider for ClaudeCliProvider {
             }
         }
 
-        let mut child = Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .current_dir(&self.workspace)
-            .stdin(Stdio::null())
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                ArahError::Runtime(format!(
-                    "failed to spawn Claude CLI (`{bin}`): {e}. Install Claude Code and run `claude auth login` (or use ANTHROPIC_API_KEY)."
-                ))
-            })?;
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            ArahError::Runtime(format!(
+                "failed to spawn Claude CLI (`{bin}`): {e}. Install Claude Code and run `claude auth login` (or use ANTHROPIC_API_KEY)."
+            ))
+        })?;
+
+        if let Some(mut child_stdin) = child.stdin.take() {
+            let _ = child_stdin.write_all(prompt_text.as_bytes()).await;
+            let _ = child_stdin.shutdown().await;
+            drop(child_stdin);
+        }
 
         let stdout = child
             .stdout
@@ -1383,7 +1656,7 @@ impl LlmProvider for ClaudeCliProvider {
             .ok_or_else(|| ArahError::Runtime("Claude CLI stdout unavailable".into()))?;
         let stderr_buf = spawn_stderr_drain(child.stderr.take());
         let mut reader = BufReader::new(stdout);
-        let timeout = Duration::from_secs_f64(self.config.timeout_s.clamp(10.0, 600.0));
+        let timeout = safe_timeout(self.config.timeout_s);
         let mut line = String::new();
         let mut text = String::new();
         let mut thinking = String::new();
@@ -1459,7 +1732,19 @@ impl LlmProvider for ClaudeCliProvider {
                 }
                 "result" => {
                     if ev["is_error"].as_bool() == Some(true) {
-                        let msg = ev["result"].as_str().unwrap_or("Claude CLI error");
+                        let msg = ev["result"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                ev["errors"].as_array().map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                })
+                            })
+                            .unwrap_or_else(|| "Claude CLI error".to_string());
                         kill_child_gracefully(&mut child);
                         return Err(ArahError::Runtime(format!("Claude CLI failed: {msg}")));
                     }
@@ -1477,7 +1762,7 @@ impl LlmProvider for ClaudeCliProvider {
         }
 
         let status = child.wait().await?;
-        if !status.success() && text.is_empty() {
+        if !status.success() {
             let err_tail = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             return Err(ArahError::Runtime(format!(
                 "Claude CLI exited with {status}. stderr: {}",
