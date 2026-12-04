@@ -81,16 +81,22 @@ Install ships five native entrypoints — pick the exact scope you want:
 
 ## Getting Started
 
-Launch an interactive session from your project directory:
+Launch the interactive terminal session from your project directory:
 
 ```sh
 cd /path/to/project
 arah-agent
 ```
 
-Inside the interactive prompt:
-- Run `/login` once to connect Anthropic, DeepSeek, OpenAI, OpenRouter, Gemini, Ollama, or any OpenAI-compatible endpoint (API keys are saved atomically in `~/.config/arah-agent/credentials.env` with `0600` permissions).
-- Type natural-language tasks with live token streaming, or run slash commands directly: `/inspect`, `/doctor`, `/tools`, `/tool <name> [json]`, `/vfs <uri>`, `/sessions`, `/branch [id]`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/reload`, `/goal <text>`, `/profile <name>`, `/daemon`, `/quit`.
+Inside the interactive inline-viewport TUI (preserves native terminal scrollback & copy-paste):
+- **Type `/`** to open the live fuzzy-filtered command palette immediately (arrow keys navigate, `Tab` completes, `Enter` runs, `Esc` closes).
+- **Type `@`** to fuzzy-search and attach workspace files directly into your prompt context.
+- **Run `/login`** for guided arrow-key authentication:
+  - **OpenRouter:** one-click **OAuth 2.0 PKCE S256** (`127.0.0.1` callback, zero copy-paste, with SSH paste fallback).
+  - **DeepSeek, Anthropic, OpenAI, Gemini:** auto-opens your provider's API-key dashboard with clickable OSC 8 link, masked key entry, live key verification before saving (`0600`), and live `/v1/models` arrow-key selection.
+  - **Ollama (Local):** zero-key local auto-discovery via `/api/tags`.
+  - **Enterprise / Custom Gateways:** standard **RFC 7636 OAuth 2.0 PKCE** and **RFC 8628 Device Code Flow**.
+- Built-in interactive commands: `/login`, `/model`, `/theme` (live preview), `/profile`, `/verify`, `/gates`, `/guards`, `/proof`, `/doctor`, `/inspect`, `/tools`, `/tool`, `/vfs`, `/sessions`, `/branch`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/goal`, `/reload`, `/daemon`, `/clear`, `/help`, `/quit`.
 
 Useful one-shot CLI commands:
 
