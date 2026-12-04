@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, FileType};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ use similar::TextDiff;
 use uuid::Uuid;
 
 use arah_types::{ArahError, Result};
+
+/// Maximum file size read directly into HashlineEditor / VFS memory (32 MiB).
+pub const MAX_TEXT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HashlineEditOp {
@@ -134,6 +137,7 @@ impl HashlineEditor {
     ) -> Result<String> {
         let canon = self.resolve_safe_path(raw_path, true)?;
         reject_special_file(&canon)?;
+        enforce_max_file_size(&canon)?;
         let raw = fs::read_to_string(&canon)?;
         let (_, _, lf_text) = normalize_text(&raw);
         let lines = split_logical_lines(&lf_text);
@@ -167,6 +171,7 @@ impl HashlineEditor {
         }
         let canon = self.resolve_safe_path(raw_path, true)?;
         reject_special_file(&canon)?;
+        enforce_max_file_size(&canon)?;
         let raw = fs::read_to_string(&canon)?;
         let (bom, ending, lf_text) = normalize_text(&raw);
         let had_trailing_nl = lf_text.ends_with('\n');
@@ -327,9 +332,16 @@ impl HashlineEditor {
         let parent = canon
             .parent()
             .ok_or_else(|| ArahError::Edit("target file has no parent dir".into()))?;
+        let orig_perms = fs::metadata(&canon).ok().map(|m| m.permissions());
         let tmp_path = parent.join(format!(".arah_edit_{}.tmp", Uuid::new_v4().simple()));
         fs::write(&tmp_path, out_bytes.as_bytes())?;
-        fs::rename(&tmp_path, &canon)?;
+        if let Some(perms) = orig_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &canon) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
 
         // Refresh seen lines map for the updated file
         let mut new_seen = HashMap::new();
@@ -348,8 +360,9 @@ impl HashlineEditor {
         })
     }
 
-    /// Creates or atomically overwrites a workspace-contained file (rejecting symlink escapes
-    /// and special files) and populates `seen_lines` for subsequent Hashline edits.
+    /// Creates or atomically overwrites a workspace-contained file (rejecting lexical `..`
+    /// escapes, dangling symlinks, and special files), preserving existing Unix permissions
+    /// and populating `seen_lines` for subsequent Hashline edits.
     pub fn write_file_atomic(
         &mut self,
         raw_path: &str,
@@ -362,8 +375,26 @@ impl HashlineEditor {
         } else {
             self.workspace_root.join(p)
         };
-        if create_parents && let Some(parent) = candidate.parent() {
-            // Verify the deepest existing ancestor stays inside workspace_root before creating dirs
+        // 1. Lexically normalize BEFORE touching the filesystem so `nonexistent/../../outside`
+        //    can NEVER create directories outside `workspace_root`!
+        let lexical = lexical_normalize(&candidate);
+        if !lexical.starts_with(&self.workspace_root) {
+            return Err(ArahError::Security(format!(
+                "path escape denied: '{raw_path}' lexically resolves outside workspace root '{}'",
+                self.workspace_root.display()
+            )));
+        }
+        // Reject symlinks (including dangling symlinks) at target location
+        if let Ok(lmeta) = fs::symlink_metadata(&lexical)
+            && lmeta.file_type().is_symlink()
+        {
+            return Err(ArahError::Security(format!(
+                "refusing to write through symlink '{raw_path}'"
+            )));
+        }
+
+        if create_parents && let Some(parent) = lexical.parent() {
+            // Walk every existing prefix component to ensure no symlink ancestor escapes workspace_root
             let mut ancestor = parent;
             while !ancestor.exists() {
                 ancestor = ancestor.parent().ok_or_else(|| {
@@ -379,12 +410,14 @@ impl HashlineEditor {
             }
             fs::create_dir_all(parent)?;
         }
-        let target = self.resolve_safe_path(raw_path, false)?;
-        let before_text = if target.exists() {
+        let target = self.resolve_safe_path(lexical.to_str().unwrap_or(raw_path), false)?;
+        let (before_text, orig_perms) = if target.exists() {
             reject_special_file(&target)?;
-            fs::read_to_string(&target)?
+            enforce_max_file_size(&target)?;
+            let perms = fs::metadata(&target).ok().map(|m| m.permissions());
+            (fs::read_to_string(&target)?, perms)
         } else {
-            String::new()
+            (String::new(), None)
         };
         let (_, _, before_lf) = normalize_text(&before_text);
         let (_, _, after_lf) = normalize_text(content);
@@ -396,7 +429,13 @@ impl HashlineEditor {
             .ok_or_else(|| ArahError::Edit("target file has no parent dir".into()))?;
         let tmp_path = parent.join(format!(".arah_write_{}.tmp", Uuid::new_v4().simple()));
         fs::write(&tmp_path, content.as_bytes())?;
-        fs::rename(&tmp_path, &target)?;
+        if let Some(perms) = orig_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
 
         let canon = fs::canonicalize(&target).unwrap_or(target);
         let mut new_seen = HashMap::new();
@@ -512,6 +551,33 @@ fn format_anchor_mismatch(
         }
     }
     msg
+}
+
+pub fn enforce_max_file_size(path: &Path) -> Result<()> {
+    let len = fs::metadata(path)?.len();
+    if len > MAX_TEXT_FILE_BYTES {
+        return Err(ArahError::Security(format!(
+            "refusing to read oversized file '{}' ({len} bytes > {MAX_TEXT_FILE_BYTES} byte limit)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
 }
 
 /// Blocks special files (FIFO, devices, sockets) before reading (from `oh-my-pi/crates/edit`).

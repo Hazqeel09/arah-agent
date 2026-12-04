@@ -100,6 +100,9 @@ impl EventStreamRing {
         let now = Instant::now();
         {
             let mut map = self.cooldowns.lock().expect("cooldown lock");
+            if map.len() > 256 {
+                map.retain(|_, &mut prev| now.duration_since(prev) < cooldown);
+            }
             if let Some(&prev) = map.get(dedup_key)
                 && now.duration_since(prev) < cooldown
             {

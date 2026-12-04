@@ -1853,3 +1853,449 @@ async fn iter2_live_arah_ucb1_bisect_demotic_certify_theorem_voi_and_tamper_reje
 
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn iter3_adversarial_anthropic_sse_utf8_split_stream_drop_and_instream_error() {
+    use arah_core::{
+        AnthropicProvider, ChatMessage, LlmProvider, OpenAICompatibleProvider, SseDecoder,
+    };
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::post;
+
+    // 1. Unit proof: UTF-8 multibyte characters (`Δ`, `Å`, `μ`) split mid-codepoint across chunks
+    //    NEVER corrupt into U+FFFD!
+    let mut dec = SseDecoder::new();
+    let payload = "event: content_block_delta\ndata: {\"text\":\"ΔG = -9.4 Å (μM)\"}\r\n\r\n";
+    let raw = payload.as_bytes();
+    let delta_pos = raw.windows(2).position(|w| w == "Δ".as_bytes()).unwrap();
+    // Split RIGHT IN THE MIDDLE of the 2-byte UTF-8 sequence for `Δ`!
+    let ev1 = dec.push_bytes_events(&raw[..delta_pos + 1]);
+    assert!(ev1.is_empty());
+    let ev2 = dec.push_bytes_events(&raw[delta_pos + 1..]);
+    assert_eq!(ev2.len(), 1);
+    assert_eq!(ev2[0].event.as_deref(), Some("content_block_delta"));
+    assert!(ev2[0].data.contains("ΔG = -9.4 Å (μM)"));
+    assert!(!ev2[0].data.contains('\u{FFFD}'));
+
+    // 2. Live Anthropic native SSE server testing thinking_delta + signature_delta + input_json_delta + usage merge
+    //    AND silent stream-drop rejection AND OpenAI in-stream error rejection!
+    let router = Router::new()
+        .route(
+            "/ok/messages",
+            post(|| async {
+                let body = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":300,\"cache_read_input_tokens\":210,\"cache_creation_input_tokens\":50}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Computing ΔG at 3.2 Å\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_stream_99\"}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s1\",\"name\":\"vfs_read\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"uri\\\":\\\"file://\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"ok.txt\\\"}\"}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reading file now.\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/drop/messages",
+            post(|| async {
+                let truncated = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"halfway...\"}}\n\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(truncated))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/err/chat/completions",
+            post(|| async {
+                let in_stream_err =
+                    "data: {\"choices\":[],\"error\":{\"code\":429,\"message\":\"upstream overloaded\"}}\n\n";
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(in_stream_err))
+                    .unwrap()
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let mut cfg = arah_config::ProviderConfig {
+        name: "anthropic".into(),
+        model: "claude-sonnet-4-20250514".into(),
+        api_base: format!("http://{addr}/ok"),
+        ..Default::default()
+    };
+    let ant = AnthropicProvider::new_with_key(cfg.clone(), Some("sk-ant-sse".into())).unwrap();
+    let msgs = vec![
+        ChatMessage::simple("system", "StablePrefix"),
+        ChatMessage::simple("user", "Go"),
+    ];
+    let seen_deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sd_c = Arc::clone(&seen_deltas);
+    let resp = ant
+        .complete_streaming(
+            &msgs,
+            &[],
+            Some(Arc::new(move |ev| {
+                if let arah_core::StreamEvent::TextDelta(t) = ev {
+                    sd_c.lock().unwrap().push(t);
+                }
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.content, "Reading file now.");
+    assert_eq!(
+        resp.reasoning_content.as_deref(),
+        Some("Computing ΔG at 3.2 Å")
+    );
+    assert_eq!(resp.thinking_signature.as_deref(), Some("sig_stream_99"));
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].name, "vfs_read");
+    assert_eq!(resp.tool_calls[0].arguments["uri"], json!("file://ok.txt"));
+    assert_eq!(resp.usage.input_tokens, 300);
+    assert_eq!(resp.usage.output_tokens, 42);
+    assert_eq!(resp.usage.cache_read_tokens, 210);
+    assert_eq!(resp.usage.cache_write_tokens, 50);
+    assert!(!seen_deltas.lock().unwrap().is_empty());
+
+    // Premature Anthropic SSE drop MUST return stream_drop error (never silent Ok!)
+    cfg.api_base = format!("http://{addr}/drop");
+    let ant_drop = AnthropicProvider::new_with_key(cfg, Some("sk-ant-sse".into())).unwrap();
+    let drop_err = ant_drop
+        .complete_streaming(&msgs, &[], Some(Arc::new(|_| {})), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(drop_err.contains("stream_drop"), "got: {drop_err}");
+
+    // OpenAI HTTP-200 in-stream error object MUST fail closed!
+    let oa_cfg = arah_config::ProviderConfig {
+        name: "openrouter".into(),
+        model: "deepseek-chat".into(),
+        api_base: format!("http://{addr}/err"),
+        ..Default::default()
+    };
+    let oa = OpenAICompatibleProvider::new_with_key(oa_cfg, Some("sk-or".into())).unwrap();
+    let err_msg = oa
+        .complete_streaming(&msgs, &[], Some(Arc::new(|_| {})), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_msg.contains("in-stream provider error"),
+        "got: {err_msg}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn iter3_adversarial_crash_recovery_sandbox_env_scrub_symlink_loops_and_guards() {
+    use arah_core::{ContinualHarness, SessionStore};
+    use arah_runtime::{ActorSandbox, default_python_executable};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET_42").unwrap();
+
+    // 1. Torn-tail JSONL SIGKILL recovery on BOTH SessionStore & ContinualHarness + blob tamper detection!
+    let sess_dir = ws.join("sessions");
+    let blob_sha = {
+        let mut s = SessionStore::open_or_create(&sess_dir, Some("torn_sess"), "Torn")
+            .unwrap()
+            .with_spill_threshold(32);
+        s.append("message", "user", "hello", None, Default::default())
+            .unwrap();
+        let e = s
+            .append(
+                "message",
+                "assistant",
+                "Z".repeat(200),
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        // Simulate SIGKILL truncating a third JSONL line mid-write!
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(s.path()).unwrap();
+        f.write_all(b"{\"id\":\"e_torn\",\"parent_id\":null,\"kind\":\"mess")
+            .unwrap();
+        e.blob_ref.unwrap()
+    };
+    let mut healed = SessionStore::open_or_create(&sess_dir, Some("torn_sess"), "ignored").unwrap();
+    assert_eq!(healed.entries().len(), 2);
+    healed
+        .append("message", "user", "after_heal", None, Default::default())
+        .unwrap();
+    assert_eq!(healed.entries().len(), 3);
+
+    // Tamper spilled SessionStore blob on disk -> read_blob MUST fail closed!
+    let blob_path = sess_dir.join("blobs").join(format!("{blob_sha}.blob"));
+    fs::write(&blob_path, "TAMPERED_CONTENT").unwrap();
+    assert!(
+        healed
+            .read_blob(&blob_sha)
+            .unwrap_err()
+            .to_string()
+            .contains("integrity mismatch")
+    );
+
+    // ContinualHarness torn-tail recovery
+    let cont_dir = ws.join("cont_state");
+    {
+        let mut c = ContinualHarness::open(&cont_dir).unwrap();
+        c.refine("k1", "v1", true, "ok").unwrap();
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(cont_dir.join("continual_history.jsonl"))
+            .unwrap();
+        f.write_all(b"{\"revision_id\":\"rev_torn\",\"key\":\"")
+            .unwrap();
+    }
+    let c_healed = ContinualHarness::open(&cont_dir).unwrap();
+    assert_eq!(c_healed.entries().get("k1").map(String::as_str), Some("v1"));
+
+    // 2. ActorSandbox red-team bypasses: leak via Value::String AND stdout MUST be blocked!
+    let sb = ActorSandbox::new(&default_python_executable(), &ws).unwrap();
+    let str_leak = sb
+        .exec_verifier_sanitized("'leaked holdout_scores=[0.99]'", 10.0)
+        .await;
+    assert!(str_leak.is_err(), "string value leak must be blocked");
+    let stdout_leak = sb
+        .exec_verifier_sanitized("print('sealing_token=xyz'); {'ok': True}", 10.0)
+        .await;
+    assert!(stdout_leak.is_err(), "stdout leak must be blocked");
+    sb.shutdown().await.unwrap();
+
+    // 3. Symlink loop & outside escape protection in grep_search/glob_find + lexical `..` escape in write_file
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ws, ws.join("self_loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+    }
+    fs::write(ws.join("inside.py"), "TOKEN = 'INSIDE_OK'\n").unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("arah".into()),
+        workspace: Some(ws.clone()),
+        include_user_global: false,
+        cli_overrides: vec![
+            "security.ban_donor_vendoring=true".into(),
+            "arah.strict_training_free=true".into(),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(&ws, opts).await.unwrap();
+
+    // grep_search & glob_find survive symlink loop and never leak OUTSIDE_SECRET_42
+    let grep = app
+        .call_tool("grep_search", json!({"pattern": "OUTSIDE_SECRET_42"}))
+        .await;
+    assert!(grep.ok);
+    assert_eq!(grep.output["count"], json!(0));
+    let glob = app
+        .call_tool("glob_find", json!({"pattern": "*.txt"}))
+        .await;
+    assert!(glob.ok);
+    assert_eq!(glob.output["count"], json!(0));
+
+    // write_file lexical escape `nonexistent/../../outside/pwned.txt` MUST be blocked BEFORE creating dirs!
+    let esc = app
+        .call_tool(
+            "write_file",
+            json!({"path": "nonexistent/../../outside/pwned.txt", "content": "nope"}),
+        )
+        .await;
+    assert!(!esc.ok);
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(!ws.join("nonexistent").exists());
+
+    // audit tool outside root escape blocked
+    let bad_audit = app
+        .call_tool("arah_audit_donor_vendoring", json!({"root": "/"}))
+        .await;
+    assert!(!bad_audit.ok);
+
+    // Real Arah monotonic guards: `arah.ban_donor_vendoring` & `arah.strict_training_free`!
+    let vendor_blocked = app
+        .call_tool(
+            "write_file",
+            json!({"path": "bad.py", "content": "model.load_state_dict(sd, strict=False)\n"}),
+        )
+        .await;
+    assert!(!vendor_blocked.ok);
+    assert_eq!(
+        vendor_blocked.blocked_by.as_deref(),
+        Some("arah.ban_donor_vendoring")
+    );
+
+    let train_blocked = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "loss.backward(); optimizer.step()"}),
+        )
+        .await;
+    assert!(!train_blocked.ok);
+    assert_eq!(
+        train_blocked.blocked_by.as_deref(),
+        Some("arah.strict_training_free")
+    );
+
+    // Env secret scrubbing: child shell/worker MUST NOT see host `*_API_KEY`!
+    let py_env = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "import os; [k for k in os.environ if k.endswith('_API_KEY')]"}),
+        )
+        .await;
+    assert!(py_env.ok);
+    assert_eq!(py_env.output["value"], json!([]));
+
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn iter3_moonshot_proof_carrying_scientific_execution_and_offline_cli_audit() {
+    let arah_py = live_arah_python();
+    let dm_py = live_demotic_python();
+    assert!(arah_py.is_file() && dm_py.is_file());
+
+    let tmp = TempDir::new().unwrap();
+    let opts = LoadOptions {
+        profile: Some("arah-demotic".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            format!("arah.python_executable={}", arah_py.display()),
+            format!("demotic.python_executable={}", dm_py.display()),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+
+    // Execute full 6-stage End-to-End Proof-Carrying Scientific Execution across ALL 4 trust domains:
+    // 1) TapeGraphIR structural verification + Lean 4 formal promotion
+    // 2) Demotic venv PID: clinical_pk_window SHA-256 oracle
+    // 3) Demotic venv PID: certify_consensus_scoring formal theorem certifier
+    // 4) Arah Verifier PID: compile_and_verify_protocol information-flow certificate
+    // 5) Arah Verifier PID: anytime-valid GRAPA EProcess
+    // 6) Arah Verifier PID: sealed ReportGuard rendering -> hash-chained ProofCarryingBundle!
+    let pce = app
+        .call_tool(
+            "synergy_proof_carrying_run",
+            json!({
+                "oracle_id": "clinical_pk_window",
+                "oracle_config": {
+                    "dose_mg": 100.0,
+                    "volume_L": 10.0,
+                    "half_life_h": 24.0,
+                    "dosing_interval_h": 12.0,
+                    "c_eff_mg_L": 5.0,
+                    "c_tox_mg_L": 60.0
+                },
+                "claim_id": "pce_clinical_pk_01",
+                "statement": "Formally certified clinical PK window with consensus scoring & protocol isolation",
+                "field_path": "verdict",
+                "demotic_certifier": "certify_consensus_scoring",
+                "demotic_certifier_kwargs": {"member_probabilities": [0.85, 0.80, 0.78]},
+                "sequential_observations": [0.45, 0.52, 0.48, 0.55, 0.50],
+                "lean_source": "theorem pk_window_nonneg (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
+                "theorem_name": "pk_window_nonneg"
+            }),
+        )
+        .await;
+    assert!(pce.ok, "synergy_proof_carrying_run failed: {:?}", pce.error);
+    assert_eq!(pce.output["offline_audit"]["valid"], json!(true));
+    assert_eq!(
+        pce.output["bundle"]["verdict"]["kind"],
+        json!("formally_certified")
+    );
+    assert_eq!(
+        pce.output["bundle"]["process_isolation"]["all_distinct"],
+        json!(true)
+    );
+    assert_eq!(pce.output["bundle"]["links"].as_array().unwrap().len(), 7);
+
+    // Readable via `arah://bundles` & `arah://bundle/<id>` VFS!
+    let bid = pce.output["bundle_id"].as_str().unwrap();
+    let vfs_list = app.services.vfs.read("arah://bundles").await.unwrap();
+    assert!(vfs_list.contains(bid));
+    let vfs_bundle = app
+        .services
+        .vfs
+        .read(&format!("arah://bundle/{bid}"))
+        .await
+        .unwrap();
+    assert!(vfs_bundle.contains("arah-pce-v1"));
+
+    // Verify via tool `synergy_verify_proof_bundle` (checking TapeStore SHA-256 blobs too!)
+    let bpath = pce.output["bundle_path"].as_str().unwrap();
+    let ver = app
+        .call_tool(
+            "synergy_verify_proof_bundle",
+            json!({"bundle_path": bpath, "check_tape": true}),
+        )
+        .await;
+    assert!(ver.ok && ver.output["valid"] == json!(true));
+
+    app.shutdown().await.unwrap();
+
+    // Verify 100% OFFLINE via native CLI `arah-agent tape verify-bundle <path>`!
+    let cli_ok = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .args(["tape", "verify-bundle", bpath])
+        .output()
+        .unwrap();
+    assert!(
+        cli_ok.status.success(),
+        "verify-bundle failed: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_ok.stdout).unwrap();
+    assert_eq!(cli_json["valid"], json!(true));
+
+    // Tamper 1 word of the saved bundle on disk -> offline CLI verifier MUST exit non-zero!
+    let raw = fs::read_to_string(bpath).unwrap();
+    let forged_path = tmp.path().join("forged_bundle.json");
+    fs::write(
+        &forged_path,
+        raw.replace("Proof-Carrying Verified Claim", "Forged Unverified Claim"),
+    )
+    .unwrap();
+    let cli_bad = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .args(["tape", "verify-bundle"])
+        .arg(&forged_path)
+        .output()
+        .unwrap();
+    assert!(
+        !cli_bad.status.success(),
+        "tampered bundle MUST fail offline verification!"
+    );
+    let bad_json: serde_json::Value = serde_json::from_slice(&cli_bad.stdout).unwrap();
+    assert_eq!(bad_json["valid"], json!(false));
+}

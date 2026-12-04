@@ -47,6 +47,9 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
         <div class="k">Profile</div><div class="v" id="kv-profile">—</div>
         <div class="k">Protocol</div><div class="v" id="kv-proto">—</div>
         <div class="k">E2EE Required</div><div class="v" id="kv-e2ee">—</div>
+        <div class="k">Connected Peers</div><div class="v" id="kv-peers">0</div>
+        <div class="k">Event Generation</div><div class="v" id="kv-gen">—</div>
+        <div class="k">Idle Hibernate</div><div class="v" id="kv-hib">—</div>
         <div class="k">State</div><div class="v" id="kv-state">—</div>
       </div>
       <pre id="status-json">Loading /health ...</pre>
@@ -55,7 +58,7 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       <h2>Encrypted CLI &amp; Mobile Connect</h2>
       <p class="meta">All control RPCs require authenticated <code>arah-e2ee-v2</code> (X25519 + HKDF-SHA256 + AES-256-GCM directional replay-proof frames):</p>
       <pre id="cli-cmd">arah-agent connect --url ws://&lt;host&gt;:&lt;port&gt;/ws --token &lt;PAIRING_TOKEN&gt; --method doctor</pre>
-      <p class="meta">Supported authenticated RPC methods: <code>status</code>, <code>doctor</code>, <code>inspect</code>, <code>list_tools</code>, <code>call_tool</code>, <code>vfs_read</code>, <code>list_sessions</code>, <code>list_subagents</code>, <code>list_tasks</code>, <code>create_task</code>, <code>open_gate</code>, <code>decide_gate</code>, <code>tape_verify</code>, <code>run_prompt</code>.</p>
+      <p class="meta">Supported authenticated RPC methods: <code>status</code>, <code>doctor</code>, <code>inspect</code>, <code>list_tools</code>, <code>call_tool</code>, <code>vfs_read</code>, <code>list_sessions</code>, <code>list_subagents</code>, <code>list_tasks</code>, <code>create_task</code>, <code>open_gate</code>, <code>decide_gate</code>, <code>expire_gates</code>, <code>poll_events</code>, <code>list_peers</code>, <code>issue_peer_ticket</code>, <code>tape_verify</code>, <code>run_prompt</code>.</p>
     </section>
     <section class="card wide">
       <h2>Remote First-Write-Wins Decision Gates &amp; Fleet</h2>
@@ -68,7 +71,10 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
     document.getElementById('cli-cmd').textContent = 'arah-agent connect --url ' + wsUrl + ' --token <PAIRING_TOKEN> --method doctor';
     document.getElementById('gate-cmd').textContent = 'arah-agent connect --url ' + wsUrl + ' --token <PAIRING_TOKEN> --method decide_gate --params \'{"gate_id":"<GATE_ID>","decision":"approve","decider":"mobile"}\'';
 
+    let inFlight = false;
     async function refreshHealth() {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch('/health', { cache: 'no-store' });
         const data = await res.json();
@@ -76,17 +82,22 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
         document.getElementById('kv-profile').textContent = data.profile || 'core';
         document.getElementById('kv-proto').textContent = data.protocol || 'arah-e2ee-v2';
         document.getElementById('kv-e2ee').textContent = String(Boolean(data.require_e2ee));
+        document.getElementById('kv-peers').textContent = String(data.connected_peers ?? 0);
+        document.getElementById('kv-gen').textContent = String(data.event_generation ?? '—');
+        document.getElementById('kv-hib').textContent = (data.idle_hibernation_minutes ?? 0) + ' min';
         document.getElementById('kv-state').textContent = data.shutting_down ? 'Shutting down (503)' : 'Online';
         document.getElementById('health').textContent = data.shutting_down ? 'Shutting down (503)' : 'Online · ' + (data.profile || 'core');
         document.getElementById('last-sync').textContent = new Date().toLocaleTimeString();
       } catch (e) {
         document.getElementById('health').textContent = 'Unavailable: ' + e;
         document.getElementById('kv-state').textContent = 'Offline';
+      } finally {
+        inFlight = false;
       }
     }
     document.getElementById('refresh-btn').addEventListener('click', refreshHealth);
     refreshHealth();
-    setInterval(refreshHealth, 5000);
+    setInterval(() => { if (!document.hidden) refreshHealth(); }, 5000);
   </script>
 </body>
 </html>

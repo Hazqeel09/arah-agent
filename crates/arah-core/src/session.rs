@@ -135,26 +135,77 @@ impl SessionStore {
         blobs_dir: PathBuf,
         spill_threshold_bytes: usize,
     ) -> Result<Self> {
-        let file = File::open(&path)?;
-        let mut reader = BufReader::new(file);
-        let mut first_line = String::new();
-        reader.read_line(&mut first_line)?;
-        let header: SessionHeader = serde_json::from_str(first_line.trim())?;
+        let raw_bytes = fs::read(&path)?;
+        let mut first_nl = raw_bytes.iter().position(|&b| b == b'\n');
+        if first_nl.is_none() && !raw_bytes.is_empty() {
+            first_nl = Some(raw_bytes.len());
+        }
+        let Some(hdr_end) = first_nl else {
+            return Err(ArahError::Runtime(format!(
+                "session file '{}' is empty",
+                path.display()
+            )));
+        };
+        let hdr_str = std::str::from_utf8(&raw_bytes[..hdr_end])
+            .map_err(|e| ArahError::Runtime(format!("corrupt session header UTF-8: {e}")))?;
+        let header: SessionHeader = serde_json::from_str(hdr_str.trim())?;
 
         let mut entries = Vec::new();
         let mut index = HashMap::new();
         let mut head_id = None;
-        for line_res in reader.lines() {
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut valid_byte_end = (hdr_end + 1).min(raw_bytes.len());
+        let mut tail_is_torn = false;
+
+        let mut pos = valid_byte_end;
+        while pos < raw_bytes.len() {
+            let line_end_rel = raw_bytes[pos..].iter().position(|&b| b == b'\n');
+            let (slice, next_pos, is_final_unterminated) = match line_end_rel {
+                Some(rel) => (&raw_bytes[pos..pos + rel], pos + rel + 1, false),
+                None => (&raw_bytes[pos..], raw_bytes.len(), true),
+            };
+            let is_last_line = next_pos >= raw_bytes.len();
+            match std::str::from_utf8(slice) {
+                Ok(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        valid_byte_end = next_pos;
+                        pos = next_pos;
+                        continue;
+                    }
+                    match serde_json::from_str::<SessionEntry>(trimmed) {
+                        Ok(entry) => {
+                            let idx = entries.len();
+                            head_id = Some(entry.id.clone());
+                            index.insert(entry.id.clone(), idx);
+                            entries.push(entry);
+                            valid_byte_end = next_pos;
+                        }
+                        Err(e) if is_final_unterminated || (is_last_line && e.is_eof()) => {
+                            // SIGKILL torn-tail recovery (inspired by prime-agent/pa-daemon/journal.rs)
+                            tail_is_torn = true;
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(_) if is_final_unterminated || is_last_line => {
+                    tail_is_torn = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(ArahError::Runtime(format!(
+                        "mid-file corrupt UTF-8 in session '{}': {e}",
+                        path.display()
+                    )));
+                }
             }
-            let entry: SessionEntry = serde_json::from_str(trimmed)?;
-            let idx = entries.len();
-            head_id = Some(entry.id.clone());
-            index.insert(entry.id.clone(), idx);
-            entries.push(entry);
+            pos = next_pos;
+        }
+
+        if tail_is_torn {
+            let f = OpenOptions::new().write(true).open(&path)?;
+            f.set_len(valid_byte_end as u64)?;
+            f.sync_all()?;
         }
 
         let mut store = Self {
@@ -168,8 +219,6 @@ impl SessionStore {
             title: header.title,
             created_ms: header.created_ms,
         };
-        // Crash-recovery tail repair: close any dangling assistant tool_calls left open by
-        // an abrupt kill/crash so subsequent API calls never fail with HTTP 400.
         let _ = store.repair_dangling_tool_calls();
         Ok(store)
     }
@@ -232,24 +281,27 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Scans the active branch for an unclosed `assistant(tool_calls)` tail (e.g. after a
-    /// crash or mid-turn branch) and appends deterministic synthetic `role = "tool"` closers
-    /// (`TOOL_OUTCOME_UNKNOWN`) so OpenAI/DeepSeek/Anthropic APIs never reject the session.
+    /// Scans the active branch for any unclosed `assistant(tool_calls)` (even if followed by
+    /// a user/steering message after a crash) and appends deterministic synthetic `role = "tool"`
+    /// closers (`TOOL_OUTCOME_UNKNOWN`) so OpenAI/DeepSeek/Anthropic APIs never reject the session.
     pub fn repair_dangling_tool_calls(&mut self) -> Result<usize> {
         let msgs = self.derive_messages_inner(None, false)?;
+        let mut closed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for m in &msgs {
+            if m.role == "tool"
+                && let Some(cid) = &m.tool_call_id
+            {
+                closed_ids.insert(cid.clone());
+            }
+        }
         let mut pending: Vec<(String, String)> = Vec::new();
         for m in &msgs {
             if m.role == "assistant" && !m.tool_calls.is_empty() {
-                pending.clear();
                 for tc in &m.tool_calls {
-                    pending.push((tc.call_id.clone(), tc.name.clone()));
+                    if !closed_ids.contains(&tc.call_id) {
+                        pending.push((tc.call_id.clone(), tc.name.clone()));
+                    }
                 }
-            } else if m.role == "tool" {
-                if let Some(cid) = &m.tool_call_id {
-                    pending.retain(|(id, _)| id != cid);
-                }
-            } else if m.role == "user" {
-                pending.clear();
             }
         }
         let mut repaired = 0;
@@ -278,7 +330,8 @@ impl SessionStore {
         Ok(repaired)
     }
 
-    /// Reads a content-addressed spilled session blob by 64-hex SHA-256 digest.
+    /// Reads a content-addressed spilled session blob by 64-hex SHA-256 digest and verifies
+    /// its cryptographic SHA-256 integrity on every read!
     pub fn read_blob(&self, sha256: &str) -> Result<String> {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ArahError::Security(format!(
@@ -291,16 +344,34 @@ impl SessionStore {
                 "session blob '{sha256}' not found"
             )));
         }
-        Ok(fs::read_to_string(path)?)
+        let raw = fs::read(&path)?;
+        let actual = sha256_hex(&raw);
+        if actual != sha256 {
+            return Err(ArahError::Security(format!(
+                "session blob integrity mismatch for '{sha256}': actual sha256 {actual}"
+            )));
+        }
+        String::from_utf8(raw)
+            .map_err(|e| ArahError::Runtime(format!("session blob '{sha256}' invalid UTF-8: {e}")))
     }
 
-    /// Updates the session title in O(1) by overwriting ONLY the fixed 256-byte header slot.
+    /// Updates the session title in O(1) by overwriting ONLY the fixed 256-byte header slot,
+    /// after verifying line 1 is genuinely 256 bytes so line 2 can never be corrupted.
     pub fn set_title_o1(&mut self, new_title: &str) -> Result<()> {
-        let slot = encode_header_slot(&self.session_id, new_title, self.created_ms)?;
         let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let mut first_slot = [0u8; HEADER_SLOT_BYTES];
+        use std::io::Read;
+        file.read_exact(&mut first_slot)?;
+        if first_slot[HEADER_SLOT_BYTES - 1] != b'\n' {
+            return Err(ArahError::Runtime(format!(
+                "session '{}' header slot is not {HEADER_SLOT_BYTES}-byte aligned",
+                self.session_id
+            )));
+        }
+        let slot = encode_header_slot(&self.session_id, new_title, self.created_ms)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&slot)?;
-        file.flush()?;
+        file.sync_data()?;
         let parsed: SessionHeader = serde_json::from_slice(&slot)?;
         self.title = parsed.title;
         Ok(())
@@ -321,8 +392,23 @@ impl SessionStore {
             let sha = sha256_hex(raw_content.as_bytes());
             fs::create_dir_all(&self.blobs_dir)?;
             let blob_path = self.blobs_dir.join(format!("{sha}.blob"));
-            if !blob_path.exists() {
-                fs::write(&blob_path, raw_content.as_bytes())?;
+            let valid_existing =
+                blob_path.is_file() && fs::read(&blob_path).is_ok_and(|b| sha256_hex(&b) == sha);
+            if !valid_existing {
+                let tmp_path = self
+                    .blobs_dir
+                    .join(format!(".{sha}.{}.tmp", Uuid::new_v4().simple()));
+                let mut bf = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&tmp_path)?;
+                bf.write_all(raw_content.as_bytes())?;
+                bf.sync_all()?;
+                drop(bf);
+                if let Err(e) = fs::rename(&tmp_path, &blob_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e.into());
+                }
             }
             let head_preview: String = raw_content.chars().take(1200).collect();
             let char_count = raw_content.chars().count();
@@ -366,7 +452,7 @@ impl SessionStore {
         line.push('\n');
         let mut f = OpenOptions::new().append(true).open(&self.path)?;
         f.write_all(line.as_bytes())?;
-        f.flush()?;
+        f.sync_data()?;
 
         let idx = self.entries.len();
         self.index.insert(entry.id.clone(), idx);
@@ -375,11 +461,11 @@ impl SessionStore {
         Ok(entry)
     }
 
-    /// Reads the original full content of an entry, transparently re-hydrating spilled blobs.
+    /// Reads the original full content of an entry, transparently re-hydrating and SHA-256
+    /// verifying any spilled blob.
     pub fn resolve_content(&self, entry: &SessionEntry) -> Result<String> {
         if let Some(sha) = &entry.blob_ref {
-            let path = self.blobs_dir.join(format!("{sha}.blob"));
-            return Ok(fs::read_to_string(path)?);
+            return self.read_blob(sha);
         }
         Ok(entry.content.clone())
     }

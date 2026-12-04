@@ -543,11 +543,7 @@ _rendered = _guard.render(_tpl, declared_claims=[_cid])
                 Arc::new(move |args| {
                     let ws = ws.clone();
                     Box::pin(async move {
-                        let root = args
-                            .get("root")
-                            .and_then(Value::as_str)
-                            .map(PathBuf::from)
-                            .unwrap_or(ws);
+                        let root = resolve_audit_root(&ws, args.get("root").and_then(Value::as_str))?;
                         let findings = scan_donor_vendoring(&root)?;
                         Ok(json!({
                             "passed": findings.is_empty(),
@@ -971,7 +967,10 @@ _res.to_json() if hasattr(_res, "to_json") else {{
                     Box::pin(async move {
                         if !is_consulted
                             && tool != "arah_director_rank"
-                            && matches!(tool.as_str(), "python_repl" | "shell_run" | "hashline_edit")
+                            && matches!(
+                                tool.as_str(),
+                                "python_repl" | "shell_run" | "hashline_edit" | "write_file"
+                            )
                             && hit
                         {
                             return Ok(GuardVerdict::Block(
@@ -984,20 +983,86 @@ _res.to_json() if hasattr(_res, "to_json") else {{
             )?;
         }
 
-        // arah:// VFS scheme
+        // Monotonic Guard: ban donor vendoring / strict=False bypasses when configured
+        if config.security.ban_donor_vendoring {
+            let vendor_re = Regex::new(
+                r"(?i)(\bfoldengine\b|\bboltz_runtime\b|load_state_dict\([^)]*strict\s*=\s*False)",
+            )
+            .expect("valid regex");
+            pipe.add_monotonic_guard(
+                "arah.ban_donor_vendoring",
+                Arc::new(move |req| {
+                    let tool = req.name.clone();
+                    let args_str = req.arguments.to_string();
+                    let hit = vendor_re.is_match(&args_str);
+                    Box::pin(async move {
+                        if matches!(tool.as_str(), "python_repl" | "hashline_edit" | "write_file")
+                            && hit
+                        {
+                            return Ok(GuardVerdict::Block(
+                                "Arah anti-gaming guard: donor renaming (`foldengine`/`boltz_runtime`) and `load_state_dict(..., strict=False)` are forbidden.".into(),
+                            ));
+                        }
+                        Ok(GuardVerdict::Allow)
+                    })
+                }),
+            )?;
+        }
+
+        // Monotonic Guard: enforce strict training-free authoring when configured
+        if config.arah.strict_training_free {
+            let train_re =
+                Regex::new(r"(\.backward\s*\(|optimizer\.step\s*\(|torch\.optim\.|Trainer\s*\()")
+                    .expect("valid regex");
+            pipe.add_monotonic_guard(
+                "arah.strict_training_free",
+                Arc::new(move |req| {
+                    let tool = req.name.clone();
+                    let args_str = req.arguments.to_string();
+                    let hit = train_re.is_match(&args_str);
+                    Box::pin(async move {
+                        if matches!(tool.as_str(), "python_repl" | "hashline_edit" | "write_file")
+                            && hit
+                        {
+                            return Ok(GuardVerdict::Block(
+                                "Arah policy (arah.strict_training_free=true): gradient training loops (.backward()/optimizer.step()/Trainer) are blocked in training-free mode.".into(),
+                            ));
+                        }
+                        Ok(GuardVerdict::Allow)
+                    })
+                }),
+            )?;
+        }
+
+        // arah:// VFS scheme (`journal`, `status`, `bundles`, `bundle/<id>`)
         {
             let jpath = journal_path.clone();
+            let bundles_dir = svc.workspace.join(".arah-agent").join("proof_bundles");
             let py_disp = arah_py.display().to_string();
             svc.vfs.register_scheme(
                 "arah",
                 Arc::new(move |uri| {
                     let jpath = jpath.clone();
+                    let bundles_dir = bundles_dir.clone();
                     let py_disp = py_disp.clone();
                     Box::pin(async move {
                         let sub = uri
                             .strip_prefix("arah://")
                             .unwrap_or(&uri)
                             .trim_matches('/');
+                        if let Some(bid) = sub.strip_prefix("bundle/") {
+                            if bid.is_empty()
+                                || !bid
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                            {
+                                return Err(ArahError::Security(format!(
+                                    "invalid proof bundle id '{bid}'"
+                                )));
+                            }
+                            let p = bundles_dir.join(format!("{bid}.json"));
+                            return Ok(fs::read_to_string(&p)?);
+                        }
                         match sub {
                             "journal" => {
                                 if jpath.exists() {
@@ -1006,12 +1071,31 @@ _res.to_json() if hasattr(_res, "to_json") else {{
                                     Ok(String::new())
                                 }
                             }
+                            "bundles" => {
+                                let mut ids = Vec::new();
+                                if let Ok(rd) = fs::read_dir(&bundles_dir) {
+                                    for ent in rd.flatten() {
+                                        if let Some(stem) = ent
+                                            .path()
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            && ent.path().extension().and_then(|s| s.to_str())
+                                                == Some("json")
+                                        {
+                                            ids.push(stem.to_string());
+                                        }
+                                    }
+                                }
+                                ids.sort();
+                                Ok(serde_json::to_string_pretty(&ids)?)
+                            }
                             "status" | "" => Ok(serde_json::to_string_pretty(&json!({
                                 "python": py_disp,
                                 "journal_path": jpath.display().to_string(),
+                                "bundles_dir": bundles_dir.display().to_string(),
                             }))?),
                             other => Err(ArahError::Runtime(format!(
-                                "unknown arah:// resource '{other}' (expected journal or status)"
+                                "unknown arah:// resource '{other}' (expected journal, bundles, bundle/<id>, or status)"
                             ))),
                         }
                     })
@@ -1110,11 +1194,52 @@ pub fn scan_donor_vendoring(root: &Path) -> Result<Vec<Value>> {
     Ok(findings)
 }
 
+pub(crate) fn resolve_audit_root(workspace: &Path, raw: Option<&str>) -> Result<PathBuf> {
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let Some(r) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(ws_canon);
+    };
+    let cand = {
+        let p = Path::new(r);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws_canon.join(p)
+        }
+    };
+    let canon = fs::canonicalize(&cand)
+        .map_err(|e| ArahError::Runtime(format!("audit root '{r}' unreadable: {e}")))?;
+    if !canon.starts_with(&ws_canon) {
+        return Err(ArahError::Security(format!(
+            "audit root escape denied: '{r}' resolves outside workspace '{}'",
+            ws_canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
 pub(crate) fn walk_py_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+    let mut visited = 0usize;
+    walk_py_files_bounded(dir, 0, &mut visited, cb);
+}
+
+fn walk_py_files_bounded(dir: &Path, depth: usize, visited: &mut usize, cb: &mut dyn FnMut(&Path)) {
+    if depth > 32 || *visited >= 50_000 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if *visited >= 50_000 {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if matches!(
@@ -1123,9 +1248,10 @@ pub(crate) fn walk_py_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
         ) {
             continue;
         }
-        if path.is_dir() {
-            walk_py_files(&path, cb);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("py") {
+        if ft.is_dir() {
+            walk_py_files_bounded(&path, depth + 1, visited, cb);
+        } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("py") {
+            *visited += 1;
             cb(&path);
         }
     }

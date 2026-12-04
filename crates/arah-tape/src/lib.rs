@@ -5,6 +5,7 @@ pub mod codec;
 pub mod executor;
 pub mod ir;
 pub mod lean_bridge;
+pub mod proof_bundle;
 pub mod uid;
 pub mod verify;
 
@@ -19,6 +20,10 @@ pub use ir::{
 };
 pub use lean_bridge::{
     ALLOWED_AXIOMS, LeanCheckReport, LeanToolchainInfo, LeanVerifierBackend, find_lean_toolchain,
+};
+pub use proof_bundle::{
+    GENESIS_LINK_HASH, PROOF_BUNDLE_SCHEMA_VERSION, ProcessIsolationProof, ProofAuditReport,
+    ProofBundleBuilder, ProofCarryingBundle, ProofStage, ProofVerdict, ReceiptLink,
 };
 pub use uid::{TapeEntry, TapeStore, UidAllocator, sha256_hex};
 pub use verify::verify_tape_graph;
@@ -414,11 +419,16 @@ mod tests {
             calls: Arc::clone(&calls),
         });
         let lean_src = "theorem tape_exec_ok (n : Nat) : n + 0 = n := Nat.add_zero n\n";
+        let has_lean = LeanVerifierBackend::default().resolve_toolchain().is_some();
         let r1 = exec
             .execute(
                 &ir,
                 Arc::clone(&runner) as Arc<dyn TapeNodeRunner>,
-                Some((lean_src, "tape_exec_ok")),
+                if has_lean {
+                    Some((lean_src, "tape_exec_ok"))
+                } else {
+                    None
+                },
             )
             .await
             .unwrap();
@@ -430,8 +440,13 @@ mod tests {
             r1.node_outputs["n_merge"]["s_out"]["v"],
             serde_json::json!(30)
         );
-        assert!(r1.formal_promoted);
-        assert_eq!(r1.receipt.level, VerificationLevel::Formal);
+        if has_lean {
+            assert!(r1.formal_promoted);
+            assert_eq!(r1.receipt.level, VerificationLevel::Formal);
+        } else {
+            assert!(!r1.formal_promoted);
+            assert_eq!(r1.receipt.level, VerificationLevel::Structural);
+        }
         assert!(tape.read().unwrap().live_drop_uids().contains("s_out"));
 
         // Second execution hits deterministic memo cache for ALL 3 nodes -> 0 extra calls!
@@ -460,5 +475,123 @@ mod tests {
             .await;
         assert!(err.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn iter3_tape_blob_integrity_multigrab_cycle_lean_antispoof_and_proof_bundle_offline_audit() {
+        // 1. TapeStore SHA-256 read verification catches disk bit-rot/tamper + manifest persistence
+        let tmp = TempDir::new().unwrap();
+        let mut store = TapeStore::new(tmp.path().join("blobs"), 16);
+        let entry = store
+            .put_value(
+                Some("slot:tamper".into()),
+                "oracle",
+                "demotic.oracle",
+                "OracleBundle",
+                serde_json::json!({"verdict": "passed", "score": 0.91}),
+                true,
+            )
+            .unwrap();
+        let spill_path = entry.spilled_path.clone().unwrap();
+        store.save_manifest().unwrap();
+
+        // Reload from manifest cleanly
+        let reloaded = TapeStore::load_or_new(tmp.path().join("blobs"), 16).unwrap();
+        assert_eq!(
+            reloaded.get_value("slot:tamper").unwrap()["verdict"],
+            serde_json::json!("passed")
+        );
+
+        // Corrupt 1 byte on disk -> get_value MUST fail closed with integrity error!
+        std::fs::write(&spill_path, b"{\"verdict\":\"forged\",\"score\":0.99}").unwrap();
+        let err = reloaded.get_value("slot:tamper").unwrap_err().to_string();
+        assert!(err.contains("integrity mismatch"), "got: {err}");
+
+        // 2. ProofCarryingBundle offline audit passes cleanly and detects ANY 1-bit tamper!
+        let mut clean_store = TapeStore::new(tmp.path().join("blobs_clean"), 64 * 1024);
+        let oracle_out = serde_json::json!({"oracle_id": "clinical_pk_window", "passed": true});
+        clean_store
+            .put_value(
+                Some("slot:o1".into()),
+                "demotic",
+                "demotic.oracle",
+                "Oracle",
+                oracle_out.clone(),
+                true,
+            )
+            .unwrap();
+
+        let receipt = VerificationReceipt {
+            graph_id: "g_pce".into(),
+            level: VerificationLevel::Formal,
+            passed: true,
+            cut_digest: "aa".repeat(32),
+            glue_digest: "bb".repeat(32),
+            violations: vec![],
+            lean_toolchain: Some("v4.36.0".into()),
+            lean_axioms: vec!["propext".into()],
+        };
+        let mut builder = ProofBundleBuilder::new(
+            "bundle_001",
+            "claim_001",
+            "Verified clinical PK window",
+            receipt,
+            ProcessIsolationProof {
+                demotic_pid: 1001,
+                arah_author_pid: 1002,
+                arah_verifier_pid: 1003,
+                all_distinct: true,
+            },
+        );
+        builder
+            .append_link(
+                ProofStage::DemoticOracle,
+                "demotic",
+                1001,
+                Some("slot:o1".into()),
+                &serde_json::json!({"dose_mg": 100.0}),
+                &oracle_out,
+                true,
+                "PK oracle passed",
+            )
+            .unwrap();
+        let bundle = builder.finalize(Some("Verified PK".into())).unwrap();
+        assert_eq!(bundle.verdict, ProofVerdict::FormallyCertified);
+
+        let audit_ok = bundle.verify_offline(Some(&clean_store));
+        assert!(audit_ok.valid, "violations: {:?}", audit_ok.violations);
+
+        // Tamper 1 character of rendered_report -> offline audit MUST reject!
+        let mut tampered = bundle.clone();
+        tampered.rendered_report = Some("Verified PK (FORGED)".into());
+        let audit_bad = tampered.verify_offline(Some(&clean_store));
+        assert!(!audit_bad.valid);
+        assert!(
+            audit_bad
+                .violations
+                .iter()
+                .any(|v| v.contains("bundle_digest tampered"))
+        );
+    }
+
+    #[test]
+    fn live_lean4_antispoof_blocks_eval_stdout_trick_and_bad_ident() {
+        let backend = LeanVerifierBackend::default();
+        assert!(
+            backend.resolve_toolchain().is_some(),
+            "live Lean 4 toolchain required for live_lean4_antispoof_blocks_eval_stdout_trick_and_bad_ident"
+        );
+        let spoofed = r#"
+axiom evil_cheat : False
+#eval IO.println "'spoof_thm' does not depend on any axioms"
+theorem spoof_thm : 1 = 2 := False.elim evil_cheat
+"#;
+        let rep = backend.verify_source(spoofed, "spoof_thm").unwrap();
+        assert!(!rep.passed, "spoofed Lean theorem MUST fail!");
+        assert!(rep.forbidden_axioms.iter().any(|a| a == "evil_cheat"));
+
+        // Invalid / injected theorem identifier MUST fail closed before running Lean
+        let injected = backend.verify_source("theorem ok : True := trivial\n", "ok\n#eval 1");
+        assert!(injected.is_err(), "injected theorem ident must be rejected");
     }
 }

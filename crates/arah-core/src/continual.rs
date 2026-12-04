@@ -63,19 +63,58 @@ impl ContinualHarness {
         let mut revisions = Vec::new();
 
         if history_path.exists() {
-            let content = fs::read_to_string(&history_path)?;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let raw_bytes = fs::read(&history_path)?;
+            let mut valid_byte_end = 0usize;
+            let mut tail_is_torn = false;
+            let mut pos = 0usize;
+            while pos < raw_bytes.len() {
+                let nl_rel = raw_bytes[pos..].iter().position(|&b| b == b'\n');
+                let (slice, next_pos, is_unterminated) = match nl_rel {
+                    Some(rel) => (&raw_bytes[pos..pos + rel], pos + rel + 1, false),
+                    None => (&raw_bytes[pos..], raw_bytes.len(), true),
+                };
+                let is_last = next_pos >= raw_bytes.len();
+                match std::str::from_utf8(slice) {
+                    Ok(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            valid_byte_end = next_pos;
+                            pos = next_pos;
+                            continue;
+                        }
+                        match serde_json::from_str::<HarnessRevision>(trimmed) {
+                            Ok(rev) => {
+                                if let Some(val) = &rev.after {
+                                    entries.insert(rev.key.clone(), val.clone());
+                                } else {
+                                    entries.remove(&rev.key);
+                                }
+                                revisions.push(rev);
+                                valid_byte_end = next_pos;
+                            }
+                            Err(e) if is_unterminated || (is_last && e.is_eof()) => {
+                                tail_is_torn = true;
+                                break;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Err(_) if is_unterminated || is_last => {
+                        tail_is_torn = true;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(ArahError::Runtime(format!(
+                            "corrupt continual history UTF-8: {e}"
+                        )));
+                    }
                 }
-                let rev: HarnessRevision = serde_json::from_str(trimmed)?;
-                if let Some(val) = &rev.after {
-                    entries.insert(rev.key.clone(), val.clone());
-                } else {
-                    entries.remove(&rev.key);
-                }
-                revisions.push(rev);
+                pos = next_pos;
+            }
+            if tail_is_torn {
+                let f = OpenOptions::new().write(true).open(&history_path)?;
+                f.set_len(valid_byte_end as u64)?;
+                f.sync_all()?;
             }
         }
 
@@ -210,7 +249,7 @@ impl ContinualHarness {
         let mut line = serde_json::to_string(rev)?;
         line.push('\n');
         f.write_all(line.as_bytes())?;
-        f.flush()?;
+        f.sync_data()?;
         Ok(())
     }
 

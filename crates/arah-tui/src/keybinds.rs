@@ -73,7 +73,7 @@ impl KeybindRouter {
         r.bind(&format!("{l}>t"), "show_tape_graph");
         r.bind(&format!("{l}>r"), "show_remote_status");
         r.bind(&format!("{l}>c"), "performable:compact_context");
-        r.bind(&format!("{l}>R"), "reload_config");
+        r.bind(&format!("{l}>shift+r"), "reload_config");
         r.bind(&format!("{l}>q"), "quit");
         r.bind("ctrl+c", "unconsumed:interrupt_or_cancel");
         r

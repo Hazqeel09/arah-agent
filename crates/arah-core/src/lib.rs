@@ -23,12 +23,12 @@ pub use pipeline::{
 };
 pub use providers::{
     AbortSignal, AnthropicProvider, LlmProvider, MockProvider, ModelResponse,
-    OpenAICompatibleProvider, SseDecoder, StreamEvent, StreamSink, TokenUsage, build_provider,
-    is_context_overflow_error, load_saved_credentials_map, parse_tool_arguments_recoverably,
-    resolve_api_key,
+    OpenAICompatibleProvider, SseDecoder, SseEvent, StreamEvent, StreamSink, TokenUsage,
+    build_provider, is_context_overflow_error, load_saved_credentials_map,
+    parse_tool_arguments_recoverably, resolve_api_key,
 };
 pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};
-pub use subagent::{SubagentState, SubagentSummary, SubagentSupervisor};
+pub use subagent::{SubagentState, SubagentSummary, SubagentSupervisor, current_subagent_depth};
 pub use ttsr::{TtsrEngine, TtsrMatch, TtsrRuleSpec, TtsrSeverity};
 pub use vfs::{InternalVFS, SchemeHandler};
 

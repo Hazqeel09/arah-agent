@@ -10,7 +10,7 @@ use arah_kernel::BoxFuture;
 use arah_tape::TapeStore;
 use arah_types::{ArahError, Result};
 
-use crate::edit::reject_special_file;
+use crate::edit::{enforce_max_file_size, reject_special_file};
 use crate::session::SessionStore;
 
 pub type SchemeHandler = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String>> + Send + Sync>;
@@ -123,6 +123,7 @@ impl InternalVFS {
             )));
         }
         reject_special_file(&canon)?;
+        enforce_max_file_size(&canon)?;
         Ok(fs::read_to_string(&canon)?)
     }
 

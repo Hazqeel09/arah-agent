@@ -203,6 +203,17 @@ pub fn verify_tape_graph(ir: &TapeGraphIR) -> VerificationReceipt {
             targets.insert(grab.consumer_node.clone());
         }
     }
+    for mg in &ir.multi_grabs {
+        if let Some(slot) = slot_map.get(&mg.slot_id)
+            && let Some(targets) = adj.get_mut(&slot.producer_node)
+        {
+            for consumer in &mg.consumers {
+                if node_map.contains_key(consumer) {
+                    targets.insert(consumer.clone());
+                }
+            }
+        }
+    }
 
     // 6. Tarjan SCC -> PhasesShareDirection on coupled components
     let sccs = tarjan_scc(&adj);

@@ -41,12 +41,18 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run all workspace library tests (including live Lean 4, E2EE v2, SQLite DAG, WorkerKernel)
         run: cargo test --workspace --lib
-      - name: Run bare & custom plugin E2E tests (including all 5 compiled CLI binaries)
+      - name: Run bare, provider, adversarial & custom plugin E2E tests (including all 5 compiled CLI binaries)
         run: |
           set -euo pipefail
           cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
           cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
           cargo test --package arah-cli --test e2e_all_personas live_openai_compatible_http_multi_turn_tool_calling_wire_conformance
+          cargo test --package arah-cli --test e2e_all_personas iter1_anthropic_native_http_caching_tool_use_and_429_retry_backoff
+          cargo test --package arah-cli --test e2e_all_personas iter1_live_eventbus_waterfall_e2ee_gate_race_doctor_completions_and_resume
+          cargo test --package arah-cli --test e2e_all_personas iter2_live_sse_streaming_reasoning_content_3_breakpoint_anthropic_and_413_overflow_recovery
+          cargo test --package arah-cli --test e2e_all_personas iter2_native_workspace_tools_ghostty_cli_and_gate_ttl_expiry
+          cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_anthropic_sse_utf8_split_stream_drop_and_instream_error
+          cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_crash_recovery_sandbox_env_scrub_symlink_loops_and_guards
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -76,9 +82,15 @@ jobs:
       - name: Run core cross-platform tests (excluding Lean 4 live host binary)
         run: |
           set -euo pipefail
-          cargo test --workspace --lib -- --skip live_lean4_verifier_promotes_clean_theorem_and_rejects_sorry
+          cargo test --workspace --lib -- --skip live_lean4_
           cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
           cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
           cargo test --package arah-cli --test e2e_all_personas live_openai_compatible_http_multi_turn_tool_calling_wire_conformance
+          cargo test --package arah-cli --test e2e_all_personas iter1_anthropic_native_http_caching_tool_use_and_429_retry_backoff
+          cargo test --package arah-cli --test e2e_all_personas iter1_live_eventbus_waterfall_e2ee_gate_race_doctor_completions_and_resume
+          cargo test --package arah-cli --test e2e_all_personas iter2_live_sse_streaming_reasoning_content_3_breakpoint_anthropic_and_413_overflow_recovery
+          cargo test --package arah-cli --test e2e_all_personas iter2_native_workspace_tools_ghostty_cli_and_gate_ttl_expiry
+          cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_anthropic_sse_utf8_split_stream_drop_and_instream_error
+          cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_crash_recovery_sandbox_env_scrub_symlink_loops_and_guards
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh

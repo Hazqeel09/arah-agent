@@ -14,7 +14,7 @@ use serde_json::json;
 use arah_config::{LoadOptions, explain_config, load_config, show_config};
 use arah_kernel::{PluginLanguage, scaffold_plugin};
 use arah_remote::RemoteClient;
-use arah_tape::{OrderedValue, TapeGraphIR, TermDocument, verify_tape_graph};
+use arah_tape::{OrderedValue, ProofCarryingBundle, TapeGraphIR, TermDocument, verify_tape_graph};
 use arah_tui::{KNOWN_ACTIONS, KeybindRouter, NonBlockingRenderer, ResolvedTheme};
 
 pub use app::ArahAgentApp;
@@ -142,6 +142,8 @@ pub enum TapeCommands {
     },
     /// Compress a JSON document into an arah-tape-term-v1 Ordered-JSON TermDocument.
     ExportTerm { path: PathBuf },
+    /// Cryptographically verify an arah-pce-v1 ProofCarryingBundle offline (100% pure Rust).
+    VerifyBundle { path: PathBuf },
 }
 
 /// Entrypoint invoked by all 5 native binaries (`arah-agent`, `arah-agent-bare`,
@@ -379,6 +381,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             );
             tokio::signal::ctrl_c().await?;
             daemon.stop().await;
+            app.shutdown().await?;
         }
         Commands::Connect {
             url,
@@ -463,6 +466,15 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 let mut doc = TermDocument::new(val);
                 doc.compress_shared_subterms();
                 println!("{}", doc.to_ordered_json());
+            }
+            TapeCommands::VerifyBundle { path } => {
+                let raw = std::fs::read_to_string(&path)?;
+                let bundle: ProofCarryingBundle = serde_json::from_str(&raw)?;
+                let report = bundle.verify_offline(None);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.valid {
+                    std::process::exit(2);
+                }
             }
         },
         Commands::TuiDemo => {

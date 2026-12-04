@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
@@ -177,10 +177,16 @@ impl DaemonState {
             .publish("peer.disconnected", json!({"session_id": session_id}));
     }
 
+    fn prune_tokens(map: &mut HashMap<String, TokenRecord>) {
+        let now = Instant::now();
+        map.retain(|_, rec| !rec.revoked && !(rec.single_use && rec.used) && now <= rec.expires_at);
+    }
+
     pub async fn issue_pairing_token(&self, ttl_s: Option<u64>) -> String {
         let tok = format!("pair_{}", Uuid::new_v4().simple());
         let ttl = ttl_s.unwrap_or(self.config.pairing_token_ttl_s.max(5));
         let mut map = self.tokens.lock().await;
+        Self::prune_tokens(&mut map);
         map.insert(
             tok.clone(),
             TokenRecord {
@@ -197,6 +203,17 @@ impl DaemonState {
         let tok = format!("ticket_{}", Uuid::new_v4().simple());
         let ttl = ttl_s.unwrap_or(self.config.peer_ticket_ttl_s.max(2));
         let mut map = self.tokens.lock().await;
+        Self::prune_tokens(&mut map);
+        if map.len() >= 1024 {
+            // Evict oldest expiring ticket under spam load
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, r)| r.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            }
+        }
         map.insert(
             tok.clone(),
             TokenRecord {
@@ -339,7 +356,18 @@ async fn handle_index(
     if !state.config.enable_web_ui {
         return StatusCode::NOT_FOUND.into_response();
     }
-    Html(WEB_CONSOLE_HTML).into_response()
+    (
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        Html(WEB_CONSOLE_HTML),
+    )
+        .into_response()
 }
 
 async fn handle_health(
@@ -378,15 +406,18 @@ async fn handle_ws_upgrade(
     if let Err(code) = check_admission(&state, remote) {
         return code.into_response();
     }
-    ws.on_upgrade(move |socket| serve_ws_session(socket, state, remote))
+    ws.max_message_size(2 * 1024 * 1024)
+        .max_frame_size(1024 * 1024)
+        .on_upgrade(move |socket| serve_ws_session(socket, state, remote))
 }
 
 async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: SocketAddr) {
     let (mut sender, mut receiver) = socket.split();
 
-    // First frame MUST be ClientHello when require_e2ee = true!
-    let Some(Ok(first_msg)) = receiver.next().await else {
-        return;
+    // First frame MUST be ClientHello within 10s (blocks slowloris idle sockets)!
+    let first_msg = match tokio::time::timeout(Duration::from_secs(10), receiver.next()).await {
+        Ok(Some(Ok(m))) => m,
+        _ => return,
     };
     let Message::Text(first_text) = first_msg else {
         let _ = sender

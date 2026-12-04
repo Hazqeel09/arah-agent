@@ -11,13 +11,53 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use arah_tape::sha256_hex;
 use arah_types::{ArahError, Result};
+
+/// Maximum single NDJSON frame read from a Python worker (16 MiB) preventing host OOM.
+pub const MAX_WORKER_FRAME_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Scrubs sensitive host API keys, tokens, and cloud secrets from child process environments
+/// so Python workers and shell tools cannot exfiltrate host LLM/cloud credentials.
+pub fn scrub_sensitive_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        let up = k.to_ascii_uppercase();
+        let is_sensitive = up.ends_with("_API_KEY")
+            || up.ends_with("_SECRET")
+            || up.contains("_SECRET_")
+            || up.ends_with("_TOKEN")
+            || up.contains("PASSWORD")
+            || up.starts_with("ANTHROPIC_")
+            || up.starts_with("OPENAI_")
+            || up.starts_with("DEEPSEEK_")
+            || up.starts_with("OPENROUTER_")
+            || up.starts_with("GEMINI_")
+            || up.starts_with("RUNPOD_")
+            || up.starts_with("AWS_")
+            || up.starts_with("GH_")
+            || up.starts_with("GITHUB_");
+        if is_sensitive {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+async fn read_bounded_line(reader: &mut BufReader<ChildStdout>, cap: u64) -> Result<String> {
+    let mut buf = Vec::new();
+    let n = reader.take(cap + 1).read_until(b'\n', &mut buf).await?;
+    if n as u64 > cap {
+        return Err(ArahError::Security(format!(
+            "worker response exceeded {cap}-byte frame cap"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ArahError::Runtime(format!("worker emitted non-UTF-8 protocol frame: {e}")))
+}
 
 /// Hardened NDJSON v3 stdio worker script compiled directly into the Rust binary.
 pub const BUNDLED_WORKER_PY: &str = include_str!("../../../runtime/worker.py");
@@ -123,6 +163,7 @@ impl WorkerKernel {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        scrub_sensitive_env(&mut cmd);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -227,16 +268,18 @@ impl WorkerKernel {
             live.stdin.write_all(encoded.as_bytes()).await?;
             live.stdin.flush().await?;
 
-            let mut line = String::new();
-            let read_n = tokio::time::timeout(timeout_dur, live.stdout.read_line(&mut line))
-                .await
-                .map_err(|_| {
-                    ArahError::Runtime(format!(
-                        "worker '{}' request timed out after {timeout_s}s",
-                        self.name
-                    ))
-                })??;
-            if read_n == 0 {
+            let line = tokio::time::timeout(
+                timeout_dur,
+                read_bounded_line(&mut live.stdout, MAX_WORKER_FRAME_BYTES),
+            )
+            .await
+            .map_err(|_| {
+                ArahError::Runtime(format!(
+                    "worker '{}' request timed out after {timeout_s}s",
+                    self.name
+                ))
+            })??;
+            if line.is_empty() {
                 return Err(ArahError::Runtime(format!(
                     "worker '{}' crashed (EOF on protocol pipe)",
                     self.name
@@ -368,13 +411,34 @@ impl WorkerKernel {
 fn materialize_bundled_worker() -> Result<PathBuf> {
     let hash = sha256_hex(BUNDLED_WORKER_PY.as_bytes());
     let short = &hash[..12];
-    let dir = std::env::temp_dir().join("arah-agent-workers");
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("arah-agent-workers"))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h)
+                    .join(".cache")
+                    .join("arah-agent")
+                    .join("workers")
+            })
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("arah-agent-workers"));
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     let target = dir.join(format!("worker_{short}.py"));
-    if !target.exists() {
+    let valid_existing =
+        target.is_file() && fs::read(&target).is_ok_and(|bytes| sha256_hex(&bytes) == hash);
+    if !valid_existing {
         let tmp = dir.join(format!(".worker_{short}_{}.tmp", Uuid::new_v4().simple()));
         fs::write(&tmp, BUNDLED_WORKER_PY.as_bytes())?;
-        // Best-effort atomic publish (another process may race and succeed simultaneously)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
         if fs::rename(&tmp, &target).is_err() {
             let _ = fs::remove_file(&tmp);
         }

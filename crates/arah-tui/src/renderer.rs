@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::theme::{ResolvedTheme, osc9_4_progress};
+use crate::theme::{ResolvedTheme, osc9_4_progress, sanitize_osc_param};
 
 pub const DEC_2026_BEGIN: &str = "\x1b[?2026h";
 pub const DEC_2026_END: &str = "\x1b[?2026l";
@@ -204,6 +204,14 @@ impl NonBlockingRenderer {
         self.frame_seq
     }
 
+    /// Renders a DEC 2026 frame only when dirty AND `fps_cap` budget permits.
+    pub fn render_if_due(&mut self) -> Option<String> {
+        if !self.frame_budget_ready() {
+            return None;
+        }
+        self.render_if_dirty()
+    }
+
     /// Phase 2: Renders a deterministic DEC 2026 synchronized frame only if dirty.
     /// Returns `None` when clean (zero redundant repaints!).
     pub fn render_if_dirty(&mut self) -> Option<String> {
@@ -214,13 +222,21 @@ impl NonBlockingRenderer {
         body.push_str(DEC_2026_BEGIN);
         if let Some((st, pct)) = self.progress {
             body.push_str(&osc9_4_progress(st, pct));
+            if st == 0 {
+                // Emit progress-clear ONCE instead of repeating on every future frame
+                self.progress = None;
+            }
         }
-        let header = format!("=== {} | {} ===", self.title, self.status_line);
+        let header = format!(
+            "=== {} | {} ===",
+            sanitize_osc_param(&self.title),
+            sanitize_osc_param(&self.status_line)
+        );
         body.push_str(&self.theme.paint(&self.theme.accent_sgr, &header));
         body.push('\n');
         if self.inline_scrollback {
             for line in &self.committed_lines {
-                body.push_str(line);
+                body.push_str(&sanitize_osc_param(line));
                 body.push('\n');
             }
         }
@@ -230,13 +246,17 @@ impl NonBlockingRenderer {
                 SlotState::Settled => "SETTLED",
                 SlotState::Committed => "COMMITTED",
             };
-            body.push_str(&format!("  [{badge}:{}] {}\n", slot.label, slot.content));
+            body.push_str(&format!(
+                "  [{badge}:{}] {}\n",
+                sanitize_osc_param(&slot.label),
+                sanitize_osc_param(&slot.content)
+            ));
         }
         if self.inspector_visible {
             body.push_str("--- Inspector ---\n");
             for line in &self.inspector_lines {
                 body.push_str("  ");
-                body.push_str(line);
+                body.push_str(&sanitize_osc_param(line));
                 body.push('\n');
             }
         }

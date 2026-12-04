@@ -1,4 +1,8 @@
-//! Authenticated `arah-e2ee-v2` WebSocket remote client (`RemoteClient`).
+//! Authenticated `arah-e2ee-v2` WebSocket remote client (`RemoteClient`)
+//! with connect/RPC timeouts, transparent WS Ping/Pong keepalive handling,
+//! response `id` verification, and cursor-based `poll_events`.
+
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -13,6 +17,10 @@ use crate::e2ee::{
     ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeRole, EncryptedEnvelope, EphemeralKeypair,
     ServerHello, decode_pub_b64,
 };
+use crate::events::EventCursor;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct RemoteClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -22,9 +30,12 @@ pub struct RemoteClient {
 
 impl RemoteClient {
     pub async fn connect(ws_url: &str, auth_token: &str) -> Result<Self> {
-        let (mut ws, _resp) = connect_async(ws_url).await.map_err(|e| {
-            ArahError::Remote(format!("WebSocket connect to '{ws_url}' failed: {e}"))
-        })?;
+        let (mut ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(ws_url))
+            .await
+            .map_err(|_| ArahError::Remote(format!("WebSocket connect to '{ws_url}' timed out")))?
+            .map_err(|e| {
+                ArahError::Remote(format!("WebSocket connect to '{ws_url}' failed: {e}"))
+            })?;
 
         let keys = EphemeralKeypair::generate();
         let hello = ClientHello {
@@ -36,9 +47,9 @@ impl RemoteClient {
             .await
             .map_err(|e| ArahError::Remote(format!("failed to send ClientHello: {e}")))?;
 
-        let reply = ws
-            .next()
+        let reply = tokio::time::timeout(CONNECT_TIMEOUT, ws.next())
             .await
+            .map_err(|_| ArahError::Remote("daemon handshake timed out".into()))?
             .ok_or_else(|| ArahError::Remote("daemon closed connection during handshake".into()))?
             .map_err(|e| ArahError::Remote(format!("handshake read failed: {e}")))?;
 
@@ -85,19 +96,44 @@ impl RemoteClient {
             .await
             .map_err(|e| ArahError::Remote(format!("WS send failed: {e}")))?;
 
-        let reply = self
-            .ws
-            .next()
-            .await
-            .ok_or_else(|| ArahError::Remote("daemon closed WS before RPC response".into()))?
-            .map_err(|e| ArahError::Remote(format!("WS recv failed: {e}")))?;
-        let Message::Text(raw) = reply else {
-            return Err(ArahError::Remote(
-                "unexpected non-text WS RPC response".into(),
-            ));
-        };
+        let raw = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, async {
+            loop {
+                let msg = self
+                    .ws
+                    .next()
+                    .await
+                    .ok_or_else(|| {
+                        ArahError::Remote("daemon closed WS before RPC response".into())
+                    })?
+                    .map_err(|e| ArahError::Remote(format!("WS recv failed: {e}")))?;
+                match msg {
+                    Message::Text(t) => return Ok(t),
+                    Message::Ping(payload) => {
+                        let _ = self.ws.send(Message::Pong(payload)).await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => {
+                        return Err(ArahError::Remote("daemon closed WS connection".into()));
+                    }
+                    _ => {
+                        return Err(ArahError::Remote(
+                            "unexpected non-text WS RPC response".into(),
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| ArahError::Remote(format!("RPC '{method}' timed out")))??;
+
         let resp_env: EncryptedEnvelope = serde_json::from_str(&raw)?;
         let dec = self.channel.decrypt_json(&resp_env)?;
+        if dec.get("id").and_then(Value::as_str) != Some(req_id.as_str()) {
+            return Err(ArahError::Remote(format!(
+                "RPC response id mismatch for '{method}': expected '{req_id}', got {:?}",
+                dec.get("id")
+            )));
+        }
         if dec.get("ok").and_then(Value::as_bool) == Some(true) {
             let result = dec.get("result").cloned().unwrap_or(Value::Null);
             if method == "status" {
@@ -111,6 +147,18 @@ impl RemoteClient {
                 .unwrap_or("unknown remote RPC error");
             Err(ArahError::Remote(err_msg.to_string()))
         }
+    }
+
+    pub async fn poll_events(
+        &mut self,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<Value> {
+        let mut params = json!({"limit": limit});
+        if let Some(c) = cursor {
+            params["cursor"] = serde_json::to_value(c)?;
+        }
+        self.rpc("poll_events", params).await
     }
 
     pub async fn close(mut self) {

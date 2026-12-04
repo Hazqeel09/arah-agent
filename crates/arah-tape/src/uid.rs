@@ -1,7 +1,8 @@
 //! `OneProducer` UID allocator and non-Markov `TapeStore` (`Drop != Discard`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,6 +54,8 @@ pub struct TapeEntry {
     pub byte_len: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spilled_path: Option<PathBuf>,
+    #[serde(default)]
+    pub is_binary: bool,
     #[serde(default)]
     pub dropped: bool,
     #[serde(default)]
@@ -126,6 +129,7 @@ impl TapeStore {
             sha256: sha,
             byte_len,
             spilled_path,
+            is_binary: false,
             dropped: false,
             non_markov_protected,
             live_consumers: BTreeSet::new(),
@@ -168,6 +172,7 @@ impl TapeStore {
             sha256: sha,
             byte_len,
             spilled_path,
+            is_binary: true,
             dropped: false,
             non_markov_protected,
             live_consumers: BTreeSet::new(),
@@ -180,10 +185,82 @@ impl TapeStore {
     fn write_spill_blob(&self, sha: &str, bytes: &[u8]) -> Result<PathBuf> {
         fs::create_dir_all(&self.spill_dir)?;
         let path = self.spill_dir.join(format!("{sha}.blob"));
-        if !path.exists() {
-            fs::write(&path, bytes)?;
+        if path.is_file()
+            && let Ok(existing) = fs::read(&path)
+            && sha256_hex(&existing) == sha
+        {
+            return Ok(path);
+        }
+        // Atomic temp-file write + fsync + rename so SIGKILL can never leave a torn blob
+        let tmp_name = format!(
+            ".{sha}.{}.tmp",
+            self.allocator.counter.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = self.spill_dir.join(tmp_name);
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
         }
         Ok(path)
+    }
+
+    fn read_verified_blob(&self, path: &Path, expected_sha: &str, uid: &str) -> Result<Vec<u8>> {
+        let raw = fs::read(path)?;
+        let actual = sha256_hex(&raw);
+        if actual != expected_sha {
+            return Err(ArahError::Security(format!(
+                "TapeStore blob integrity mismatch for UID '{uid}': expected sha256 {expected_sha}, actual {actual}"
+            )));
+        }
+        Ok(raw)
+    }
+
+    /// Atomically persists the TapeStore entry manifest (and inline values) to disk for
+    /// restart / hibernation recovery.
+    pub fn save_manifest(&self) -> Result<PathBuf> {
+        fs::create_dir_all(&self.spill_dir)?;
+        let manifest_path = self.spill_dir.join("tape_manifest.json");
+        let tmp_path = self.spill_dir.join(".tape_manifest.json.tmp");
+        let payload = serde_json::json!({
+            "entries": self.entries,
+            "inline_values": self.inline_values,
+        });
+        let raw = serde_json::to_vec_pretty(&payload)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(&raw)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &manifest_path)?;
+        Ok(manifest_path)
+    }
+
+    /// Loads an existing `TapeStore` manifest from `spill_dir` if present.
+    pub fn load_or_new(spill_dir: impl AsRef<Path>, spill_threshold_bytes: usize) -> Result<Self> {
+        let dir = spill_dir.as_ref();
+        let manifest_path = dir.join("tape_manifest.json");
+        let mut store = Self::new(dir, spill_threshold_bytes);
+        if manifest_path.is_file() {
+            let raw = fs::read_to_string(&manifest_path)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+            if let Some(entries_v) = parsed.get("entries") {
+                store.entries = serde_json::from_value(entries_v.clone())?;
+            }
+            if let Some(inline_v) = parsed.get("inline_values") {
+                store.inline_values = serde_json::from_value(inline_v.clone())?;
+            }
+        }
+        Ok(store)
     }
 
     /// Register a consumer grabbing a tape slot.
@@ -265,7 +342,15 @@ impl TapeStore {
             return Ok(v.clone());
         }
         if let Some(path) = &entry.spilled_path {
-            let raw = fs::read(path)?;
+            let raw = self.read_verified_blob(path, &entry.sha256, uid)?;
+            if entry.is_binary {
+                return Ok(serde_json::json!({
+                    "uid": uid,
+                    "sha256": entry.sha256,
+                    "byte_len": raw.len(),
+                    "value_type": entry.value_type,
+                }));
+            }
             let parsed: serde_json::Value = serde_json::from_slice(&raw)?;
             return Ok(parsed);
         }
@@ -294,7 +379,7 @@ impl TapeStore {
             return Ok(serde_json::to_vec(v)?);
         }
         if let Some(path) = &entry.spilled_path {
-            return Ok(fs::read(path)?);
+            return self.read_verified_blob(path, &entry.sha256, uid);
         }
         Err(ArahError::Tape(format!(
             "tape UID '{uid}' has no readable byte payload"

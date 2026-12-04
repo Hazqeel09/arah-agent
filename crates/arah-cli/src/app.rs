@@ -59,10 +59,10 @@ impl ArahAgentApp {
         std::fs::create_dir_all(&state_dir)?;
         let sessions_dir = state_dir.join("sessions");
 
-        let tape = Arc::new(RwLock::new(TapeStore::new(
+        let tape = Arc::new(RwLock::new(TapeStore::load_or_new(
             state_dir.join("tape_blobs"),
             64 * 1024,
-        )));
+        )?));
         let vfs = Arc::new(InternalVFS::new(&ws, Arc::clone(&tape)));
         let session = Arc::new(RwLock::new(SessionStore::open_or_create(
             &sessions_dir,
@@ -81,6 +81,7 @@ impl ArahAgentApp {
         let dag = Arc::new(OrchestrationDAG::open(
             state_dir.join("orchestration.sqlite"),
         )?);
+        let _ = dag.reconcile_orphaned_dispatches();
         let continual = Arc::new(RwLock::new(ContinualHarness::open(&state_dir)?));
         let subagents = Arc::new(SubagentSupervisor::new(
             config.clone(),

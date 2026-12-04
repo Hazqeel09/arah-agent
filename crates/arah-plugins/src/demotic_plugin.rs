@@ -23,7 +23,7 @@ use arah_runtime::{WorkerKernel, default_python_executable, detect_sibling_venv_
 use arah_tape::{ChainSpec, NodeSpec, TapeExecutor, TapeGraphIR, TapeNodeRunner, TapeSlot};
 use arah_types::{ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, Variance};
 
-use crate::arah_plugin::walk_py_files;
+use crate::arah_plugin::{resolve_audit_root, walk_py_files};
 use crate::core_builtins::CoreServices;
 
 const EXPENSIVE_DEMOTIC_TOOLS: &[&str] = &[
@@ -324,11 +324,7 @@ _out
                 Arc::new(move |args| {
                     let ws = ws.clone();
                     Box::pin(async move {
-                        let root = args
-                            .get("root")
-                            .and_then(Value::as_str)
-                            .map(PathBuf::from)
-                            .unwrap_or(ws);
+                        let root = resolve_audit_root(&ws, args.get("root").and_then(Value::as_str))?;
                         let findings = scan_handrolled_demotic(&root)?;
                         Ok(json!({
                             "passed": findings.is_empty(),

@@ -58,7 +58,39 @@ fn scan_value(value: &Value, path: &str) -> Result<()> {
                 scan_value(item, &format!("{path}[{i}]"))?;
             }
         }
+        Value::String(s) => {
+            scan_text_for_leaks(s, path)?;
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Scans arbitrary text (JSON string values, stdout, stderr, tracebacks) for forbidden
+/// Verifier-only secret/holdout markers before crossing to Author.
+pub fn scan_text_for_leaks(text: &str, location: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let lower = text.to_ascii_lowercase();
+    for forbidden in FORBIDDEN_AUTHOR_KEYS {
+        // Avoid false-positives on normal English prose containing "is_sealed" while catching
+        // dict reprs / JSON / attribute leaks like "'_seal'", "._seal", "holdout_scores", etc.
+        if *forbidden == "_seal" {
+            if lower.contains("'_seal'")
+                || lower.contains("\"_seal\"")
+                || lower.contains("._seal")
+                || lower.contains("_seal=")
+            {
+                return Err(ArahError::Security(format!(
+                    "ActorSandbox leak blocked: forbidden marker '_seal' in {location}"
+                )));
+            }
+        } else if lower.contains(forbidden) {
+            return Err(ArahError::Security(format!(
+                "ActorSandbox leak blocked: forbidden marker '{forbidden}' in {location}"
+            )));
+        }
     }
     Ok(())
 }
@@ -111,7 +143,7 @@ impl ActorSandbox {
     }
 
     /// Executes inside the Verifier OS process and returns the result ONLY after proving
-    /// the returned payload is leak-free for the Author actor.
+    /// the returned JSON payload, stdout, stderr, and traceback are leak-free for Author.
     pub async fn exec_verifier_sanitized(
         &self,
         code: &str,
@@ -119,6 +151,11 @@ impl ActorSandbox {
     ) -> Result<WorkerExecResult> {
         let res = self.verifier.exec(code, timeout_s).await?;
         assert_leak_free_for_author(&res.value)?;
+        scan_text_for_leaks(&res.stdout, "verifier.stdout")?;
+        scan_text_for_leaks(&res.stderr, "verifier.stderr")?;
+        if let Some(tb) = &res.traceback {
+            scan_text_for_leaks(tb, "verifier.traceback")?;
+        }
         Ok(res)
     }
 

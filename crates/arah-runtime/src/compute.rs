@@ -57,6 +57,7 @@ impl ComputeDriver for LocalComputeDriver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::worker_pool::scrub_sensitive_env(&mut cmd);
         let child = cmd.spawn()?;
         let dur = Duration::from_secs_f64(timeout_s.max(0.2));
         match tokio::time::timeout(dur, child.wait_with_output()).await {

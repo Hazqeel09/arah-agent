@@ -291,31 +291,90 @@ impl OrchestrationDAG {
         Ok(out)
     }
 
-    /// Starts a dispatch for a task and transitions the task to `Running`.
+    /// Starts a dispatch for a task atomically ONLY if it is currently `ready` (preventing
+    /// premature dispatch of pending tasks or double-dispatch races).
     pub fn start_dispatch(&self, task_id: &str, worker_ref: &str) -> Result<DispatchRecord> {
         let did = format!("disp_{}", Uuid::new_v4().simple());
         let conn = self
             .conn
             .lock()
             .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
-        conn.execute(
-            "UPDATE tasks SET status = 'running' WHERE task_id = ?1",
-            params![task_id],
-        )
-        .map_err(|e| ArahError::Orchestration(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO dispatches (dispatch_id, task_id, worker_ref, status, exit_code, proof_note, updated_ms) VALUES (?1, ?2, ?3, 'running', NULL, NULL, ?4)",
-            params![did, task_id, worker_ref, now_ms()],
-        )
-        .map_err(|e| ArahError::Orchestration(e.to_string()))?;
-        Ok(DispatchRecord {
-            dispatch_id: did,
-            task_id: task_id.to_string(),
-            worker_ref: worker_ref.to_string(),
-            status: DispatchStatus::Running,
-            exit_code: None,
-            proof_note: None,
-        })
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+        let res = (|| -> Result<DispatchRecord> {
+            let changed = conn
+                .execute(
+                    "UPDATE tasks SET status = 'running' WHERE task_id = ?1 AND status = 'ready'",
+                    params![task_id],
+                )
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            if changed == 0 {
+                return Err(ArahError::Orchestration(format!(
+                    "cannot dispatch task '{task_id}': task does not exist or is not in 'ready' status"
+                )));
+            }
+            conn.execute(
+                "INSERT INTO dispatches (dispatch_id, task_id, worker_ref, status, exit_code, proof_note, updated_ms) VALUES (?1, ?2, ?3, 'running', NULL, NULL, ?4)",
+                params![did, task_id, worker_ref, now_ms()],
+            )
+            .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            Ok(DispatchRecord {
+                dispatch_id: did.clone(),
+                task_id: task_id.to_string(),
+                worker_ref: worker_ref.to_string(),
+                status: DispatchStatus::Running,
+                exit_code: None,
+                proof_note: None,
+            })
+        })();
+        match res {
+            Ok(rec) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+                Ok(rec)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Transitions any orphaned `running` dispatches left by a dead process to
+    /// `abandoned_unverified` and resets their tasks to `ready` for safe crash recovery.
+    pub fn reconcile_orphaned_dispatches(&self) -> Result<usize> {
+        let now = now_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+        let res = (|| -> Result<usize> {
+            conn.execute(
+                "UPDATE tasks SET status = 'ready' WHERE task_id IN (SELECT task_id FROM dispatches WHERE status = 'running')",
+                [],
+            )
+            .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            let n = conn
+                .execute(
+                    "UPDATE dispatches SET status = 'abandoned_unverified', proof_note = 'crash_recovery', updated_ms = ?1 WHERE status = 'running'",
+                    params![now],
+                )
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            Ok(n)
+        })();
+        match res {
+            Ok(n) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+                Ok(n)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     /// Settles a dispatch with proven exit semantics and promotes newly unblocked diamond DAG tasks.
@@ -480,37 +539,58 @@ impl OrchestrationDAG {
         Ok(changed)
     }
 
-    /// Atomic first-write-wins `DecisionGate`: expires stale gates first, then returns `(won, current_winner)`.
+    /// Atomic first-write-wins `DecisionGate` with single-transaction TTL expiry (zero TOCTOU):
+    /// returns `(won, current_winner)`.
     pub fn decide_gate(
         &self,
         gate_id: &str,
         decision: &str,
         actor: &str,
     ) -> Result<(bool, String)> {
-        let _ = self.expire_stale_gates();
+        let now = now_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
-        let changed = conn
-            .execute(
-                "UPDATE decision_gates SET winner = ?1, decided_by = ?2, decided_ms = ?3 WHERE gate_id = ?4 AND winner IS NULL",
-                params![decision, actor, now_ms(), gate_id],
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+        let res = (|| -> Result<(bool, String)> {
+            conn.execute(
+                "UPDATE decision_gates SET winner = 'expired', decided_by = 'ttl_watchdog', decided_ms = ?1 WHERE winner IS NULL AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                params![now],
             )
             .map_err(|e| ArahError::Orchestration(e.to_string()))?;
-        let current: Option<String> = conn
-            .query_row(
-                "SELECT winner FROM decision_gates WHERE gate_id = ?1",
-                params![gate_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| ArahError::Orchestration(e.to_string()))?
-            .flatten();
-        let winner = current.ok_or_else(|| {
-            ArahError::Orchestration(format!("unknown decision gate '{gate_id}'"))
-        })?;
-        Ok((changed == 1, winner))
+            let changed = conn
+                .execute(
+                    "UPDATE decision_gates SET winner = ?1, decided_by = ?2, decided_ms = ?3 WHERE gate_id = ?4 AND winner IS NULL AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+                    params![decision, actor, now, gate_id],
+                )
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            let current: Option<String> = conn
+                .query_row(
+                    "SELECT winner FROM decision_gates WHERE gate_id = ?1",
+                    params![gate_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?
+                .flatten();
+            let winner = current.ok_or_else(|| {
+                ArahError::Orchestration(format!("unknown decision gate '{gate_id}'"))
+            })?;
+            Ok((changed == 1, winner))
+        })();
+        match res {
+            Ok(pair) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+                Ok(pair)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     pub fn unresolved_gate_count(&self) -> Result<usize> {

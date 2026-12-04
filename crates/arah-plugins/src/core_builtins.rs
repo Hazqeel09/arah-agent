@@ -679,6 +679,10 @@ impl Plugin for CoreBuiltinsPlugin {
                         }
                         #[async_trait]
                         impl TapeNodeRunner for PipelineNodeRunner {
+                            fn node_cache_salt(&self, node: &NodeSpec) -> Option<Value> {
+                                self.node_args.get(&node.node_id).cloned()
+                            }
+
                             async fn run_node(
                                 &self,
                                 node: &NodeSpec,
@@ -795,14 +799,16 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
-        // 9. continual_refine (supports real workspace `verifier_command`, typed EntryKind & EntryScope)
+        // 9. continual_refine (supports async timeout-bounded `verifier_command` honoring shell security policy)
         {
             let cont = Arc::clone(&svc.continual);
             let ws = svc.workspace.clone();
+            let allow_shell = config.security.allow_shell_tool;
+            let blocked_pats = config.security.blocked_shell_patterns.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "continual_refine".into(),
-                    description: "Commit a verifier-gated continual harness /refine rule (optionally backed by a real shell verifier_command) with atomic rollback history.".into(),
+                    description: "Commit a verifier-gated continual harness /refine rule (optionally backed by an async timeout-bounded shell verifier_command) with atomic rollback history.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -822,6 +828,7 @@ impl Plugin for CoreBuiltinsPlugin {
                 Arc::new(move |args| {
                     let cont = Arc::clone(&cont);
                     let ws = ws.clone();
+                    let blocked_pats = blocked_pats.clone();
                     Box::pin(async move {
                         let key = args
                             .get("key")
@@ -846,11 +853,30 @@ impl Plugin for CoreBuiltinsPlugin {
                             .and_then(Value::as_str)
                             .filter(|s| !s.trim().is_empty())
                         {
-                            let (rev, output) = cont
+                            if !allow_shell {
+                                return Err(ArahError::Security(
+                                    "continual_refine verifier_command blocked: security.allow_shell_tool=false".into(),
+                                ));
+                            }
+                            for pat in &blocked_pats {
+                                if !pat.is_empty() && cmd.contains(pat) {
+                                    return Err(ArahError::Security(format!(
+                                        "continual_refine verifier_command matched blocked pattern '{pat}'"
+                                    )));
+                                }
+                            }
+                            // Run async & env-scrubbed OUTSIDE the ContinualHarness RwLock!
+                            let out = LocalComputeDriver.run_command(cmd, &ws, 60.0).await?;
+                            let passed = !out.timed_out && out.exit_code == 0;
+                            let note = format!("cmd `{cmd}` exit={}", out.exit_code);
+                            let rev = cont
                                 .write()
                                 .map_err(|_| ArahError::Runtime("continual lock poisoned".into()))?
-                                .refine_with_command(key, value, kind, scope, cmd, &ws)?;
-                            return Ok(json!({ "revision": rev, "verifier_output": output }));
+                                .refine_typed(key, value, kind, scope, passed, note)?;
+                            return Ok(json!({
+                                "revision": rev,
+                                "verifier_output": format!("{}{}", out.stdout, out.stderr),
+                            }));
                         }
                         let passed = args
                             .get("verifier_passed")
@@ -964,7 +990,8 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("parent_depth")
                             .and_then(Value::as_u64)
                             .and_then(|d| usize::try_from(d).ok())
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .max(arah_core::current_subagent_depth());
                         let provider = build_provider(&prov_cfg, None)?;
                         let sum = subs.spawn(role, prompt, goal, depth, provider).await?;
                         Ok(serde_json::to_value(sum)?)
@@ -1096,10 +1123,33 @@ impl Plugin for CoreBuiltinsPlugin {
 }
 
 fn walk_workspace_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+    let mut visited = 0usize;
+    walk_workspace_files_bounded(dir, 0, &mut visited, cb);
+}
+
+fn walk_workspace_files_bounded(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    cb: &mut dyn FnMut(&Path),
+) {
+    if depth > 32 || *visited >= 50_000 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if *visited >= 50_000 {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Never follow symlinks: prevents infinite directory loops and workspace escapes!
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if matches!(
@@ -1108,9 +1158,10 @@ fn walk_workspace_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
         ) {
             continue;
         }
-        if path.is_dir() {
-            walk_workspace_files(&path, cb);
-        } else if path.is_file() {
+        if ft.is_dir() {
+            walk_workspace_files_bounded(&path, depth + 1, visited, cb);
+        } else if ft.is_file() {
+            *visited += 1;
             cb(&path);
         }
     }

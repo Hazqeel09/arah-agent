@@ -32,6 +32,12 @@ pub trait TapeNodeRunner: Send + Sync {
         node: &NodeSpec,
         grabbed_inputs: BTreeMap<String, Value>,
     ) -> Result<BTreeMap<String, Value>>;
+
+    /// Optional extra deterministic cache salt (e.g. per-node tool arguments) so distinct
+    /// invocations of the same `TapeGraphIR` with different arguments never collide in cache.
+    fn node_cache_salt(&self, _node: &NodeSpec) -> Option<Value> {
+        None
+    }
 }
 
 /// Execution report produced by `TapeExecutor::execute`.
@@ -48,7 +54,7 @@ pub struct TapeExecutionReport {
     pub lean_report: Option<LeanCheckReport>,
 }
 
-type WaveNodeOutcome = (String, BTreeMap<String, Value>, bool);
+type WaveNodeOutcome = (String, Option<String>, BTreeMap<String, Value>, bool);
 
 /// Verified, wave-parallel, deterministically memoized multi-chain Tape executor.
 pub struct TapeExecutor {
@@ -218,7 +224,11 @@ impl TapeExecutor {
 
                 let is_det = node.determinism == DeterminismClass::Deterministic;
                 let cache_key = if is_det {
-                    let canon = arah_canonical_dumps(&serde_json::to_value(&grabbed_inputs)?)?;
+                    let salt = runner.node_cache_salt(&node).unwrap_or(Value::Null);
+                    let canon = arah_canonical_dumps(&serde_json::json!({
+                        "inputs": grabbed_inputs,
+                        "salt": salt,
+                    }))?;
                     Some(sha256_hex(
                         format!(
                             "{}|{}|{}|{}",
@@ -234,19 +244,21 @@ impl TapeExecutor {
                     && let Some(cached) = self.det_cache.lock().await.get(ck).cloned()
                 {
                     let nid_c = nid.clone();
-                    join_set.spawn(async move { Ok((nid_c, cached, true)) });
+                    let ck_c = Some(ck.clone());
+                    join_set.spawn(async move { Ok((nid_c, ck_c, cached, true)) });
                     continue;
                 }
 
                 let runner_c = Arc::clone(&runner);
                 let nid_c = nid.clone();
+                let ck_c = cache_key.clone();
                 join_set.spawn(async move {
                     let out = runner_c.run_node(&node, grabbed_inputs).await?;
-                    Ok((nid_c, out, false))
+                    Ok((nid_c, ck_c, out, false))
                 });
             }
 
-            let mut wave_results: Vec<(String, BTreeMap<String, Value>, bool)> = Vec::new();
+            let mut wave_results: Vec<WaveNodeOutcome> = Vec::new();
             while let Some(res) = join_set.join_next().await {
                 let item = res.map_err(|e| {
                     ArahError::Tape(format!("TapeExecutor task join failed: {e}"))
@@ -256,28 +268,10 @@ impl TapeExecutor {
             // Sort by node_id for deterministic post-wave TapeStore writes
             wave_results.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for (nid, out_map, was_hit) in wave_results {
+            for (nid, cache_key, out_map, was_hit) in wave_results {
                 if was_hit {
                     cache_hits.push(nid.clone());
-                } else if let Some(node) = node_map.get(nid.as_str())
-                    && node.determinism == DeterminismClass::Deterministic
-                {
-                    let mut grabbed_inputs = BTreeMap::new();
-                    if let Some(sids) = consumer_slots.get(&nid) {
-                        for sid in sids {
-                            if let Some(val) = produced_values.get(sid) {
-                                grabbed_inputs.insert(sid.clone(), val.clone());
-                            }
-                        }
-                    }
-                    let canon = arah_canonical_dumps(&serde_json::to_value(&grabbed_inputs)?)?;
-                    let ck = sha256_hex(
-                        format!(
-                            "{}|{}|{}|{}",
-                            receipt.cut_digest, node.node_id, node.op_name, canon
-                        )
-                        .as_bytes(),
-                    );
+                } else if let Some(ck) = cache_key {
                     self.det_cache.lock().await.insert(ck, out_map.clone());
                 }
 

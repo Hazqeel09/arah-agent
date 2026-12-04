@@ -1,12 +1,14 @@
 //! LLM provider abstraction:
 //! - `MockProvider` (deterministic testing with optional chunked stream simulation)
 //! - `OpenAICompatibleProvider` (DeepSeek-R1/V3.2 with `reasoning_content` preservation,
-//!   OpenAI, OpenRouter, Gemini, Ollama, vLLM — supporting both JSON and incremental SSE streaming)
-//! - `AnthropicProvider` (native `/v1/messages` with 3-breakpoint prompt caching on `system`,
-//!   `tools.last()`, and rolling last `user`/`tool_result`, plus signed `thinking` preservation)
-//! - Exponential backoff retry on transient HTTP 429 / 5xx (honoring `Retry-After`)
+//!   OpenAI, OpenRouter, Gemini, Ollama, vLLM — JSON & UTF-8-safe incremental SSE streaming)
+//! - `AnthropicProvider` (native `/v1/messages` with **3-breakpoint** prompt caching,
+//!   signed `thinking` preservation, AND native Anthropic SSE streaming: `message_start`,
+//!   `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`)
+//! - UTF-8 multibyte-chunk-safe `SseDecoder` with `event:` + `data:` parsing
+//! - Silent stream-drop & in-stream error detection
+//! - Exponential backoff retry on transient HTTP 429 / 5xx honoring `Retry-After` & `AbortSignal`
 //! - Cross-provider context-overflow classifier (`is_context_overflow_error`)
-//! - Cooperative `AbortSignal` (`watch::Receiver<bool>`) for mid-stream TTSR & Ctrl-C cancellation
 //! - Graceful malformed tool-call JSON recovery & token/cache usage accounting
 
 use std::collections::{BTreeMap, VecDeque};
@@ -87,6 +89,18 @@ pub enum StreamEvent {
 pub type AbortSignal = watch::Receiver<bool>;
 pub type StreamSink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 
+/// Helper that resolves ONLY when `sig` actively flips to `true` (never false-aborts if sender drops).
+async fn wait_for_abort(sig: &mut AbortSignal) {
+    loop {
+        if *sig.borrow() {
+            return;
+        }
+        if sig.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub content: String,
@@ -120,7 +134,6 @@ pub trait LlmProvider: Send + Sync {
     -> Result<ModelResponse>;
 
     /// Streaming completion with incremental delta callbacks and cooperative abort racing.
-    /// Providers with native SSE streaming override this; default delegates to `complete`.
     async fn complete_streaming(
         &self,
         messages: &[ChatMessage],
@@ -134,7 +147,7 @@ pub trait LlmProvider: Send + Sync {
             }
             tokio::select! {
                 biased;
-                _ = sig.changed() => {
+                () = wait_for_abort(sig) => {
                     return Err(ArahError::Runtime("generation aborted".into()));
                 }
                 res = self.complete(messages, tools) => res?,
@@ -157,11 +170,20 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
-/// Incremental SSE frame decoder handling `\r\n` split across arbitrary TCP/HTTP chunk
-/// boundaries without false blank-line dispatches (inspired by `prime-agent/crates/pa-ai`).
+/// Decoded Server-Sent Event preserving optional `event:` type and joined `data:` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Incremental UTF-8-boundary-safe & `\r\n`-boundary-safe SSE decoder supporting both
+/// OpenAI and Anthropic (`event:` + `data:`) streams without splitting multibyte UTF-8 scalars.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
+    utf8_tail: Vec<u8>,
     buf: String,
+    current_event: Option<String>,
     data_lines: Vec<String>,
     pending_cr: bool,
 }
@@ -171,10 +193,84 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Feeds raw UTF-8 chunk bytes and returns any completed SSE `data:` event payloads.
-    pub fn push_chunk(&mut self, chunk: &str) -> Vec<String> {
+    /// Feeds raw bytes from a TCP/HTTP chunk, preserving trailing incomplete UTF-8 sequences
+    /// across chunk boundaries, and returns completed `SseEvent` frames.
+    pub fn push_bytes_events(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        let mut combined;
+        let slice = if self.utf8_tail.is_empty() {
+            bytes
+        } else {
+            combined = std::mem::take(&mut self.utf8_tail);
+            combined.extend_from_slice(bytes);
+            combined.as_slice()
+        };
+
         let mut events = Vec::new();
-        for ch in chunk.chars() {
+        let mut cursor = slice;
+        while !cursor.is_empty() {
+            match std::str::from_utf8(cursor) {
+                Ok(valid) => {
+                    self.feed_str(valid, &mut events);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(prefix) = std::str::from_utf8(&cursor[..valid_up_to])
+                    {
+                        self.feed_str(prefix, &mut events);
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        // Genuine invalid byte sequence -> emit replacement char and advance
+                        self.feed_str("\u{FFFD}", &mut events);
+                        cursor = &cursor[valid_up_to + invalid_len..];
+                    } else {
+                        // Incomplete multibyte UTF-8 sequence at chunk end -> buffer for next chunk!
+                        self.utf8_tail.extend_from_slice(&cursor[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    /// Convenience `&str` feeder returning event `data` strings.
+    pub fn push_chunk(&mut self, chunk: &str) -> Vec<String> {
+        self.push_bytes_events(chunk.as_bytes())
+            .into_iter()
+            .map(|e| e.data)
+            .collect()
+    }
+
+    /// Flushes any trailing UTF-8 bytes and buffered event at EOF.
+    pub fn finish_events(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        if !self.utf8_tail.is_empty() {
+            let tail = std::mem::take(&mut self.utf8_tail);
+            let lossy = String::from_utf8_lossy(&tail);
+            self.feed_str(&lossy, &mut events);
+        }
+        if !self.buf.is_empty() {
+            let line = std::mem::take(&mut self.buf);
+            self.handle_line(&line, &mut events);
+        }
+        if !self.data_lines.is_empty() {
+            events.push(SseEvent {
+                event: self.current_event.take(),
+                data: self.data_lines.join("\n"),
+            });
+            self.data_lines.clear();
+        }
+        events
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        self.finish_events().into_iter().map(|e| e.data).collect()
+    }
+
+    fn feed_str(&mut self, text: &str, events: &mut Vec<SseEvent>) {
+        for ch in text.chars() {
             if self.pending_cr {
                 self.pending_cr = false;
                 if ch == '\n' {
@@ -184,43 +280,38 @@ impl SseDecoder {
             if ch == '\r' {
                 self.pending_cr = true;
                 let line = std::mem::take(&mut self.buf);
-                self.handle_line(&line, &mut events);
+                self.handle_line(&line, events);
             } else if ch == '\n' {
                 let line = std::mem::take(&mut self.buf);
-                self.handle_line(&line, &mut events);
+                self.handle_line(&line, events);
             } else {
                 self.buf.push(ch);
             }
         }
-        events
     }
 
-    /// Flushes any trailing buffered event at EOF.
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
-        if !self.buf.is_empty() {
-            let line = std::mem::take(&mut self.buf);
-            self.handle_line(&line, &mut events);
-        }
-        if !self.data_lines.is_empty() {
-            events.push(self.data_lines.join("\n"));
-            self.data_lines.clear();
-        }
-        events
-    }
-
-    fn handle_line(&mut self, line: &str, events: &mut Vec<String>) {
+    fn handle_line(&mut self, line: &str, events: &mut Vec<SseEvent>) {
         if line.is_empty() {
             if !self.data_lines.is_empty() {
-                events.push(self.data_lines.join("\n"));
+                events.push(SseEvent {
+                    event: self.current_event.take(),
+                    data: self.data_lines.join("\n"),
+                });
                 self.data_lines.clear();
+            } else {
+                self.current_event = None;
             }
             return;
         }
         if line.starts_with(':') {
             return;
         }
-        if let Some(rest) = line.strip_prefix("data:") {
+        if let Some(rest) = line.strip_prefix("event:") {
+            let name = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            if !name.is_empty() {
+                self.current_event = Some(name.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
             let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
             self.data_lines.push(trimmed.to_string());
         }
@@ -345,7 +436,6 @@ pub fn parse_tool_arguments_recoverably(raw: &str) -> Value {
     match serde_json::from_str::<Value>(trimmed) {
         Ok(v) => v,
         Err(err) => {
-            // Try stripping markdown code fences if an LLM wrapped JSON args in ```json ... ```
             let unfenced = trimmed
                 .trim_start_matches("```json")
                 .trim_start_matches("```")
@@ -425,14 +515,30 @@ pub fn build_provider(
 async fn send_raw_with_backoff(
     max_retries: usize,
     base_delay_ms: u64,
+    abort: &mut Option<AbortSignal>,
     build_req: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response> {
     let mut attempt = 0;
     loop {
-        let resp = build_req()
-            .send()
-            .await
-            .map_err(|e| ArahError::Runtime(format!("provider HTTP request failed: {e}")))?;
+        if abort.as_ref().is_some_and(|s| *s.borrow()) {
+            return Err(ArahError::Runtime("generation aborted".into()));
+        }
+        let resp = if let Some(sig) = abort.as_mut() {
+            tokio::select! {
+                biased;
+                () = wait_for_abort(sig) => {
+                    return Err(ArahError::Runtime("generation aborted during HTTP request".into()));
+                }
+                r = build_req().send() => {
+                    r.map_err(|e| ArahError::Runtime(format!("provider HTTP request failed: {e}")))?
+                }
+            }
+        } else {
+            build_req()
+                .send()
+                .await
+                .map_err(|e| ArahError::Runtime(format!("provider HTTP request failed: {e}")))?
+        };
         let status = resp.status();
         let retry_after_s = resp
             .headers()
@@ -445,30 +551,28 @@ async fn send_raw_with_backoff(
             let backoff_ms = retry_after_s
                 .map(|s| s.saturating_mul(1000))
                 .unwrap_or_else(|| base_delay_ms.saturating_mul(1_u64 << (attempt - 1)));
-            tokio::time::sleep(Duration::from_millis(backoff_ms.min(10_000))).await;
+            let delay = Duration::from_millis(backoff_ms.min(10_000));
+            if let Some(sig) = abort.as_mut() {
+                tokio::select! {
+                    biased;
+                    () = wait_for_abort(sig) => {
+                        return Err(ArahError::Runtime("generation aborted during retry backoff".into()));
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
             continue;
         }
         return Ok(resp);
     }
 }
 
-async fn send_with_backoff(
-    max_retries: usize,
-    base_delay_ms: u64,
-    build_req: impl Fn() -> reqwest::RequestBuilder,
-) -> Result<(reqwest::StatusCode, Value)> {
-    let resp = send_raw_with_backoff(max_retries, base_delay_ms, build_req).await?;
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| ArahError::Runtime(format!("invalid provider JSON ({status}): {e}")))?;
-    Ok((status, payload))
-}
-
 /// OpenAI-compatible HTTP chat-completions provider (`rustls-tls`, zero OpenSSL deps)
 /// with strict multi-turn `tool_calls`/`tool_call_id`, `reasoning_content` preservation
-/// (DeepSeek-R1/V3.2), incremental SSE streaming, cooperative abort, and 429/5xx backoff.
+/// (DeepSeek-R1/V3.2), UTF-8-safe incremental SSE streaming, stream-drop/error detection,
+/// cooperative abort, and 429/5xx backoff.
 pub struct OpenAICompatibleProvider {
     client: reqwest::Client,
     config: ProviderConfig,
@@ -588,13 +692,17 @@ impl OpenAICompatibleProvider {
         }
         if stream {
             body["stream"] = Value::Bool(true);
-            body["stream_options"] = json!({"include_usage": true});
+            if matches!(
+                self.config.name.to_ascii_lowercase().as_str(),
+                "openai" | "deepseek" | "openrouter"
+            ) {
+                body["stream_options"] = json!({"include_usage": true});
+            }
         }
         body
     }
 
-    fn parse_openai_usage(payload: &Value) -> TokenUsage {
-        let u = &payload["usage"];
+    fn parse_openai_usage(u: &Value) -> TokenUsage {
         if !u.is_object() {
             return TokenUsage::default();
         }
@@ -616,6 +724,9 @@ impl OpenAICompatibleProvider {
     }
 
     fn parse_non_streaming_payload(payload: &Value) -> Result<ModelResponse> {
+        if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
+            return Err(ArahError::Runtime(format!("provider error payload: {err}")));
+        }
         let choice = payload["choices"]
             .as_array()
             .and_then(|a| a.first())
@@ -653,13 +764,19 @@ impl OpenAICompatibleProvider {
             }
         }
 
+        let usage_v = if payload["usage"].is_object() {
+            &payload["usage"]
+        } else {
+            &choice["usage"]
+        };
+
         Ok(ModelResponse {
             content,
             tool_calls,
             finish_reason,
             reasoning_content,
             thinking_signature: None,
-            usage: Self::parse_openai_usage(payload),
+            usage: Self::parse_openai_usage(usage_v),
         })
     }
 }
@@ -671,34 +788,7 @@ impl LlmProvider for OpenAICompatibleProvider {
         messages: &[ChatMessage],
         tools: &[ToolSpec],
     ) -> Result<ModelResponse> {
-        let api_key = resolve_api_key(&self.config.api_key_env, self.explicit_api_key.as_deref())
-            .unwrap_or_default();
-        if self.config.api_base.trim().is_empty() {
-            return Err(ArahError::Config(
-                "provider.api_base must be set for OpenAICompatibleProvider".into(),
-            ));
-        }
-        let endpoint = format!(
-            "{}/chat/completions",
-            self.config.api_base.trim_end_matches('/')
-        );
-        let body = self.build_request_body(messages, tools, false);
-
-        let (status, payload) = send_with_backoff(self.max_retries, self.retry_base_ms, || {
-            let mut req = self.client.post(&endpoint).json(&body);
-            if !api_key.is_empty() {
-                req = req.bearer_auth(&api_key);
-            }
-            req
-        })
-        .await?;
-
-        if !status.is_success() {
-            return Err(ArahError::Runtime(format!(
-                "provider returned HTTP {status}: {payload}"
-            )));
-        }
-        Self::parse_non_streaming_payload(&payload)
+        self.complete_streaming(messages, tools, None, None).await
     }
 
     async fn complete_streaming(
@@ -722,14 +812,15 @@ impl LlmProvider for OpenAICompatibleProvider {
         let want_stream = on_event.is_some();
         let body = self.build_request_body(messages, tools, want_stream);
 
-        let mut resp = send_raw_with_backoff(self.max_retries, self.retry_base_ms, || {
-            let mut req = self.client.post(&endpoint).json(&body);
-            if !api_key.is_empty() {
-                req = req.bearer_auth(&api_key);
-            }
-            req
-        })
-        .await?;
+        let mut resp =
+            send_raw_with_backoff(self.max_retries, self.retry_base_ms, &mut abort, || {
+                let mut req = self.client.post(&endpoint).json(&body);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(&api_key);
+                }
+                req
+            })
+            .await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -746,9 +837,19 @@ impl LlmProvider for OpenAICompatibleProvider {
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
         if !is_sse {
-            let payload: Value = resp.json().await.map_err(|e| {
-                ArahError::Runtime(format!("invalid provider JSON ({status}): {e}"))
-            })?;
+            let payload: Value = if let Some(ref mut sig) = abort {
+                tokio::select! {
+                    biased;
+                    () = wait_for_abort(sig) => {
+                        return Err(ArahError::Runtime("generation aborted reading JSON body".into()));
+                    }
+                    r = resp.json() => r.map_err(|e| ArahError::Runtime(format!("invalid provider JSON ({status}): {e}")))?
+                }
+            } else {
+                resp.json().await.map_err(|e| {
+                    ArahError::Runtime(format!("invalid provider JSON ({status}): {e}"))
+                })?
+            };
             let parsed = Self::parse_non_streaming_payload(&payload)?;
             if let Some(sink) = &on_event {
                 if let Some(r) = &parsed.reasoning_content {
@@ -764,89 +865,106 @@ impl LlmProvider for OpenAICompatibleProvider {
         let mut decoder = SseDecoder::new();
         let mut content = String::new();
         let mut reasoning = String::new();
-        let mut finish_reason = "stop".to_string();
+        let mut finish_reason: Option<String> = None;
+        let mut saw_done_marker = false;
         let mut usage = TokenUsage::default();
-        // index -> (id, name, raw_args)
         let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
-        let process_data =
-            |data: &str,
-             content: &mut String,
-             reasoning: &mut String,
-             finish_reason: &mut String,
-             usage: &mut TokenUsage,
-             tc_acc: &mut BTreeMap<usize, (String, String, String)>| {
-                let trimmed = data.trim();
-                if trimmed.is_empty() || trimmed == "[DONE]" {
-                    return;
-                }
-                let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
-                    return;
-                };
-                if ev["usage"].is_object() {
-                    *usage = Self::parse_openai_usage(&ev);
-                }
-                if let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) {
-                    if let Some(fr) = choice["finish_reason"].as_str() {
-                        *finish_reason = fr.to_string();
-                    }
-                    let delta = &choice["delta"];
-                    if let Some(rc) = delta["reasoning_content"]
-                        .as_str()
-                        .or_else(|| delta["reasoning"].as_str())
-                        && !rc.is_empty()
-                    {
-                        reasoning.push_str(rc);
-                        if let Some(sink) = &on_event {
-                            sink(StreamEvent::ThinkingDelta(rc.to_string()));
-                        }
-                    }
-                    if let Some(txt) = delta["content"].as_str()
-                        && !txt.is_empty()
-                    {
-                        content.push_str(txt);
-                        if let Some(sink) = &on_event {
-                            sink(StreamEvent::TextDelta(txt.to_string()));
-                        }
-                    }
-                    if let Some(tcs) = delta["tool_calls"].as_array() {
-                        for tc in tcs {
-                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                            let entry = tc_acc.entry(idx).or_insert_with(|| {
-                                (format!("call_{idx}"), String::new(), String::new())
-                            });
-                            if let Some(id) = tc["id"].as_str()
-                                && !id.is_empty()
-                            {
-                                entry.0 = id.to_string();
-                            }
-                            let mut name_delta = None;
-                            if let Some(n) = tc["function"]["name"].as_str()
-                                && !n.is_empty()
-                            {
-                                entry.1.push_str(n);
-                                name_delta = Some(n.to_string());
-                            }
-                            let args_delta = tc["function"]["arguments"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_string();
-                            if !args_delta.is_empty() {
-                                entry.2.push_str(&args_delta);
-                            }
-                            if let Some(sink) = &on_event
-                                && (name_delta.is_some() || !args_delta.is_empty())
-                            {
-                                sink(StreamEvent::ToolCallDelta {
-                                    index: idx,
-                                    name: name_delta,
-                                    args_delta,
-                                });
-                            }
-                        }
-                    }
-                }
+        let process_event = |sse: &SseEvent,
+                             content: &mut String,
+                             reasoning: &mut String,
+                             finish_reason: &mut Option<String>,
+                             saw_done: &mut bool,
+                             usage: &mut TokenUsage,
+                             tc_acc: &mut BTreeMap<usize, (String, String, String)>|
+         -> Result<()> {
+            let trimmed = sse.data.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            if trimmed == "[DONE]" {
+                *saw_done = true;
+                return Ok(());
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                return Ok(());
             };
+            // Fail closed on in-stream SSE error objects (OpenRouter/DeepSeek/Prime Inference)
+            if let Some(err) = ev.get("error").filter(|v| !v.is_null()) {
+                return Err(ArahError::Runtime(format!(
+                    "in-stream provider error: {err}"
+                )));
+            }
+            if ev["usage"].is_object() {
+                *usage = Self::parse_openai_usage(&ev["usage"]);
+            }
+            if let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) {
+                if choice["usage"].is_object() {
+                    *usage = Self::parse_openai_usage(&choice["usage"]);
+                }
+                if let Some(fr) = choice["finish_reason"].as_str()
+                    && !fr.is_empty()
+                {
+                    *finish_reason = Some(fr.to_string());
+                }
+                let delta = &choice["delta"];
+                if let Some(rc) = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                    && !rc.is_empty()
+                {
+                    reasoning.push_str(rc);
+                    if let Some(sink) = &on_event {
+                        sink(StreamEvent::ThinkingDelta(rc.to_string()));
+                    }
+                }
+                if let Some(txt) = delta["content"].as_str()
+                    && !txt.is_empty()
+                {
+                    content.push_str(txt);
+                    if let Some(sink) = &on_event {
+                        sink(StreamEvent::TextDelta(txt.to_string()));
+                    }
+                }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = tc_acc.entry(idx).or_insert_with(|| {
+                            (format!("call_{idx}"), String::new(), String::new())
+                        });
+                        if let Some(id) = tc["id"].as_str()
+                            && !id.is_empty()
+                        {
+                            entry.0 = id.to_string();
+                        }
+                        let mut name_delta = None;
+                        if let Some(n) = tc["function"]["name"].as_str()
+                            && !n.is_empty()
+                        {
+                            entry.1.push_str(n);
+                            name_delta = Some(n.to_string());
+                        }
+                        let args_delta = tc["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        if !args_delta.is_empty() {
+                            entry.2.push_str(&args_delta);
+                        }
+                        if let Some(sink) = &on_event
+                            && (name_delta.is_some() || !args_delta.is_empty())
+                        {
+                            sink(StreamEvent::ToolCallDelta {
+                                index: idx,
+                                name: name_delta,
+                                args_delta,
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
 
         loop {
             let next_chunk = if let Some(ref mut sig) = abort {
@@ -855,7 +973,7 @@ impl LlmProvider for OpenAICompatibleProvider {
                 }
                 tokio::select! {
                     biased;
-                    _ = sig.changed() => {
+                    () = wait_for_abort(sig) => {
                         return Err(ArahError::Runtime("generation aborted mid-stream".into()));
                     }
                     c = resp.chunk() => c,
@@ -869,31 +987,40 @@ impl LlmProvider for OpenAICompatibleProvider {
             let Some(bytes) = maybe_bytes else {
                 break;
             };
-            let text = String::from_utf8_lossy(&bytes);
-            for ev_data in decoder.push_chunk(&text) {
-                process_data(
-                    &ev_data,
+            for sse in decoder.push_bytes_events(&bytes) {
+                process_event(
+                    &sse,
                     &mut content,
                     &mut reasoning,
                     &mut finish_reason,
+                    &mut saw_done_marker,
                     &mut usage,
                     &mut tc_acc,
-                );
+                )?;
                 if abort.as_ref().is_some_and(|s| *s.borrow()) {
                     return Err(ArahError::Runtime("generation aborted mid-stream".into()));
                 }
             }
         }
 
-        for ev_data in decoder.finish() {
-            process_data(
-                &ev_data,
+        for sse in decoder.finish_events() {
+            process_event(
+                &sse,
                 &mut content,
                 &mut reasoning,
                 &mut finish_reason,
+                &mut saw_done_marker,
                 &mut usage,
                 &mut tc_acc,
-            );
+            )?;
+        }
+
+        // Silent stream-drop detection: require explicit finish_reason OR [DONE] marker!
+        if finish_reason.is_none() && !saw_done_marker {
+            return Err(ArahError::Runtime(
+                "stream_drop: upstream OpenAI SSE stream closed before finish_reason or [DONE]"
+                    .into(),
+            ));
         }
 
         let tool_calls: Vec<ToolCallRequest> = tc_acc
@@ -908,7 +1035,7 @@ impl LlmProvider for OpenAICompatibleProvider {
         Ok(ModelResponse {
             content,
             tool_calls,
-            finish_reason,
+            finish_reason: finish_reason.unwrap_or_else(|| "stop".to_string()),
             reasoning_content: if reasoning.is_empty() {
                 None
             } else {
@@ -920,10 +1047,14 @@ impl LlmProvider for OpenAICompatibleProvider {
     }
 }
 
-/// Native Anthropic Messages API (`/v1/messages`) provider with **3-breakpoint** ephemeral
-/// prompt caching (`system`, `tools.last()`, and rolling last `user`/`tool_result` block),
-/// signed `thinking` preservation, `tool_use` / `tool_result` multi-turn encoding, usage
-/// accounting, and 429/5xx backoff.
+/// Native Anthropic Messages API (`/v1/messages`) provider with:
+/// - **3-breakpoint** ephemeral prompt caching (`system`, `tools.last()`, rolling last `user`)
+/// - Leading-only `system` hoisting (mid-conversation TTSR/compaction reminders stay chronological
+///   as `user` blocks so Cache Breakpoint #1 is NEVER busted!)
+/// - Native Anthropic SSE streaming (`message_start`, `content_block_start`, `content_block_delta`
+///   with `text_delta`/`thinking_delta`/`signature_delta`/`input_json_delta`, `content_block_stop`,
+///   `message_delta`, `message_stop`, `error`, and silent stream-drop detection)
+/// - Signed `thinking` preservation, usage merging, cooperative abort, and 429/5xx backoff.
 pub struct AnthropicProvider {
     client: reqwest::Client,
     config: ProviderConfig,
@@ -952,26 +1083,16 @@ impl AnthropicProvider {
         self.retry_base_ms = retry_base_ms;
         self
     }
-}
 
-#[async_trait]
-impl LlmProvider for AnthropicProvider {
-    async fn complete(
+    fn build_request_body(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
-    ) -> Result<ModelResponse> {
-        let api_key = resolve_api_key(&self.config.api_key_env, self.explicit_api_key.as_deref())
-            .unwrap_or_default();
-        let base = if self.config.api_base.trim().is_empty() {
-            "https://api.anthropic.com/v1"
-        } else {
-            self.config.api_base.trim_end_matches('/')
-        };
-        let endpoint = format!("{base}/messages");
-
+        stream: bool,
+    ) -> Value {
         let mut system_blocks = Vec::new();
         let mut api_messages: Vec<(String, Vec<Value>)> = Vec::new();
+        let mut seen_non_system = false;
 
         let push_blocks =
             |out: &mut Vec<(String, Vec<Value>)>, role: &str, mut blocks: Vec<Value>| {
@@ -988,15 +1109,17 @@ impl LlmProvider for AnthropicProvider {
             };
 
         for m in messages {
-            if m.role == "system" {
+            if m.role == "system" && !seen_non_system {
                 let mut block = json!({"type": "text", "text": m.content});
-                // Cache Breakpoint #1: StablePrefix system block
+                // Cache Breakpoint #1: StablePrefix leading system block
                 if self.config.enable_prompt_cache && system_blocks.is_empty() {
                     block["cache_control"] = json!({"type": "ephemeral"});
                 }
                 system_blocks.push(block);
                 continue;
             }
+            seen_non_system = true;
+
             if m.role == "tool" {
                 push_blocks(
                     &mut api_messages,
@@ -1026,15 +1149,22 @@ impl LlmProvider for AnthropicProvider {
                     blocks.push(json!({"type": "text", "text": m.content}));
                 }
                 for tc in &m.tool_calls {
+                    // Anthropic strictly requires `tool_use.input` to be a JSON object
+                    let input_obj = if tc.arguments.is_object() {
+                        tc.arguments.clone()
+                    } else {
+                        json!({"value": tc.arguments})
+                    };
                     blocks.push(json!({
                         "type": "tool_use",
                         "id": tc.call_id,
                         "name": tc.name,
-                        "input": tc.arguments,
+                        "input": input_obj,
                     }));
                 }
                 push_blocks(&mut api_messages, "assistant", blocks);
             } else {
+                // Both `user` and mid-conversation `system` (TTSR/compaction) stay in chronological order
                 push_blocks(
                     &mut api_messages,
                     "user",
@@ -1043,7 +1173,7 @@ impl LlmProvider for AnthropicProvider {
             }
         }
 
-        // Cache Breakpoint #3: Rolling last user/tool_result content block (stabilizes multi-turn prefix)
+        // Cache Breakpoint #3: Rolling last user/tool_result content block
         if self.config.enable_prompt_cache
             && let Some((_, last_blocks)) = api_messages.iter_mut().rev().find(|(r, _)| r == "user")
             && let Some(last_block) = last_blocks.last_mut()
@@ -1098,26 +1228,18 @@ impl LlmProvider for AnthropicProvider {
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
         }
+        if stream {
+            body["stream"] = Value::Bool(true);
+        }
+        body
+    }
 
-        let (status, payload) = send_with_backoff(self.max_retries, self.retry_base_ms, || {
-            let mut req = self
-                .client
-                .post(&endpoint)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body);
-            if !api_key.is_empty() {
-                req = req.header("x-api-key", &api_key);
-            }
-            req
-        })
-        .await?;
-
-        if !status.is_success() {
+    fn parse_non_streaming_payload(payload: &Value) -> Result<ModelResponse> {
+        if payload["type"] == "error" || payload.get("error").is_some_and(|v| !v.is_null()) {
             return Err(ArahError::Runtime(format!(
-                "Anthropic provider returned HTTP {status}: {payload}"
+                "Anthropic provider error: {payload}"
             )));
         }
-
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
         let mut thinking_signature = None;
@@ -1191,6 +1313,368 @@ impl LlmProvider for AnthropicProvider {
                 Some(thinking_parts.join("\n"))
             },
             thinking_signature,
+            usage,
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<ModelResponse> {
+        self.complete_streaming(messages, tools, None, None).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        on_event: Option<StreamSink>,
+        mut abort: Option<AbortSignal>,
+    ) -> Result<ModelResponse> {
+        let api_key = resolve_api_key(&self.config.api_key_env, self.explicit_api_key.as_deref())
+            .unwrap_or_default();
+        let base = if self.config.api_base.trim().is_empty() {
+            "https://api.anthropic.com/v1"
+        } else {
+            self.config.api_base.trim_end_matches('/')
+        };
+        let endpoint = format!("{base}/messages");
+        let want_stream = on_event.is_some();
+        let body = self.build_request_body(messages, tools, want_stream);
+
+        let mut resp =
+            send_raw_with_backoff(self.max_retries, self.retry_base_ms, &mut abort, || {
+                let mut req = self
+                    .client
+                    .post(&endpoint)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body);
+                if !api_key.is_empty() {
+                    req = req.header("x-api-key", &api_key);
+                }
+                req
+            })
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(ArahError::Runtime(format!(
+                "Anthropic provider returned HTTP {status}: {err_text}"
+            )));
+        }
+
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !is_sse {
+            let payload: Value = if let Some(ref mut sig) = abort {
+                tokio::select! {
+                    biased;
+                    () = wait_for_abort(sig) => {
+                        return Err(ArahError::Runtime("generation aborted reading Anthropic JSON".into()));
+                    }
+                    r = resp.json() => r.map_err(|e| ArahError::Runtime(format!("invalid Anthropic JSON ({status}): {e}")))?
+                }
+            } else {
+                resp.json().await.map_err(|e| {
+                    ArahError::Runtime(format!("invalid Anthropic JSON ({status}): {e}"))
+                })?
+            };
+            let parsed = Self::parse_non_streaming_payload(&payload)?;
+            if let Some(sink) = &on_event {
+                if let Some(r) = &parsed.reasoning_content {
+                    sink(StreamEvent::ThinkingDelta(r.clone()));
+                }
+                if !parsed.content.is_empty() {
+                    sink(StreamEvent::TextDelta(parsed.content.clone()));
+                }
+            }
+            return Ok(parsed);
+        }
+
+        // Native Anthropic SSE Messages stream parser!
+        let mut decoder = SseDecoder::new();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut thinking_sig = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut saw_message_start = false;
+        let mut saw_message_stop = false;
+        let mut usage = TokenUsage::default();
+        // block_index -> (id, name, partial_json, initial_input)
+        let mut tool_blocks: BTreeMap<usize, (String, String, String, Option<Value>)> =
+            BTreeMap::new();
+
+        let process_anthropic_sse =
+            |sse: &SseEvent,
+             text: &mut String,
+             thinking: &mut String,
+             thinking_sig: &mut String,
+             finish_reason: &mut Option<String>,
+             saw_start: &mut bool,
+             saw_stop: &mut bool,
+             usage: &mut TokenUsage,
+             tool_blocks: &mut BTreeMap<usize, (String, String, String, Option<Value>)>|
+             -> Result<()> {
+                let trimmed = sse.data.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                    return Ok(());
+                };
+                let ev_type = ev["type"]
+                    .as_str()
+                    .or(sse.event.as_deref())
+                    .unwrap_or_default();
+
+                match ev_type {
+                    "error" => {
+                        return Err(ArahError::Runtime(format!(
+                            "Anthropic in-stream SSE error: {ev}"
+                        )));
+                    }
+                    "message_start" => {
+                        *saw_start = true;
+                        let u = &ev["message"]["usage"];
+                        if u.is_object() {
+                            usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                            usage.cache_read_tokens =
+                                u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                            usage.cache_write_tokens =
+                                u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                        }
+                    }
+                    "content_block_start" => {
+                        let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+                        let cb = &ev["content_block"];
+                        match cb["type"].as_str() {
+                            Some("tool_use") => {
+                                let id = cb["id"]
+                                    .as_str()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| format!("toolu_{idx}"));
+                                let name = cb["name"].as_str().unwrap_or_default().to_string();
+                                let init_inp = cb
+                                    .get("input")
+                                    .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                                    .cloned();
+                                if let Some(sink) = &on_event {
+                                    sink(StreamEvent::ToolCallDelta {
+                                        index: idx,
+                                        name: Some(name.clone()),
+                                        args_delta: String::new(),
+                                    });
+                                }
+                                tool_blocks.insert(idx, (id, name, String::new(), init_inp));
+                            }
+                            Some("text") => {
+                                if let Some(t) = cb["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    text.push_str(t);
+                                    if let Some(sink) = &on_event {
+                                        sink(StreamEvent::TextDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = cb["thinking"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    thinking.push_str(t);
+                                    if let Some(sink) = &on_event {
+                                        sink(StreamEvent::ThinkingDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "content_block_delta" => {
+                        let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+                        let delta = &ev["delta"];
+                        match delta["type"].as_str() {
+                            Some("text_delta") => {
+                                if let Some(t) = delta["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    text.push_str(t);
+                                    if let Some(sink) = &on_event {
+                                        sink(StreamEvent::TextDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                if let Some(t) = delta["thinking"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    thinking.push_str(t);
+                                    if let Some(sink) = &on_event {
+                                        sink(StreamEvent::ThinkingDelta(t.to_string()));
+                                    }
+                                }
+                            }
+                            Some("signature_delta") => {
+                                if let Some(s) = delta["signature"].as_str() {
+                                    thinking_sig.push_str(s);
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(pj) = delta["partial_json"].as_str()
+                                    && !pj.is_empty()
+                                {
+                                    if let Some(entry) = tool_blocks.get_mut(&idx) {
+                                        entry.2.push_str(pj);
+                                    }
+                                    if let Some(sink) = &on_event {
+                                        sink(StreamEvent::ToolCallDelta {
+                                            index: idx,
+                                            name: None,
+                                            args_delta: pj.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(sr) = ev["delta"]["stop_reason"].as_str()
+                            && !sr.is_empty()
+                        {
+                            *finish_reason = Some(sr.to_string());
+                        }
+                        let u = &ev["usage"];
+                        if u.is_object() {
+                            // Merge output_tokens into message_start's input/cache counts!
+                            if let Some(out_toks) = u["output_tokens"].as_u64() {
+                                usage.output_tokens = out_toks;
+                            }
+                            if let Some(in_toks) = u["input_tokens"].as_u64() {
+                                usage.input_tokens = in_toks;
+                            }
+                        }
+                    }
+                    "message_stop" => {
+                        *saw_stop = true;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+
+        loop {
+            let next_chunk = if let Some(ref mut sig) = abort {
+                if *sig.borrow() {
+                    return Err(ArahError::Runtime(
+                        "Anthropic generation aborted mid-stream".into(),
+                    ));
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_for_abort(sig) => {
+                        return Err(ArahError::Runtime("Anthropic generation aborted mid-stream".into()));
+                    }
+                    c = resp.chunk() => c,
+                }
+            } else {
+                resp.chunk().await
+            };
+
+            let maybe_bytes = next_chunk
+                .map_err(|e| ArahError::Runtime(format!("Anthropic SSE read failed: {e}")))?;
+            let Some(bytes) = maybe_bytes else {
+                break;
+            };
+            for sse in decoder.push_bytes_events(&bytes) {
+                process_anthropic_sse(
+                    &sse,
+                    &mut text,
+                    &mut thinking,
+                    &mut thinking_sig,
+                    &mut finish_reason,
+                    &mut saw_message_start,
+                    &mut saw_message_stop,
+                    &mut usage,
+                    &mut tool_blocks,
+                )?;
+                if abort.as_ref().is_some_and(|s| *s.borrow()) {
+                    return Err(ArahError::Runtime(
+                        "Anthropic generation aborted mid-stream".into(),
+                    ));
+                }
+            }
+        }
+
+        for sse in decoder.finish_events() {
+            process_anthropic_sse(
+                &sse,
+                &mut text,
+                &mut thinking,
+                &mut thinking_sig,
+                &mut finish_reason,
+                &mut saw_message_start,
+                &mut saw_message_stop,
+                &mut usage,
+                &mut tool_blocks,
+            )?;
+        }
+
+        // Silent stream-drop detection for Anthropic SSE
+        if !saw_message_stop && finish_reason.is_none() {
+            return Err(ArahError::Runtime(format!(
+                "stream_drop: Anthropic SSE stream terminated prematurely (saw_message_start={saw_message_start})"
+            )));
+        }
+
+        usage.estimated_cost_usd = TokenUsage::estimate_cost(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            3.0,
+            15.0,
+        );
+
+        let tool_calls: Vec<ToolCallRequest> = tool_blocks
+            .into_values()
+            .map(|(call_id, name, partial_json, init_inp)| {
+                let arguments = if !partial_json.trim().is_empty() {
+                    parse_tool_arguments_recoverably(&partial_json)
+                } else {
+                    init_inp.unwrap_or_else(|| json!({}))
+                };
+                ToolCallRequest {
+                    call_id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        Ok(ModelResponse {
+            content: text,
+            tool_calls,
+            finish_reason: finish_reason.unwrap_or_else(|| "end_turn".to_string()),
+            reasoning_content: if thinking.is_empty() {
+                None
+            } else {
+                Some(thinking)
+            },
+            thinking_signature: if thinking_sig.is_empty() {
+                None
+            } else {
+                Some(thinking_sig)
+            },
             usage,
         })
     }

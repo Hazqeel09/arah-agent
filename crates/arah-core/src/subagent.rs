@@ -22,6 +22,16 @@ use crate::providers::LlmProvider;
 use crate::session::SessionStore;
 use crate::ttsr::TtsrEngine;
 
+tokio::task_local! {
+    static CURRENT_SUBAGENT_DEPTH: usize;
+}
+
+/// Returns the true task-local recursion depth of the currently executing subagent (0 at root).
+/// Enforced by the runtime so an LLM cannot bypass `max_subagent_depth` via tool arguments!
+pub fn current_subagent_depth() -> usize {
+    CURRENT_SUBAGENT_DEPTH.try_with(|d| *d).unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentState {
@@ -92,7 +102,9 @@ impl SubagentSupervisor {
         parent_depth: usize,
         provider: Arc<dyn LlmProvider>,
     ) -> Result<SubagentSummary> {
-        let child_depth = parent_depth + 1;
+        // Always take max(caller_supplied, true_task_local_depth) so an LLM cannot spoof depth=0!
+        let effective_parent = parent_depth.max(current_subagent_depth());
+        let child_depth = effective_parent + 1;
         if child_depth > self.config.loop_cfg.max_subagent_depth {
             return Err(ArahError::Security(format!(
                 "max_subagent_depth ({}) exceeded at depth {child_depth}",
@@ -151,8 +163,9 @@ impl SubagentSupervisor {
                 ttsr,
                 cont,
             );
-            let result: Result<LoopTurnOutcome> =
-                agent.run_turn(&prompt_str, goal.as_deref()).await;
+            let result: Result<LoopTurnOutcome> = CURRENT_SUBAGENT_DEPTH
+                .scope(child_depth, agent.run_turn(&prompt_str, goal.as_deref()))
+                .await;
 
             let mut map = children.lock().await;
             if let Some(entry) = map.get_mut(&sid_clone) {

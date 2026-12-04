@@ -1,8 +1,8 @@
 //! Interactive terminal agent session (`arah-agent` / `arah-agent chat`) and guided
 //! provider login (`arah-agent login` / `/login`).
 
-use std::fs;
-use std::io::{BufRead, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,10 +13,11 @@ use arah_config::{
     LoadOptions, ProviderConfig, load_config, normalize_profile_name, user_config_path,
 };
 use arah_core::{
-    ContextManager, LlmProvider, SessionStore, build_provider, load_saved_credentials_map,
+    ContextManager, LlmProvider, SessionStore, StreamEvent, build_provider,
+    load_saved_credentials_map,
 };
 use arah_remote::RunningDaemon;
-use arah_tui::{NonBlockingRenderer, ResolvedTheme};
+use arah_tui::{NonBlockingRenderer, ResolvedTheme, osc9_4_progress};
 
 use crate::app::ArahAgentApp;
 
@@ -42,11 +43,22 @@ fn save_credential(env_key: &str, secret: &str) -> Result<PathBuf> {
     for (k, v) in existing {
         body.push_str(&format!("{k}={v}\n"));
     }
-    fs::write(&path, body)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, body)?;
     }
     Ok(path)
 }
@@ -304,15 +316,17 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     let loaded = app.loaded_plugins().await;
     let tools = app.services.pipeline.list_specs();
     let guards = app.services.pipeline.guard_ids();
-    let provider_banner =
-        if active_provider_cfg.name == "mock" || active_provider_cfg.api_base.trim().is_empty() {
-            "not configured (run /login)".to_string()
-        } else {
-            format!(
-                "{} / {}",
-                active_provider_cfg.name, active_provider_cfg.model
-            )
-        };
+    let is_unconfigured = |cfg: &ProviderConfig| -> bool {
+        cfg.name == "mock" || (cfg.name != "anthropic" && cfg.api_base.trim().is_empty())
+    };
+    let provider_banner = if is_unconfigured(&active_provider_cfg) {
+        "not configured (run /login)".to_string()
+    } else {
+        format!(
+            "{} / {}",
+            active_provider_cfg.name, active_provider_cfg.model
+        )
+    };
 
     writeln!(
         writer,
@@ -423,7 +437,7 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                 .session
                 .read()
                 .ok()
-                .and_then(|s| s.derive_messages(None).ok())
+                .and_then(|s| s.derive_model_messages(None).ok())
                 .unwrap_or_default();
             let live_uids = app
                 .services
@@ -444,6 +458,7 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                     "history_messages": hist.len(),
                     "assembled_messages": built.messages.len(),
                     "estimated_tokens": built.estimated_tokens,
+                    "masked_observations": built.masked_observations,
                     "compacted": built.compacted,
                     "preserved_tape_uids": built.preserved_tape_uids,
                 }))?
@@ -637,11 +652,11 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
 
-        // Standard prompt turn through AgentLoop
-        if active_provider_cfg.name == "mock" || active_provider_cfg.api_base.trim().is_empty() {
+        // Standard prompt turn through AgentLoop with live SSE streaming & OSC 9;4 progress
+        if is_unconfigured(&active_provider_cfg) {
             writeln!(
                 writer,
-                "No LLM provider configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Ollama, or use /tool <name> to invoke tools directly."
+                "No LLM provider configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama, or use /tool <name> to invoke tools directly."
             )?;
             continue;
         }
@@ -654,13 +669,39 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             }
         };
 
+        let is_tty = std::io::stdout().is_terminal();
         renderer.set_progress(3, 0);
+        if is_tty {
+            let _ = write!(writer, "{}", osc9_4_progress(3, 0));
+            let _ = writer.flush();
+        }
+        let streamed_any = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let streamed_flag = Arc::clone(&streamed_any);
+        let stream_sink: Option<arah_core::StreamSink> = if is_tty {
+            Some(Arc::new(move |ev: StreamEvent| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    streamed_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut out = std::io::stdout();
+                    let _ = write!(out, "{t}");
+                    let _ = out.flush();
+                }
+            }))
+        } else {
+            None
+        };
+
         match app
-            .run_prompt(line, active_goal.as_deref(), Some(provider))
+            .run_prompt_streaming(line, active_goal.as_deref(), Some(provider), stream_sink)
             .await
         {
             Ok(out) => {
                 renderer.clear_progress();
+                if is_tty {
+                    let _ = write!(writer, "{}", osc9_4_progress(0, 0));
+                    if streamed_any.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = writeln!(writer);
+                    }
+                }
                 if !out.tool_results.is_empty() || out.usage.input_tokens > 0 {
                     writeln!(
                         writer,
@@ -673,10 +714,15 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                         out.usage.estimated_cost_usd
                     )?;
                 }
-                writeln!(writer, "\n{}\n", out.final_response)?;
+                if !is_tty || !streamed_any.load(std::sync::atomic::Ordering::Relaxed) {
+                    writeln!(writer, "\n{}\n", out.final_response)?;
+                }
             }
             Err(e) => {
                 renderer.clear_progress();
+                if is_tty {
+                    let _ = write!(writer, "{}", osc9_4_progress(0, 0));
+                }
                 writeln!(writer, "Turn error: {e}")?;
             }
         }
