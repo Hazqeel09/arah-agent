@@ -1,6 +1,7 @@
 //! `arah-cli`: Shared CLI parser, Ghostty `+action` handlers, interactive session, and multi-binary launcher.
 
 pub mod app;
+pub mod auth;
 pub mod chat;
 
 use std::io::{self, IsTerminal};
@@ -19,7 +20,8 @@ use arah_tui::{KNOWN_ACTIONS, KeybindRouter, NonBlockingRenderer, ResolvedTheme}
 
 pub use app::ArahAgentApp;
 pub use chat::{
-    build_live_provider, run_interactive_chat, run_login_wizard, set_user_default_profile,
+    build_live_provider, run_interactive_chat, run_interactive_tui, run_login_wizard,
+    run_standalone_login_tui, set_user_default_profile,
 };
 
 #[derive(Debug, Parser)]
@@ -294,17 +296,26 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             let app = Arc::new(
                 ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?,
             );
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            let mut stdout = io::stdout();
-            run_interactive_chat(Arc::clone(&app), &mut reader, &mut stdout).await?;
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                run_interactive_tui(Arc::clone(&app)).await?;
+            } else {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut stdout = io::stdout();
+                run_interactive_chat(Arc::clone(&app), &mut reader, &mut stdout).await?;
+            }
             app.shutdown().await?;
         }
         Commands::Login => {
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            let mut stdout = io::stdout();
-            let _ = run_login_wizard(&mut reader, &mut stdout)?;
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                let loaded = load_config(&load_opts);
+                run_standalone_login_tui(&loaded.config.provider, &loaded.config.tui.theme).await?;
+            } else {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut stdout = io::stdout();
+                let _ = run_login_wizard(&mut reader, &mut stdout)?;
+            }
         }
         Commands::SetProfile { name } => {
             let (norm, path) = set_user_default_profile(&name)?;

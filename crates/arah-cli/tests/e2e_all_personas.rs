@@ -2299,3 +2299,276 @@ async fn iter3_moonshot_proof_carrying_scientific_execution_and_offline_cli_audi
     let bad_json: serde_json::Value = serde_json::from_slice(&cli_bad.stdout).unwrap();
     assert_eq!(bad_json["valid"], json!(false));
 }
+
+#[tokio::test]
+async fn uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_completion() {
+    use arah_cli::auth::{
+        DevicePollStep, LoopbackPkceServer, ModelDiscoveryResult, discover_provider_models,
+        exchange_openrouter_pkce_code, poll_device_token_once, request_device_code,
+        validate_verification_uri,
+    };
+    use arah_cli::chat::scan_workspace_files_for_completion;
+    use arah_remote::web_ui::WEB_CONSOLE_HTML;
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Live Loopback OpenRouter PKCE S256 OAuth server + cryptographic exchange
+    let server = LoopbackPkceServer::start_openrouter("https://openrouter.ai/auth")
+        .await
+        .unwrap();
+    let expected_challenge = server.pkce.challenge.clone();
+    let verifier = server.pkce.verifier.clone();
+    assert!(server.launch_url.starts_with("http://127.0.0.1:"));
+    assert!(server.authorize_url.contains("code_challenge_method=S256"));
+
+    // Verify /launch issues 307 redirect to authorize_url without following
+    let no_redir = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let launch_resp = no_redir.get(&server.launch_url).send().await.unwrap();
+    assert_eq!(launch_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc = launch_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(loc.starts_with("https://openrouter.ai/auth?callback_url="));
+
+    // Simulate browser returning from OpenRouter to /callback?code=auth_code_999
+    let cb_resp = no_redir
+        .get(format!("{}?code=auth_code_999", server.callback_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(cb_resp.status().is_success());
+    assert!(
+        cb_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("Connected to arah-agent")
+    );
+
+    // Spin up mock OpenRouter exchange + /v1/models + Ollama /api/tags + RFC 8628 Device Flow server
+    let poll_counter = Arc::new(AtomicUsize::new(0));
+    let expected_ch_state = Arc::new(expected_challenge);
+
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/auth/keys",
+            post(
+                |State((ch, _)): State<(Arc<String>, Arc<AtomicUsize>)>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let code = body["code"].as_str().unwrap_or("");
+                    let ver = body["code_verifier"].as_str().unwrap_or("");
+                    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(ver.as_bytes()));
+                    if code == "auth_code_999" && computed == *ch {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"key": "sk-or-v1-livepkce9999", "user_id": "u_1"})),
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad pkce"})))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/models",
+            get(|headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-or-v1-livepkce9999" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": [
+                                {"id": "deepseek/deepseek-chat-v3"},
+                                {"id": "anthropic/claude-sonnet-4"}
+                            ]
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "invalid api key"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/tags",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        {"name": "qwen2.5-coder:14b"},
+                        {"name": "deepseek-r1:14b"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/oauth/device/code",
+            post(|headers: axum::http::HeaderMap| async move {
+                let host = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("127.0.0.1:0");
+                Json(json!({
+                    "device_code": "dev_secret_1",
+                    "user_code": "WXYZ-1234",
+                    "verification_uri": format!("http://{host}/verify"),
+                    "expires_in": 300,
+                    "interval": 1
+                }))
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(
+                |State((_, ctr)): State<(Arc<String>, Arc<AtomicUsize>)>| async move {
+                    match ctr.fetch_add(1, Ordering::SeqCst) {
+                        0 => Json(json!({"error": "authorization_pending"})),
+                        1 => Json(json!({"error": "slow_down"})),
+                        _ => Json(json!({"access_token": "tok_device_ok_42"})),
+                    }
+                },
+            ),
+        )
+        .with_state((expected_ch_state, poll_counter));
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let code = server.rx.await.unwrap().unwrap();
+    assert_eq!(code, "auth_code_999");
+    let exchanged_key = exchange_openrouter_pkce_code(
+        &format!("http://{mock_addr}/api/v1/auth/keys"),
+        &code,
+        &verifier,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchanged_key, "sk-or-v1-livepkce9999");
+
+    // 2. CSRF state mismatch on state-enforced PKCE callback MUST fail closed!
+    let st_server =
+        LoopbackPkceServer::start_with_state("https://auth.example.com/authorize", "cli", "openid")
+            .await
+            .unwrap();
+    let _ = no_redir
+        .get(format!(
+            "{}?code=stolen&state=WRONG_STATE",
+            st_server.callback_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    let csrf_err = st_server.rx.await.unwrap().unwrap_err().to_string();
+    assert!(csrf_err.contains("CSRF state mismatch"), "got: {csrf_err}");
+
+    // 3. Live model discovery distinguishes valid vs 401 unauthorized + discovers Ollama /api/tags
+    let ok_models = discover_provider_models(
+        "openrouter",
+        &format!("http://{mock_addr}/v1"),
+        Some(&exchanged_key),
+    )
+    .await;
+    match ok_models {
+        ModelDiscoveryResult::Verified(list) => {
+            assert!(list.iter().any(|m| m == "deepseek/deepseek-chat-v3"));
+        }
+        other => panic!("expected Verified models, got {other:?}"),
+    }
+    let bad_models = discover_provider_models(
+        "openrouter",
+        &format!("http://{mock_addr}/v1"),
+        Some("sk-wrong"),
+    )
+    .await;
+    assert!(matches!(bad_models, ModelDiscoveryResult::Unauthorized(_)));
+
+    let ollama_models =
+        discover_provider_models("ollama", &format!("http://{mock_addr}/v1"), None).await;
+    match ollama_models {
+        ModelDiscoveryResult::Verified(list) => {
+            assert!(list.iter().any(|m| m == "qwen2.5-coder:14b"));
+        }
+        other => panic!("expected Ollama Verified models, got {other:?}"),
+    }
+
+    // 4. RFC 8628 Device Flow full polling cycle + non-HTTPS rejection
+    assert!(validate_verification_uri("http://evil.example.com/login").is_err());
+    assert!(validate_verification_uri("https://user:pass@evil.example.com/login").is_err());
+    assert!(validate_verification_uri("https://auth.example.com/device").is_ok());
+
+    let dc = request_device_code(
+        &format!("http://{mock_addr}/oauth/device/code"),
+        "arah-cli",
+        "openid",
+    )
+    .await
+    .unwrap();
+    assert_eq!(dc.user_code, "WXYZ-1234");
+    assert_eq!(
+        poll_device_token_once(
+            &format!("http://{mock_addr}/oauth/token"),
+            "arah-cli",
+            &dc.device_code
+        )
+        .await
+        .unwrap(),
+        DevicePollStep::Pending
+    );
+    assert_eq!(
+        poll_device_token_once(
+            &format!("http://{mock_addr}/oauth/token"),
+            "arah-cli",
+            &dc.device_code
+        )
+        .await
+        .unwrap(),
+        DevicePollStep::SlowDown
+    );
+    assert_eq!(
+        poll_device_token_once(
+            &format!("http://{mock_addr}/oauth/token"),
+            "arah-cli",
+            &dc.device_code
+        )
+        .await
+        .unwrap(),
+        DevicePollStep::AccessToken("tok_device_ok_42".into())
+    );
+    mock_task.abort();
+
+    // 5. Workspace file scanner skips `.git`/`target`/symlinks for safe `@file` autocomplete
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    fs::create_dir_all(tmp.path().join("target")).unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    fs::write(tmp.path().join("target/junk.o"), "bin").unwrap();
+    fs::write(tmp.path().join("src/main.rs"), "fn main() {}").unwrap();
+    let files = scan_workspace_files_for_completion(tmp.path(), 100);
+    assert_eq!(files, vec!["src/main.rs".to_string()]);
+
+    // 6. Redesigned Web Console includes Ctrl+K command palette, theme toggle, and URL token scrubbing
+    assert!(WEB_CONSOLE_HTML.contains("palette-backdrop"));
+    assert!(WEB_CONSOLE_HTML.contains("history.replaceState"));
+    assert!(WEB_CONSOLE_HTML.contains("data-theme"));
+    assert!(
+        !WEB_CONSOLE_HTML.contains("—"),
+        "no em dashes in product UI copy"
+    );
+}

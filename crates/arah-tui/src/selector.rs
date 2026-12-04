@@ -1,0 +1,699 @@
+//! Interactive in-place terminal selector (arrow keys + live fuzzy search + badges + preview)
+//! and masked secret / text prompt widgets for `/login`, `/model`, `/theme`, `/profile`.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+
+use crate::autocomplete::fuzzy_score;
+use crate::editor::sanitize_paste_text;
+use crate::terminal::{DockFrame, InlineDock, terminal_size_clamped};
+use crate::theme::{ResolvedTheme, display_width, truncate_to_width};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectItem {
+    pub id: String,
+    pub label: String,
+    pub badge: String, // e.g. "OAuth PKCE" | "Browser + Key" | "✓ ready" | "Local"
+    pub description: String, // secondary detail
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectorState {
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<SelectItem>,
+    pub filter: String,
+    pub filtered_indices: Vec<usize>,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub max_visible: usize,
+    pub searchable: bool,
+}
+
+impl SelectorState {
+    pub fn new(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        items: Vec<SelectItem>,
+        searchable: bool,
+    ) -> Self {
+        let filtered_indices: Vec<usize> = (0..items.len()).collect();
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            items,
+            filter: String::new(),
+            filtered_indices,
+            selected: 0,
+            scroll_offset: 0,
+            max_visible: 10,
+            searchable,
+        }
+    }
+
+    pub fn select_by_id(&mut self, id: &str) {
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.items[idx].id == id)
+        {
+            self.selected = pos;
+            self.ensure_visible();
+        }
+    }
+
+    pub fn set_filter(&mut self, q: &str) {
+        self.filter = q.to_string();
+        if self.filter.trim().is_empty() {
+            self.filtered_indices = (0..self.items.len()).collect();
+        } else {
+            let mut scored: Vec<(i32, usize)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let s1 = fuzzy_score(&item.label, &self.filter);
+                    let s2 = fuzzy_score(&item.id, &self.filter);
+                    let s3 = fuzzy_score(&item.description, &self.filter).map(|v| v / 3);
+                    let best = [s1, s2, s3].into_iter().flatten().max()?;
+                    Some((best, i))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.filtered_indices = scored.into_iter().map(|(_, i)| i).collect();
+        }
+        self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn move_up(&mut self) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = self.filtered_indices.len() - 1;
+        } else {
+            self.selected -= 1;
+        }
+        self.ensure_visible();
+    }
+
+    pub fn move_down(&mut self) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.filtered_indices.len();
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + self.max_visible {
+            self.scroll_offset = self.selected + 1 - self.max_visible;
+        }
+    }
+
+    pub fn current(&self) -> Option<&SelectItem> {
+        self.filtered_indices
+            .get(self.selected)
+            .and_then(|&idx| self.items.get(idx))
+    }
+
+    pub fn render_frame(&self, width: usize, theme: &ResolvedTheme) -> DockFrame {
+        let w = width.max(24);
+        let inner_w = w.saturating_sub(2);
+        let mut lines = Vec::new();
+
+        // Top hairline with title
+        let title_str = format!(
+            " {} ",
+            truncate_to_width(&self.title, inner_w.saturating_sub(4))
+        );
+        let fill_w = inner_w.saturating_sub(display_width(&title_str));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╭"),
+            theme.paint(
+                &format!("{}{}", theme.accent_sgr, theme.bold_sgr),
+                &title_str
+            ),
+            theme.paint(&theme.border_sgr, &"─".repeat(fill_w)),
+            theme.paint(&theme.border_sgr, "╮")
+        ));
+
+        if !self.subtitle.is_empty() {
+            let sub = truncate_to_width(&self.subtitle, inner_w.saturating_sub(2));
+            let pad = inner_w.saturating_sub(2 + display_width(&sub));
+            lines.push(format!(
+                "{} {}{} {}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.muted_sgr, &sub),
+                " ".repeat(pad),
+                theme.paint(&theme.border_sgr, "│")
+            ));
+        }
+
+        let mut cursor = None;
+        if self.searchable {
+            let search_prefix = " Filter: ";
+            let prompt_w = display_width(search_prefix);
+            let avail = inner_w.saturating_sub(prompt_w + 1);
+            let shown = if self.filter.is_empty() {
+                truncate_to_width("type to filter...", avail)
+            } else {
+                truncate_to_width(&self.filter, avail)
+            };
+            let pad = inner_w.saturating_sub(prompt_w + display_width(&shown));
+            let row_idx = lines.len();
+            let text_sgr = if self.filter.is_empty() {
+                &theme.dim_sgr
+            } else {
+                &theme.fg_sgr
+            };
+            lines.push(format!(
+                "{}{}{}{}{}{}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.muted_sgr, search_prefix),
+                theme.paint(text_sgr, &shown),
+                " ".repeat(pad),
+                theme.reset_sgr,
+                theme.paint(&theme.border_sgr, "│")
+            ));
+            let caret_col = 1
+                + prompt_w
+                + if self.filter.is_empty() {
+                    0
+                } else {
+                    display_width(&shown)
+                };
+            cursor = Some((row_idx, caret_col.min(w.saturating_sub(2))));
+            lines.push(theme.paint(&theme.border_sgr, &format!("├{}┤", "─".repeat(inner_w))));
+        }
+
+        if self.filtered_indices.is_empty() {
+            let empty = truncate_to_width("  No matching options", inner_w);
+            let pad = inner_w.saturating_sub(display_width(&empty));
+            lines.push(format!(
+                "{}{}{}{}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.dim_sgr, &empty),
+                " ".repeat(pad),
+                theme.paint(&theme.border_sgr, "│")
+            ));
+        } else {
+            let visible = self.filtered_indices.len().min(self.max_visible);
+            let end = (self.scroll_offset + visible).min(self.filtered_indices.len());
+            let max_label = self.filtered_indices[self.scroll_offset..end]
+                .iter()
+                .map(|&i| display_width(&self.items[i].label))
+                .max()
+                .unwrap_or(10)
+                .clamp(10, (inner_w / 3).max(12));
+            let max_badge = self.filtered_indices[self.scroll_offset..end]
+                .iter()
+                .map(|&i| {
+                    if self.items[i].badge.is_empty() {
+                        0
+                    } else {
+                        display_width(&self.items[i].badge) + 2
+                    }
+                })
+                .max()
+                .unwrap_or(0)
+                .min(18);
+
+            for (off, &item_idx) in self.filtered_indices[self.scroll_offset..end]
+                .iter()
+                .enumerate()
+            {
+                let item = &self.items[item_idx];
+                let abs = self.scroll_offset + off;
+                let is_sel = abs == self.selected;
+                let marker = if is_sel { "▸" } else { " " };
+                let lbl = truncate_to_width(&item.label, max_label);
+                let lbl_pad = max_label.saturating_sub(display_width(&lbl));
+
+                let badge_raw = if item.badge.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "[{}]",
+                        truncate_to_width(&item.badge, max_badge.saturating_sub(2))
+                    )
+                };
+                let badge_pad = max_badge.saturating_sub(display_width(&badge_raw));
+
+                let prefix_used = 3
+                    + display_width(&lbl)
+                    + lbl_pad
+                    + if max_badge > 0 {
+                        1 + display_width(&badge_raw) + badge_pad
+                    } else {
+                        0
+                    };
+                let desc_budget = inner_w.saturating_sub(prefix_used + 2);
+                let desc = if desc_budget >= 6 && !item.description.is_empty() {
+                    truncate_to_width(&item.description, desc_budget)
+                } else {
+                    String::new()
+                };
+                let total_used = prefix_used
+                    + if desc.is_empty() {
+                        0
+                    } else {
+                        2 + display_width(&desc)
+                    };
+                let right_pad = inner_w.saturating_sub(total_used);
+
+                let badge_sgr = if item.badge.contains('✓')
+                    || item.badge.contains("OAuth")
+                    || item.badge.contains("ready")
+                {
+                    &theme.ok_sgr
+                } else if item.badge.contains("Local") || item.badge.contains("Device") {
+                    &theme.accent_sgr
+                } else {
+                    &theme.muted_sgr
+                };
+
+                let bg = if is_sel { &theme.selection_bg_sgr } else { "" };
+                let lbl_sgr = if is_sel {
+                    format!("{}{}", theme.accent_sgr, theme.bold_sgr)
+                } else {
+                    theme.fg_sgr.clone()
+                };
+                let desc_sgr = if is_sel {
+                    &theme.fg_sgr
+                } else {
+                    &theme.muted_sgr
+                };
+
+                let lbl_spaces = " ".repeat(lbl_pad);
+                let mut row = if is_sel {
+                    format!(
+                        "{bg} {}{}{marker} {lbl}{lbl_spaces}{}",
+                        theme.accent_sgr, theme.bold_sgr, theme.reset_sgr
+                    )
+                } else {
+                    format!(
+                        "{bg} {}{marker} {}{lbl_sgr}{lbl}{lbl_spaces}{}",
+                        theme.accent_sgr, theme.reset_sgr, theme.reset_sgr
+                    )
+                };
+                if max_badge > 0 {
+                    row.push_str(&format!(
+                        "{bg} {badge_sgr}{badge_raw}{}{}",
+                        " ".repeat(badge_pad),
+                        theme.reset_sgr
+                    ));
+                }
+                if !desc.is_empty() {
+                    row.push_str(&format!("{bg}  {desc_sgr}{desc}{}", theme.reset_sgr));
+                }
+                row.push_str(&format!("{bg}{}{}", " ".repeat(right_pad), theme.reset_sgr));
+
+                lines.push(format!(
+                    "{}{}{}",
+                    theme.paint(&theme.border_sgr, "│"),
+                    row,
+                    theme.paint(&theme.border_sgr, "│")
+                ));
+            }
+        }
+
+        let footer_hint = if self.filtered_indices.is_empty() {
+            " Esc cancel ".to_string()
+        } else {
+            format!(
+                " {}/{} · ↑↓ move · Enter select · Esc cancel ",
+                self.selected + 1,
+                self.filtered_indices.len()
+            )
+        };
+        let fh = truncate_to_width(&footer_hint, inner_w.saturating_sub(2));
+        let ffill = inner_w.saturating_sub(display_width(&fh));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╰"),
+            theme.paint(&theme.dim_sgr, &fh),
+            theme.paint(&theme.border_sgr, &"─".repeat(ffill)),
+            theme.paint(&theme.border_sgr, "╯")
+        ));
+
+        DockFrame { lines, cursor }
+    }
+}
+
+/// Runs an interactive raw-mode inline selector inside `dock`, optionally firing
+/// `on_preview` whenever the highlighted item changes (e.g. live theme switching!).
+pub fn run_inline_selector<W, F>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    state: &mut SelectorState,
+    mut on_preview: Option<F>,
+) -> io::Result<Option<SelectItem>>
+where
+    W: Write,
+    F: FnMut(&SelectItem, &mut ResolvedTheme),
+{
+    loop {
+        let (w, _) = terminal_size_clamped();
+        let frame = state.render_frame(w, theme);
+        dock.paint(writer, &frame)?;
+
+        if !event::poll(Duration::from_millis(120))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                match (k.code, k.modifiers) {
+                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                        dock.clear(writer)?;
+                        return Ok(None);
+                    }
+                    (KeyCode::Enter, _) => {
+                        let chosen = state.current().cloned();
+                        dock.clear(writer)?;
+                        return Ok(chosen);
+                    }
+                    (KeyCode::Up, _)
+                    | (KeyCode::Char('p'), KeyModifiers::CONTROL)
+                    | (KeyCode::Char('k'), KeyModifiers::NONE)
+                        if !state.searchable || k.code != KeyCode::Char('k') =>
+                    {
+                        state.move_up();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Down, _)
+                    | (KeyCode::Char('n'), KeyModifiers::CONTROL)
+                    | (KeyCode::Char('j'), KeyModifiers::NONE)
+                        if !state.searchable || k.code != KeyCode::Char('j') =>
+                    {
+                        state.move_down();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Backspace, _) if state.searchable => {
+                        let mut q = state.filter.clone();
+                        q.pop();
+                        state.set_filter(&q);
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Char(c), m)
+                        if state.searchable
+                            && !m.contains(KeyModifiers::CONTROL)
+                            && !m.contains(KeyModifiers::ALT) =>
+                    {
+                        let mut q = state.filter.clone();
+                        q.push(c);
+                        state.set_filter(&q);
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(p) if state.searchable => {
+                let clean = sanitize_paste_text(&p).replace('\n', " ");
+                let mut q = state.filter.clone();
+                q.push_str(&clean);
+                state.set_filter(&q);
+            }
+            Event::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+}
+
+/// Interactive masked secret input box (`••••••••`) supporting bracketed paste,
+/// `Ctrl+R` toggle last-4 preview, and `Esc` cancel.
+pub fn run_secret_prompt<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    title: &str,
+    hint: &str,
+    allow_empty: bool,
+) -> io::Result<Option<String>> {
+    let mut value = String::new();
+    let mut reveal_tail = false;
+
+    loop {
+        let (w, _) = terminal_size_clamped();
+        let inner_w = w.saturating_sub(2).max(20);
+        let mut lines = Vec::new();
+        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(4)));
+        let fill = inner_w.saturating_sub(display_width(&t));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╭"),
+            theme.paint(&format!("{}{}", theme.accent_sgr, theme.bold_sgr), &t),
+            theme.paint(&theme.border_sgr, &"─".repeat(fill)),
+            theme.paint(&theme.border_sgr, "╮")
+        ));
+        if !hint.is_empty() {
+            let h = truncate_to_width(hint, inner_w.saturating_sub(2));
+            let hpad = inner_w.saturating_sub(2 + display_width(&h));
+            lines.push(format!(
+                "{} {}{} {}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.muted_sgr, &h),
+                " ".repeat(hpad),
+                theme.paint(&theme.border_sgr, "│")
+            ));
+        }
+        let prefix = " Key: ";
+        let prefix_w = display_width(prefix);
+        let max_disp = inner_w.saturating_sub(prefix_w + 1);
+        let masked = mask_secret_preview(&value, reveal_tail, max_disp);
+        let row_idx = lines.len();
+        let shown = if value.is_empty() {
+            truncate_to_width("paste or type secret key...", max_disp)
+        } else {
+            masked.clone()
+        };
+        let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
+        let sgr = if value.is_empty() {
+            &theme.dim_sgr
+        } else {
+            &theme.fg_sgr
+        };
+        lines.push(format!(
+            "{}{}{}{}{}",
+            theme.paint(&theme.border_sgr, "│"),
+            theme.paint(&theme.accent_sgr, prefix),
+            theme.paint(sgr, &shown),
+            " ".repeat(pad),
+            theme.paint(&theme.border_sgr, "│")
+        ));
+        let footer = " Enter save · Ctrl+R reveal tail · Esc cancel ";
+        let fh = truncate_to_width(footer, inner_w.saturating_sub(2));
+        let ffill = inner_w.saturating_sub(display_width(&fh));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╰"),
+            theme.paint(&theme.dim_sgr, &fh),
+            theme.paint(&theme.border_sgr, &"─".repeat(ffill)),
+            theme.paint(&theme.border_sgr, "╯")
+        ));
+        let caret_col = (1
+            + prefix_w
+            + if value.is_empty() {
+                0
+            } else {
+                display_width(&shown)
+            })
+        .min(w.saturating_sub(2));
+        dock.paint(
+            writer,
+            &DockFrame {
+                lines,
+                cursor: Some((row_idx, caret_col)),
+            },
+        )?;
+
+        if !event::poll(Duration::from_millis(120))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                match (k.code, k.modifiers) {
+                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                        dock.clear(writer)?;
+                        return Ok(None);
+                    }
+                    (KeyCode::Enter, _) => {
+                        let trimmed = value.trim().to_string();
+                        if trimmed.is_empty() && !allow_empty {
+                            continue;
+                        }
+                        dock.clear(writer)?;
+                        return Ok(Some(trimmed));
+                    }
+                    (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                        reveal_tail = !reveal_tail;
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                        value.clear();
+                    }
+                    (KeyCode::Backspace, _) => {
+                        value.pop();
+                    }
+                    (KeyCode::Char(c), m)
+                        if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                    {
+                        value.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(p) => {
+                let clean = sanitize_paste_text(&p)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                value.push_str(&clean);
+            }
+            Event::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+}
+
+/// Interactive single-line text input box with default prefill & `Esc` cancel.
+pub fn run_text_prompt<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &ResolvedTheme,
+    title: &str,
+    hint: &str,
+    initial: &str,
+) -> io::Result<Option<String>> {
+    let mut value = initial.to_string();
+    loop {
+        let (w, _) = terminal_size_clamped();
+        let inner_w = w.saturating_sub(2).max(20);
+        let mut lines = Vec::new();
+        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(4)));
+        let fill = inner_w.saturating_sub(display_width(&t));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╭"),
+            theme.paint(&format!("{}{}", theme.accent_sgr, theme.bold_sgr), &t),
+            theme.paint(&theme.border_sgr, &"─".repeat(fill)),
+            theme.paint(&theme.border_sgr, "╮")
+        ));
+        if !hint.is_empty() {
+            let h = truncate_to_width(hint, inner_w.saturating_sub(2));
+            let hpad = inner_w.saturating_sub(2 + display_width(&h));
+            lines.push(format!(
+                "{} {}{} {}",
+                theme.paint(&theme.border_sgr, "│"),
+                theme.paint(&theme.muted_sgr, &h),
+                " ".repeat(hpad),
+                theme.paint(&theme.border_sgr, "│")
+            ));
+        }
+        let prefix = " > ";
+        let prefix_w = display_width(prefix);
+        let max_disp = inner_w.saturating_sub(prefix_w + 1);
+        let shown = truncate_to_width(&value, max_disp);
+        let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
+        let row_idx = lines.len();
+        lines.push(format!(
+            "{}{}{}{}{}",
+            theme.paint(&theme.border_sgr, "│"),
+            theme.paint(&theme.accent_sgr, prefix),
+            theme.paint(&theme.fg_sgr, &shown),
+            " ".repeat(pad),
+            theme.paint(&theme.border_sgr, "│")
+        ));
+        let fh = truncate_to_width(
+            " Enter confirm · Ctrl+U clear · Esc cancel ",
+            inner_w.saturating_sub(2),
+        );
+        let ffill = inner_w.saturating_sub(display_width(&fh));
+        lines.push(format!(
+            "{}{}{}{}",
+            theme.paint(&theme.border_sgr, "╰"),
+            theme.paint(&theme.dim_sgr, &fh),
+            theme.paint(&theme.border_sgr, &"─".repeat(ffill)),
+            theme.paint(&theme.border_sgr, "╯")
+        ));
+        let caret_col = (1 + prefix_w + display_width(&shown)).min(w.saturating_sub(2));
+        dock.paint(
+            writer,
+            &DockFrame {
+                lines,
+                cursor: Some((row_idx, caret_col)),
+            },
+        )?;
+
+        if !event::poll(Duration::from_millis(120))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                match (k.code, k.modifiers) {
+                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                        dock.clear(writer)?;
+                        return Ok(None);
+                    }
+                    (KeyCode::Enter, _) => {
+                        dock.clear(writer)?;
+                        return Ok(Some(value.trim().to_string()));
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => value.clear(),
+                    (KeyCode::Backspace, _) => {
+                        value.pop();
+                    }
+                    (KeyCode::Char(c), m)
+                        if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                    {
+                        value.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(p) => {
+                let clean = sanitize_paste_text(&p)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                value.push_str(&clean);
+            }
+            Event::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+}
+
+/// Masks a secret string cleanly (`••••••••` or `••••a7f9` when `reveal_tail` is true).
+pub fn mask_secret_preview(secret: &str, reveal_tail: bool, max_cols: usize) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.is_empty() || max_cols == 0 {
+        return String::new();
+    }
+    let raw = if reveal_tail && chars.len() > 4 {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        let dots = "•".repeat((chars.len() - 4).min(max_cols.saturating_sub(4)));
+        format!("{dots}{tail}")
+    } else {
+        "•".repeat(chars.len().min(max_cols))
+    };
+    truncate_to_width(&raw, max_cols)
+}

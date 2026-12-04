@@ -9,4 +9,6 @@ description = "Zero-block terminal UI crate (depends ONLY on arah-types): Ghostt
 workspace = true
 
 [dependencies]
+crossterm.workspace = true
 serde.workspace = true
+unicode-width.workspace = true
