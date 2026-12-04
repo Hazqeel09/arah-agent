@@ -7,6 +7,8 @@ members = [
     "crates/arah-kernel",
     "crates/arah-core",
     "crates/arah-runtime",
+    "crates/arah-remote",
+    "crates/arah-tui",
 ]
 
 [workspace.package]

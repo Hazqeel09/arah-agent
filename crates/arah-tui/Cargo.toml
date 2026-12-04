@@ -1,0 +1,12 @@
+[package]
+name = "arah-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-block terminal UI crate (depends ONLY on arah-types): Ghostty chord KeybindRouter, 2-phase dirty RenderState, Elastic Speculative Slots, and DEC 2026 synchronized output."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
