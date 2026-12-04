@@ -238,6 +238,7 @@ pub struct AgentStateTransition {
     pub completion_seq: Option<u64>,
     pub unseen_done: bool,
     pub session_ref: Option<String>,
+    pub exit_code: Option<i32>,
     pub reason: String,
     pub timestamp_ms: u64,
 }
@@ -272,6 +273,7 @@ struct ManagedAgentRecord {
     pid: Option<u32>,
     running: bool,
     stopped: bool,
+    stopped_seq: Option<u64>,
     exit_code: Option<i32>,
     output_lines: VecDeque<String>,
     stdout_partial: String,
@@ -488,6 +490,7 @@ impl ManagedAgentRecord {
             completion_seq: self.arbiter.completion_seq(),
             unseen_done: self.arbiter.unseen_done(),
             session_ref: self.arbiter.session_ref().map(ToString::to_string),
+            exit_code: self.exit_code,
             reason: reason.into(),
             timestamp_ms: now_ms(),
         }
@@ -504,20 +507,20 @@ struct SupervisorInner {
 }
 
 impl SupervisorInner {
-    fn prune_stopped_agents(&mut self) {
+    fn prune_stopped_agents(&mut self, protect_id: Option<&str>) {
         let stopped_count = self.agents.values().filter(|r| r.stopped).count();
         if stopped_count <= MAX_RETAINED_STOPPED_AGENTS {
             return;
         }
         let excess = stopped_count - MAX_RETAINED_STOPPED_AGENTS;
-        let mut stopped_ids: Vec<(u64, String)> = self
+        let mut stopped_ids: Vec<(u64, u64, String)> = self
             .agents
             .values()
-            .filter(|r| r.stopped)
-            .map(|r| (r.order_seq, r.id.clone()))
+            .filter(|r| r.stopped && protect_id != Some(r.id.as_str()))
+            .map(|r| (r.stopped_seq.unwrap_or(u64::MAX), r.order_seq, r.id.clone()))
             .collect();
-        stopped_ids.sort_by_key(|(seq, _)| *seq);
-        for (_, id) in stopped_ids.into_iter().take(excess) {
+        stopped_ids.sort_by_key(|(stopped_seq, order_seq, _)| (*stopped_seq, *order_seq));
+        for (_, _, id) in stopped_ids.into_iter().take(excess) {
             self.agents.remove(&id);
         }
     }
@@ -543,6 +546,7 @@ impl Drop for SupervisorInner {
 /// Thread-safe, async persistent multi-harness session supervisor.
 pub struct ManagedAgentSupervisor {
     next_id: AtomicU64,
+    next_stopped_seq: AtomicU64,
     inner: Arc<StdMutex<SupervisorInner>>,
     transitions_tx: broadcast::Sender<AgentStateTransition>,
 }
@@ -562,6 +566,7 @@ impl ManagedAgentSupervisor {
         let (transitions_tx, _) = broadcast::channel(512);
         Self {
             next_id: AtomicU64::new(1),
+            next_stopped_seq: AtomicU64::new(1),
             inner: Arc::new(StdMutex::new(SupervisorInner {
                 registry: Arc::new(registry),
                 socket_path: None,
@@ -821,6 +826,7 @@ impl ManagedAgentSupervisor {
             pid,
             running: true,
             stopped: false,
+            stopped_seq: None,
             exit_code: None,
             output_lines: VecDeque::new(),
             stdout_partial: String::new(),
@@ -851,6 +857,10 @@ impl ManagedAgentSupervisor {
             guard.agents.insert(id.clone(), record);
             (info, tr, listener)
         };
+
+        // Emit `started` BEFORE spawning readers/exit reaper so listeners (e.g. DAG dispatch start)
+        // ALWAYS observe `started` strictly before any fast `process_exited` or `screen_output`!
+        self.emit_transition(listener, transition);
 
         // Spawn background stdout/stderr readers & exit reaper holding Weak<SupervisorInner>
         // so dropping ManagedAgentSupervisor immediately breaks cycles and reaps child processes.
@@ -919,6 +929,7 @@ impl ManagedAgentSupervisor {
                         if rec.stopped {
                             None
                         } else {
+                            let was_running = rec.running;
                             rec.running = false;
                             rec.exit_code = exit_code;
                             rec.updated_ms = now_ms();
@@ -927,7 +938,7 @@ impl ManagedAgentSupervisor {
                             input.exit_code = exit_code;
                             let dec = rec.arbiter.evaluate_with_registry(&input, &reg);
                             rec.notify_watch();
-                            if dec.changed {
+                            if dec.changed || was_running {
                                 Some(rec.make_transition(dec.previous_state, "process_exited"))
                             } else {
                                 None
@@ -964,7 +975,6 @@ impl ManagedAgentSupervisor {
             }
         }
 
-        self.emit_transition(listener, transition);
         Ok(info)
     }
 
@@ -1309,31 +1319,36 @@ impl ManagedAgentSupervisor {
 
         // Phase 2: await settled `Idle | Done | Blocked` (or process stop/exit) up to `deadline`.
         // Guard against premature settle when Phase 1 woke only on `output_seq > pre_output_seq`
-        // with unchanged `Idle` state: require either a real state transition (`state_change_seq > pre_seq`
-        // entering Working/Blocked/Done) OR a short quiet-settle window after output stops.
+        // with unchanged settled state: only enter the quiet-settle window when settled and
+        // `state_change_seq == pre_seq`; otherwise await watch updates unconditionally so an
+        // active `Working` agent or continuous output past `deadline` never settles prematurely.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let phase2 = tokio::time::timeout(remaining, async {
             loop {
-                let snap = *watch_rx.borrow();
+                let snap = *watch_rx.borrow_and_update();
                 if snap.stopped || !snap.running {
                     return;
                 }
-                if snap.state_change_seq > pre_seq {
-                    if snap.state.is_settled() {
-                        return;
-                    }
+                if !snap.state.is_settled() {
                     if watch_rx.changed().await.is_err() {
                         return;
                     }
                     continue;
                 }
+                if snap.state_change_seq > pre_seq {
+                    return;
+                }
 
-                // State has not transitioned yet (`state_change_seq == pre_seq`); wait through
-                // a quiet window after output stops so early echo lines before `Working` never
-                // prematurely satisfy Phase 2.
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let quiet = Duration::from_millis(QUIET_SETTLE_MS).min(rem);
-                match tokio::time::timeout(quiet, watch_rx.changed()).await {
+                // Settled state with unchanged `state_change_seq == pre_seq`: wait through a full
+                // `QUIET_SETTLE_MS` window after output stops so early echo lines before `Working`
+                // never prematurely satisfy Phase 2, and continuous output past `deadline` triggers
+                // the outer `agent_wait_timeout`.
+                match tokio::time::timeout(
+                    Duration::from_millis(QUIET_SETTLE_MS),
+                    watch_rx.changed(),
+                )
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => return,
                 }
@@ -1439,6 +1454,9 @@ impl ManagedAgentSupervisor {
                 let prev = rec.arbiter.state();
                 rec.stopped = true;
                 rec.running = false;
+                if rec.stopped_seq.is_none() {
+                    rec.stopped_seq = Some(self.next_stopped_seq.fetch_add(1, Ordering::Relaxed));
+                }
                 rec.updated_ms = now_ms();
                 if matches!(
                     prev,
@@ -1465,7 +1483,6 @@ impl ManagedAgentSupervisor {
             if guard.active_names.get(&name_to_release).map(String::as_str) == Some(id.as_str()) {
                 guard.active_names.remove(&name_to_release);
             }
-            guard.prune_stopped_agents();
             (
                 id,
                 child_handle,
@@ -1480,27 +1497,44 @@ impl ManagedAgentSupervisor {
         for h in reader_tasks {
             h.abort();
         }
+        let mut killed_exit_code: Option<i32> = None;
+        let mut waited_child = false;
         if let Some(child_mu) = child_handle {
             let mut child_guard = child_mu.lock().await;
             if let Some(mut child) = child_guard.take() {
                 let _ = child.start_kill();
-                let code = tokio::time::timeout(Duration::from_millis(500), child.wait())
+                killed_exit_code = tokio::time::timeout(Duration::from_millis(500), child.wait())
                     .await
                     .ok()
                     .and_then(std::result::Result::ok)
                     .and_then(|s| s.code());
-                if let Ok(mut guard) = self.inner.lock()
-                    && let Some(rec) = guard.agents.get_mut(&agent_id)
-                {
-                    rec.exit_code = code;
-                }
+                waited_child = true;
             }
         }
+
+        let info = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ArahError::Runtime("managed agent supervisor lock poisoned".into()))?;
+            if waited_child && let Some(rec) = guard.agents.get_mut(&agent_id) {
+                rec.exit_code = killed_exit_code;
+            }
+            let info = guard
+                .agents
+                .get(&agent_id)
+                .map(ManagedAgentRecord::snapshot_info)
+                .ok_or_else(|| {
+                    ArahError::Orchestration(format!("agent_not_found: '{agent_id}'"))
+                })?;
+            guard.prune_stopped_agents(Some(&agent_id));
+            info
+        };
 
         if let Some(ev) = transition {
             self.emit_transition(listener, ev);
         }
-        self.get_agent(&agent_id).await
+        Ok(info)
     }
 
     /// Cleanly terminates all active managed agents (invoked on daemon shutdown).
@@ -2058,6 +2092,175 @@ mod tests {
         assert_eq!(r2.agent.state, AgentLifecycleState::Done);
         assert!(r2.output_tail.iter().any(|l| l.contains("FINAL:second")));
 
+        sup.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn iter3_stop_agent_evicts_oldest_stopped_and_never_evicts_self() {
+        let tmp = TempDir::new().unwrap();
+        let sup = ManagedAgentSupervisor::new();
+
+        // Start ag_1 first and keep it running while > MAX_RETAINED_STOPPED_AGENTS others stop.
+        let oldest = sup
+            .start_agent("long_lived", "claude", tmp.path(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(oldest.id, "ag_1");
+
+        let mut stopped_ids = Vec::new();
+        for i in 0..(MAX_RETAINED_STOPPED_AGENTS + 5) {
+            let a = sup
+                .start_agent(format!("ephemeral_{i}"), "claude", tmp.path(), None, None)
+                .await
+                .unwrap();
+            let s = sup.stop_agent(&a.id).await.unwrap();
+            assert!(s.stopped);
+            stopped_ids.push(a.id);
+        }
+
+        // Stopping `ag_1` must succeed (never evicting itself!) and evict oldest-stopped entries.
+        let stopped_oldest = sup.stop_agent(&oldest.id).await.unwrap();
+        assert_eq!(stopped_oldest.id, "ag_1");
+        assert!(stopped_oldest.stopped);
+        assert!(sup.get_agent(&oldest.id).await.is_ok());
+
+        // Earliest stopped ephemeral agents must have been pruned, keeping stopped count capped.
+        assert!(sup.get_agent(&stopped_ids[0]).await.is_err());
+        let all = sup.list_agents().await;
+        assert_eq!(
+            all.iter().filter(|a| a.stopped).count(),
+            MAX_RETAINED_STOPPED_AGENTS
+        );
+    }
+
+    #[tokio::test]
+    async fn iter3_prompt_phase2_waits_for_working_and_times_out_on_continuous_idle_output() {
+        let tmp = TempDir::new().unwrap();
+        let sup = Arc::new(ManagedAgentSupervisor::new());
+
+        // Case (a): Already Working agent emits output without changing state_change_seq;
+        // Phase 2 must NOT settle via the 250ms quiet shortcut and must wait until Done.
+        let w = sup
+            .start_agent("busy_agent", "claude", tmp.path(), None, None)
+            .await
+            .unwrap();
+        sup.report_agent_state(&w.id, 1, AgentLifecycleState::Working, None)
+            .await
+            .unwrap();
+
+        let sup_bg = Arc::clone(&sup);
+        let wid = w.id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = sup_bg.push_output_chunk(&wid, "still working...\n").await;
+            // Stay silent > QUIET_SETTLE_MS (250ms) while still Working before finishing!
+            tokio::time::sleep(Duration::from_millis(360)).await;
+            let _ = sup_bg
+                .report_agent_state(&wid, 2, AgentLifecycleState::Done, None)
+                .await;
+        });
+
+        let res = sup
+            .prompt_agent_with_stall_timeout(&w.id, "status", true, Some(2_000), Some(500))
+            .await
+            .unwrap();
+        assert_eq!(res.agent.state, AgentLifecycleState::Done);
+        assert!(res.settled);
+
+        // Case (b): Continuous output while Idle past total_ms MUST return agent_wait_timeout.
+        let chatty = sup
+            .start_agent("chatty_idle", "generic", tmp.path(), None, None)
+            .await
+            .unwrap();
+        let sup_chatty = Arc::clone(&sup);
+        let cid = chatty.id.clone();
+        let emitter = tokio::spawn(async move {
+            for i in 0..20 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if sup_chatty
+                    .push_output_chunk(&cid, &format!("tick {i}\n"))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let timeout_err = sup
+            .prompt_agent_with_stall_timeout(&chatty.id, "go", true, Some(300), Some(200))
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err.to_string().contains("agent_wait_timeout"),
+            "expected agent_wait_timeout, got: {timeout_err}"
+        );
+        emitter.abort();
+        sup.stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn iter3_fast_child_exit_from_idle_emits_process_exited_with_exit_code() {
+        let tmp = TempDir::new().unwrap();
+        let sup = ManagedAgentSupervisor::new();
+        let mut rx = sup.subscribe_transitions();
+
+        let fast_ok = sup
+            .start_agent(
+                "fast_ok",
+                "generic",
+                tmp.path(),
+                Some(vec!["sh".into(), "-c".into(), "exit 0".into()]),
+                Some("node_ok".into()),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_ok_exit = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Ok(tr)) if tr.agent_id == fast_ok.id && tr.reason == "process_exited" => {
+                    assert_eq!(tr.exit_code, Some(0));
+                    saw_ok_exit = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_ok_exit, "missing process_exited transition for fast_ok");
+
+        let fast_fail = sup
+            .start_agent(
+                "fast_fail",
+                "generic",
+                tmp.path(),
+                Some(vec!["sh".into(), "-c".into(), "exit 7".into()]),
+                Some("node_fail".into()),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_fail_exit = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Ok(tr)) if tr.agent_id == fast_fail.id && tr.reason == "process_exited" => {
+                    assert_eq!(tr.exit_code, Some(7));
+                    saw_fail_exit = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            saw_fail_exit,
+            "missing process_exited transition for fast_fail"
+        );
         sup.stop_all().await;
     }
 }

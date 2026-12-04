@@ -20,9 +20,10 @@
 //!   `arah.require_report_guard`), TTSR rules, and `arah://` VFS resources
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -558,6 +559,7 @@ _verifier_state = {"epoch": int(_inp["epoch"]), "objective": str(_inp["objective
     // 5. arah_verifier_render_report (live sealed ReportGuard inside Verifier OS PID)
     {
         let h = Arc::clone(handle);
+        let ws = workspace.to_path_buf();
         pipe.register_tool(
             ToolSpec {
                 name: "arah_verifier_render_report".into(),
@@ -592,9 +594,35 @@ _verifier_state = {"epoch": int(_inp["epoch"]), "objective": str(_inp["objective
             },
             Arc::new(move |args| {
                 let h = Arc::clone(&h);
+                let ws = ws.clone();
                 Box::pin(async move {
+                    let mut sanitized_args = args.clone();
+                    if let Some(obj) = sanitized_args.as_object_mut() {
+                        obj.remove("_exposure_receipt_file_path");
+                        if let Some(Value::String(raw_rcpt)) = obj.get("exposure_receipt").cloned() {
+                            let trimmed = raw_rcpt.trim();
+                            if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                                if is_python_ident(trimmed) {
+                                    if ws.join(trimmed).symlink_metadata().is_ok() {
+                                        let resolved =
+                                            resolve_workspace_path_contained(&ws, trimmed)?;
+                                        obj.insert(
+                                            "_exposure_receipt_file_path".into(),
+                                            json!(resolved.display().to_string()),
+                                        );
+                                    }
+                                } else {
+                                    let resolved = resolve_workspace_path_contained(&ws, trimmed)?;
+                                    obj.insert(
+                                        "_exposure_receipt_file_path".into(),
+                                        json!(resolved.display().to_string()),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let code = build_py_script(
-                        &args,
+                        &sanitized_args,
                         r#"
 import os
 import arah
@@ -639,14 +667,15 @@ def _arah_render_report(_inp):
     )
     _exp_label = str(_inp.get("exposure_label") or "observed")
     _exp_rcpt_raw = _inp.get("exposure_receipt")
+    _exp_rcpt_file = _inp.get("_exposure_receipt_file_path")
     _exp_panel = _inp.get("exposure_panel")
     _exp_rcpt = _exp_rcpt_raw
     if isinstance(_exp_rcpt_raw, str):
         if _exp_rcpt_raw in globals():
             _exp_rcpt = globals()[_exp_rcpt_raw]
-        elif os.path.exists(_exp_rcpt_raw):
+        elif isinstance(_exp_rcpt_file, str) and os.path.exists(_exp_rcpt_file):
             from arah.meter import ExposureLedger
-            _exp_rcpt = ExposureLedger.load(_exp_rcpt_raw)
+            _exp_rcpt = ExposureLedger.load(_exp_rcpt_file)
     _rec = LedgerRecord.from_artifact_claim(
         _cid,
         _ac,
@@ -3269,11 +3298,11 @@ fn register_arah_guards(
     if config.arah.require_experiment_plan_for_compute {
         let planned = Arc::clone(&handle.experiment_plan_consulted);
         let shell_compute_re = Regex::new(
-            r"(?i)(?:^|[;&|\n]\s*)(?:(?:env\s+)?(?:[A-Za-z_]\w*=\S+\s+)*)?(?:runpodctl|sbatch|srun|modal\s+run|sky\s+launch|torchrun|accelerate\s+launch|ssh\s+\S+[^\n;&|]*(?:nvidia-smi|python|torch|cuda))",
+            r#"(?i)(?:^|[\s;|&/'"`(\n])(?:(?:runpodctl|sbatch|srun|torchrun|deepspeed|accelerate\s+launch|modal\s+run|sky\s+launch)\b|-m\s+(?:torch\.distributed\.(?:run|launch)|accelerate\.commands\.launch|deepspeed(?:\.launcher\.runner)?)\b|ssh\s+\S+[^\n;&|]*(?:nvidia-smi|python|torch|cuda))"#,
         )
         .expect("valid regex");
         let py_compute_re = Regex::new(
-            r"(?i)(\brunpodctl\b|\brunpod\b|\bsbatch\b|\bsrun\b|\bmodal\s+run\b|\bsky\s+launch\b|\btorchrun\b|\baccelerate\s+launch\b|launch_redundant_correlated_compute|unverified_correlated_stream_compute|\bremote_pod\b)",
+            r"(?i)(\brunpodctl\b|\brunpod\b|\bsbatch\b|\bsrun\b|\bmodal\s+run\b|\bsky\s+launch\b|\btorchrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|torch\.distributed\.(?:run|launch)|accelerate\.commands\.launch|launch_redundant_correlated_compute|unverified_correlated_stream_compute|\bremote_pod\b)",
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
@@ -3317,26 +3346,7 @@ fn register_arah_guards(
     // 5. Monotonic Guard: require sealed ReportGuard before writing final claims/report artifacts
     if config.security.require_report_guard {
         let rendered = Arc::clone(&handle.sealed_report_rendered);
-        let report_path_re = Regex::new(
-            r"(?i)(?:^|[/\\])(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html)$",
-        )
-        .expect("valid regex");
-        let shell_report_write_re = Regex::new(
-            r#"(?i)(?:>>?\s*|\btee\b(?:\s+-[a-zA-Z]+)*\s+)["']?((?:[^\s"'|;&>]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']?(?:\s|[;&|]|$)"#,
-        )
-        .expect("valid regex");
-        let py_open_write_re = Regex::new(
-            r#"(?i)\bopen\s*\(\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']\s*\)?\s*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["']"#,
-        )
-        .expect("valid regex");
-        let py_path_write_re = Regex::new(
-            r#"(?i)(?:pathlib\.)?Path\s*\(\s*[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']\s*\)\s*\.(?:write_text|write_bytes|open\s*\(\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["'])"#,
-        )
-        .expect("valid regex");
-        let py_var_path_re = Regex::new(
-            r#"(?i)\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?(?:final_?report|report|summary_?report|scientific_?report|paper|manuscript|claims|verified_claims|claim_ledger|model_card)\.(?:md|markdown|json|tex|txt|html))["']"#,
-        )
-        .expect("valid regex");
+        let matchers = ReportGuardMatchers::new();
         pipe.add_monotonic_guard(
             "arah.require_report_guard",
             Arc::new(move |req| {
@@ -3349,49 +3359,22 @@ fn register_arah_guards(
                             .arguments
                             .get("path")
                             .and_then(Value::as_str)
-                            .filter(|p| {
-                                report_path_re.is_match(p) && !is_excluded_non_report_path(p)
-                            })
-                            .map(str::to_string),
+                            .and_then(|p| matchers.match_file_path(p)),
                         "shell_run" => req
                             .arguments
                             .get("command")
                             .and_then(Value::as_str)
-                            .and_then(|cmd| {
-                                shell_report_write_re
-                                    .captures_iter(cmd)
-                                    .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
-                                    .find(|p| !is_excluded_non_report_path(p))
-                                    .map(str::to_string)
-                            }),
+                            .and_then(|cmd| matchers.match_shell(cmd)),
+                        "continual_refine" => req
+                            .arguments
+                            .get("verifier_command")
+                            .and_then(Value::as_str)
+                            .and_then(|cmd| matchers.match_shell(cmd)),
                         "python_repl" => req
                             .arguments
                             .get("code")
                             .and_then(Value::as_str)
-                            .and_then(|code| {
-                                py_open_write_re
-                                    .captures_iter(code)
-                                    .chain(py_path_write_re.captures_iter(code))
-                                    .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
-                                    .find(|p| !is_excluded_non_report_path(p))
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        py_var_path_re.captures_iter(code).find_map(|cap| {
-                                            let var = cap.get(1)?.as_str();
-                                            let path = cap.get(2)?.as_str();
-                                            if is_excluded_non_report_path(path) {
-                                                return None;
-                                            }
-                                            let writes_var = code
-                                                .contains(&format!("{var}.write_text("))
-                                                || code.contains(&format!("{var}.write_bytes("))
-                                                || code.contains(&format!("{var}.open("))
-                                                || code.contains(&format!("open({var},"))
-                                                || code.contains(&format!("open({var} ,"));
-                                            writes_var.then(|| path.to_string())
-                                        })
-                                    })
-                            }),
+                            .and_then(|code| matchers.match_python(code)),
                         _ => None,
                     }
                 };
@@ -3559,11 +3542,26 @@ fn register_arah_ttsr(svc: &Arc<CoreServices>) {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn experiment_plan_approves_compute(val: &Value) -> bool {
-    let has_selected = val
-        .get("selected_candidate")
-        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
-    let should_escalate = val.get("should_escalate_compute").and_then(Value::as_bool) == Some(true);
-    has_selected || should_escalate
+    match val.get("should_escalate_compute").and_then(Value::as_bool) {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            if let Some(verdict) = val.get("selected_verdict").and_then(Value::as_str) {
+                let vl = verdict.to_ascii_lowercase();
+                if vl.contains("cpu")
+                    || vl.contains("stop")
+                    || vl.contains("reject")
+                    || vl.contains("skip")
+                {
+                    return false;
+                }
+            }
+            val.get("selected_candidate")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|cand| !cand.is_empty() && !cand.to_ascii_lowercase().contains("cpu"))
+        }
+    }
 }
 
 fn mcp_experiment_plan_approves_compute(val: &Value) -> bool {
@@ -3591,10 +3589,223 @@ fn mcp_experiment_plan_approves_compute(val: &Value) -> bool {
     false
 }
 
+const REPORT_BASENAME_PATTERN: &str = r"(?:final_?report|report|summary|scientific_?report|findings|results|paper|manuscript|claims|verified_claims|claim_ledger|model_card)[A-Za-z0-9._-]*\.(?:md|markdown|json|tex|txt|html)";
+
+struct ReportGuardMatchers {
+    report_path_re: Regex,
+    shell_redirect_re: Regex,
+    shell_cp_mv_re: Regex,
+    shell_dd_re: Regex,
+    py_open_write_re: Regex,
+    py_path_write_re: Regex,
+    py_var_path_re: Regex,
+}
+
+impl ReportGuardMatchers {
+    fn new() -> Self {
+        Self {
+            report_path_re: Regex::new(&format!(r"(?i)(?:^|[/\\]){REPORT_BASENAME_PATTERN}$"))
+                .expect("valid regex"),
+            shell_redirect_re: Regex::new(&format!(
+                r#"(?i)(?:>>?\s*|\btee\b[^\n;&|]*?\s+)["']?((?:[^\s"'|;&>]*[/\\])?{REPORT_BASENAME_PATTERN})["']?(?:\s|[;&|\n]|$)"#
+            ))
+            .expect("valid regex"),
+            shell_cp_mv_re: Regex::new(&format!(
+                r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?\s+["']?((?:[^\s"'|;&>]*[/\\])?{REPORT_BASENAME_PATTERN})["']?(?:\s+2>&1|\s+\d*>>?\S+)*\s*(?:[;&|\n]|$)"#
+            ))
+            .expect("valid regex"),
+            shell_dd_re: Regex::new(&format!(
+                r#"(?i)\bdd\b[^\n;&|]*?\bof=["']?((?:[^\s"'|;&>]*[/\\])?{REPORT_BASENAME_PATTERN})["']?(?:\s|[;&|\n]|$)"#
+            ))
+            .expect("valid regex"),
+            py_open_write_re: Regex::new(&format!(
+                r#"(?i)\bopen\s*\(\s*(?:file\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["']"#
+            ))
+            .expect("valid regex"),
+            py_path_write_re: Regex::new(&format!(
+                r#"(?i)(?:pathlib\.)?Path\s*\(\s*[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)\s*\.(?:write_text|write_bytes|open\s*\(\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["'])"#
+            ))
+            .expect("valid regex"),
+            py_var_path_re: Regex::new(&format!(
+                r#"(?i)\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']"#
+            ))
+            .expect("valid regex"),
+        }
+    }
+
+    fn match_file_path(&self, path: &str) -> Option<String> {
+        let (norm, _) = normalize_lexical_path(path);
+        if (self.report_path_re.is_match(path) || self.report_path_re.is_match(&norm))
+            && !is_excluded_non_report_path(path)
+        {
+            Some(path.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn match_python(&self, code: &str) -> Option<String> {
+        self.py_open_write_re
+            .captures_iter(code)
+            .chain(self.py_path_write_re.captures_iter(code))
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+            .find(|p| !is_excluded_non_report_path(p))
+            .map(str::to_string)
+            .or_else(|| {
+                self.py_var_path_re.captures_iter(code).find_map(|cap| {
+                    let var = cap.get(1)?.as_str();
+                    let path = cap.get(2)?.as_str();
+                    if is_excluded_non_report_path(path) {
+                        return None;
+                    }
+                    let writes_var = code.contains(&format!("{var}.write_text("))
+                        || code.contains(&format!("{var}.write_bytes("))
+                        || code.contains(&format!("{var}.open("))
+                        || code.contains(&format!("open({var},"))
+                        || code.contains(&format!("open({var} ,"));
+                    writes_var.then(|| path.to_string())
+                })
+            })
+    }
+
+    fn match_shell(&self, cmd: &str) -> Option<String> {
+        let direct = self
+            .shell_redirect_re
+            .captures_iter(cmd)
+            .chain(self.shell_cp_mv_re.captures_iter(cmd))
+            .chain(self.shell_dd_re.captures_iter(cmd))
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+            .find(|p| !is_excluded_non_report_path(p))
+            .map(str::to_string);
+        if direct.is_some() {
+            return direct;
+        }
+        let unescaped = cmd.replace("\\\"", "\"").replace("\\'", "'");
+        self.match_python(&unescaped)
+    }
+}
+
+fn normalize_lexical_path(raw: &str) -> (String, bool) {
+    let is_abs = raw.starts_with('/') || raw.starts_with('\\');
+    let mut stack: Vec<&str> = Vec::new();
+    let mut escaped = false;
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    escaped = true;
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    let normalized = if is_abs { format!("/{joined}") } else { joined };
+    (normalized, escaped)
+}
+
 fn is_excluded_non_report_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/").to_ascii_lowercase();
-    norm.split('/')
+    let (norm, escaped) = normalize_lexical_path(path);
+    if escaped {
+        return false;
+    }
+    norm.to_ascii_lowercase()
+        .split('/')
         .any(|seg| matches!(seg, "tests" | "fixtures" | "schemas" | "coverage"))
+}
+
+fn is_python_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn resolve_workspace_path_contained(workspace: &Path, raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ArahError::Security(
+            "workspace path must be non-empty".into(),
+        ));
+    }
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        let mut norm = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(pref) => norm.push(pref.as_os_str()),
+                Component::RootDir => norm.push(comp.as_os_str()),
+                Component::Normal(seg) => norm.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    norm.pop();
+                }
+            }
+        }
+        norm
+    } else {
+        let mut rel = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => rel.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !rel.pop() {
+                        return Err(ArahError::Security(format!(
+                            "relative path escape denied: '{trimmed}' escapes workspace '{}'",
+                            ws_canon.display()
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        ws_canon.join(rel)
+    };
+
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        if let Ok(lmeta) = fs::symlink_metadata(existing)
+            && lmeta.file_type().is_symlink()
+        {
+            return Err(ArahError::Security(format!(
+                "workspace path escape denied: '{trimmed}' traverses dangling symlink '{}'",
+                existing.display()
+            )));
+        }
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let canon_ancestor = fs::canonicalize(existing).map_err(|e| {
+        ArahError::Security(format!(
+            "path '{trimmed}' ancestor '{}' could not be canonicalized: {e}",
+            existing.display()
+        ))
+    })?;
+    let mut resolved = canon_ancestor;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if !resolved.starts_with(&ws_canon) {
+        return Err(ArahError::Security(format!(
+            "workspace path escape denied: '{trimmed}' resolves to '{}' outside workspace '{}'",
+            resolved.display(),
+            ws_canon.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 fn normalize_digest_mode(raw: &str) -> Result<&'static str> {

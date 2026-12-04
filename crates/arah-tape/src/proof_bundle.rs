@@ -206,9 +206,23 @@ impl ProofBundleBuilder {
             failed_stages.push("empty_links".to_string());
         }
 
+        let has_lean_toolchain = self
+            .tape_receipt
+            .lean_toolchain
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_tape_graph_stage = self.links.iter().any(|l| l.stage == ProofStage::TapeGraph);
+        let has_passing_lean_link = self
+            .links
+            .iter()
+            .any(|l| l.stage == ProofStage::Lean4Formal && l.passed);
+
         let verdict = if !failed_stages.is_empty() {
             ProofVerdict::Rejected { failed_stages }
-        } else if self.tape_receipt.level == VerificationLevel::Formal {
+        } else if self.tape_receipt.level == VerificationLevel::Formal
+            && has_lean_toolchain
+            && (!has_tape_graph_stage || has_passing_lean_link)
+        {
             ProofVerdict::FormallyCertified
         } else {
             ProofVerdict::VerifiedEmpirical
@@ -315,6 +329,33 @@ impl ProofCarryingBundle {
             if !link.passed {
                 violations.push(format!("link {idx} ({:?}) did not pass", link.stage));
             }
+            if link.worker_pid == 0 {
+                violations.push(format!(
+                    "link {idx} ({:?}) has invalid worker_pid 0 (must be a live OS process)",
+                    link.stage
+                ));
+            }
+            match link.actor_role.as_str() {
+                "demotic" if link.worker_pid != self.process_isolation.demotic_pid => {
+                    violations.push(format!(
+                        "link {idx} ({:?}) actor_role='demotic' worker_pid {} does not match process_isolation.demotic_pid {}",
+                        link.stage, link.worker_pid, self.process_isolation.demotic_pid
+                    ));
+                }
+                "arah_verifier" if link.worker_pid != self.process_isolation.arah_verifier_pid => {
+                    violations.push(format!(
+                        "link {idx} ({:?}) actor_role='arah_verifier' worker_pid {} does not match process_isolation.arah_verifier_pid {}",
+                        link.stage, link.worker_pid, self.process_isolation.arah_verifier_pid
+                    ));
+                }
+                "arah_author" if link.worker_pid != self.process_isolation.arah_author_pid => {
+                    violations.push(format!(
+                        "link {idx} ({:?}) actor_role='arah_author' worker_pid {} does not match process_isolation.arah_author_pid {}",
+                        link.stage, link.worker_pid, self.process_isolation.arah_author_pid
+                    ));
+                }
+                _ => {}
+            }
             if let (Some(store), Some(uid)) = (tape, link.tape_uid.as_deref()) {
                 match store.get_value(uid) {
                     Ok(val) => match arah_canonical_sha256(&val) {
@@ -366,12 +407,33 @@ impl ProofCarryingBundle {
             Err(e) => violations.push(format!("bundle_digest recomputation failed: {e}")),
         }
 
-        if matches!(self.verdict, ProofVerdict::FormallyCertified)
-            && self.tape_receipt.level != VerificationLevel::Formal
-        {
-            violations.push(
-                "verdict claims FormallyCertified but tape_receipt.level is not Formal".into(),
-            );
+        if matches!(self.verdict, ProofVerdict::FormallyCertified) {
+            if self.tape_receipt.level != VerificationLevel::Formal {
+                violations.push(
+                    "verdict claims FormallyCertified but tape_receipt.level is not Formal".into(),
+                );
+            }
+            let has_lean_toolchain = self
+                .tape_receipt
+                .lean_toolchain
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_lean_toolchain {
+                violations.push(
+                    "verdict claims FormallyCertified but tape_receipt.lean_toolchain is missing or empty"
+                        .into(),
+                );
+            }
+            let has_tape_graph_stage = self.links.iter().any(|l| l.stage == ProofStage::TapeGraph);
+            let has_passing_lean_link = self
+                .links
+                .iter()
+                .any(|l| l.stage == ProofStage::Lean4Formal && l.passed);
+            if has_tape_graph_stage && !has_passing_lean_link {
+                violations.push(
+                    "verdict claims FormallyCertified without a passing Lean4Formal link".into(),
+                );
+            }
         }
         if matches!(self.verdict, ProofVerdict::Rejected { .. }) {
             violations.push("bundle verdict is Rejected".into());

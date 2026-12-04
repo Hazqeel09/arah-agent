@@ -23,11 +23,18 @@ pub const FORBIDDEN_AUTHOR_KEYS: &[&str] = &[
     "_secret_token",
     "holdout_score",
     "holdout_scores",
+    "holdout_metrics",
     "holdout_logits",
     "holdout_predictions",
     "holdout_labels",
     "holdout_split",
     "raw_holdout",
+    "held_out_score",
+    "held_out_scores",
+    "held_out_metrics",
+    "held_out_logits",
+    "held_out_predictions",
+    "held_out_labels",
     // Arah v1.2.0 `_FORBIDDEN_RAW_GATE_KEYS` (complete 26-key parity!)
     "gate_raw",
     "raw_gate",
@@ -64,8 +71,15 @@ const ALWAYS_BLOCKED_SECRET_KEYS: &[&str] = &[
     "holdout_labels",
     "holdout_scores",
     "holdout_score",
+    "holdout_metrics",
     "holdout_split",
     "raw_holdout",
+    "held_out_score",
+    "held_out_scores",
+    "held_out_metrics",
+    "held_out_logits",
+    "held_out_predictions",
+    "held_out_labels",
     "raw_gate_scores",
     "edit_gate_scores",
     "baseline_gate_scores",
@@ -149,6 +163,86 @@ fn normalize_for_leak_scan(raw: &str) -> String {
     out
 }
 
+/// Strips invisible Unicode format/control/bidi characters, lowercases ASCII, and removes
+/// all whitespace and identifier separators (`-`, `.`, `/`, `_`) so camelCase and
+/// underscore-stripped keys (`rawGateScores`, `sealingToken`, `heldOutMetrics`) match.
+fn compact_for_leak_scan(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_invisible_or_control(ch) {
+            continue;
+        }
+        let lc = ch.to_ascii_lowercase();
+        if !lc.is_whitespace() && !matches!(lc, '-' | '.' | '/' | '_') {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// Strips invisible Unicode format/control/bidi chars and identifier separators (`-`, `.`, `/`, `_`),
+/// preserving whitespace so camelCase/separated identifiers in text match without gluing unrelated words.
+fn compact_ident_only(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_invisible_or_control(ch) {
+            continue;
+        }
+        let lc = ch.to_ascii_lowercase();
+        if !matches!(lc, '-' | '.' | '/' | '_') {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// Returns true if `text` contains any numeric literal/digit or standalone NaN/Inf token
+/// (used to prevent numeric score leaks from piggybacking on diagnostic protocol violation messages).
+fn contains_numeric_score_token(text: &str) -> bool {
+    if text.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
+        .any(|tok| {
+            matches!(
+                tok,
+                "nan" | "inf" | "-inf" | "+inf" | "infinity" | "-infinity" | "+infinity"
+            )
+        })
+}
+
+/// Detects `_seal` references or assignments (`'_seal'`, `"_seal"`, `._seal`, `_seal = ...`,
+/// `_seal: ...`) in stripped-lowercase text while ignoring benign words such as `is_sealed`.
+fn has_seal_marker_in_text(clean_lower: &str) -> bool {
+    if clean_lower.contains("'_seal'")
+        || clean_lower.contains("\"_seal\"")
+        || clean_lower.contains("._seal")
+    {
+        return true;
+    }
+    let bytes = clean_lower.as_bytes();
+    let needle = b"_seal";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_alnum {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns true for diagnostic protocol-certificate violation paths produced by
 /// `arah_protocol_certify` (`$.violations[i].code` / `.channel` / `.message`) and
 /// `synergy_proof_carrying_run` (`$.violations[i]`).
@@ -220,21 +314,28 @@ fn scan_value(value: &Value, path: &str) -> Result<()> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
+                let lower = strip_invisible_lowercase(k);
                 let norm = normalize_for_leak_scan(k);
-                for forbidden in FORBIDDEN_AUTHOR_KEYS {
-                    let matched = if *forbidden == "_seal" {
-                        lower == "_seal" || norm == "_seal"
-                    } else {
-                        lower == *forbidden
-                            || lower.contains(forbidden)
-                            || norm == *forbidden
-                            || norm.contains(forbidden)
-                    };
-                    if matched {
-                        return Err(ArahError::Security(format!(
-                            "ActorSandbox leak blocked: forbidden key '{k}' at '{path}.{k}' cannot cross from Verifier to Author"
-                        )));
+                let compact = compact_for_leak_scan(k);
+                if lower != "is_sealed" && norm != "is_sealed" && compact != "issealed" {
+                    for forbidden in FORBIDDEN_AUTHOR_KEYS {
+                        let matched = if *forbidden == "_seal" {
+                            lower == "_seal" || norm == "_seal"
+                        } else {
+                            let compact_forbidden: String =
+                                forbidden.chars().filter(|&c| c != '_').collect();
+                            lower == *forbidden
+                                || lower.contains(forbidden)
+                                || norm == *forbidden
+                                || norm.contains(forbidden)
+                                || compact == compact_forbidden
+                                || compact.contains(&compact_forbidden)
+                        };
+                        if matched {
+                            return Err(ArahError::Security(format!(
+                                "ActorSandbox leak blocked: forbidden key '{k}' at '{path}.{k}' cannot cross from Verifier to Author"
+                            )));
+                        }
                     }
                 }
                 scan_value(v, &format!("{path}.{k}"))?;
@@ -261,19 +362,16 @@ pub fn scan_text_for_leaks(text: &str, location: &str) -> Result<()> {
     }
     let clean_lower = strip_invisible_lowercase(text);
     let ident_norm = normalize_ident_only(text);
+    let compact_ident = compact_ident_only(text);
     let space_norm = normalize_for_leak_scan(text);
-    let has_structured_syntax =
-        text.contains('=') || text.contains(':') || text.contains('[') || text.contains('{');
     let diag_protocol_ok = is_diagnostic_protocol_violation_path(location)
-        && !has_numeric_or_container_leak_syntax(text);
+        && !has_numeric_or_container_leak_syntax(text)
+        && !contains_numeric_score_token(text);
+    let is_diag_message = diag_protocol_ok && location.ends_with(".message");
 
     for forbidden in FORBIDDEN_AUTHOR_KEYS {
         if *forbidden == "_seal" {
-            if clean_lower.contains("'_seal'")
-                || clean_lower.contains("\"_seal\"")
-                || clean_lower.contains("._seal")
-                || clean_lower.contains("_seal=")
-            {
+            if has_seal_marker_in_text(&clean_lower) {
                 return Err(ArahError::Security(format!(
                     "ActorSandbox leak blocked: forbidden marker '_seal' in {location}"
                 )));
@@ -281,9 +379,29 @@ pub fn scan_text_for_leaks(text: &str, location: &str) -> Result<()> {
             continue;
         }
 
+        let compact_forbidden: String = forbidden.chars().filter(|&c| c != '_').collect();
         let ident_hit = ident_norm.contains(forbidden);
-        let space_hit = has_structured_syntax && space_norm.contains(forbidden);
-        if !ident_hit && !space_hit {
+        let compact_hit = compact_ident.contains(&compact_forbidden);
+        let space_hit = space_norm.contains(forbidden);
+        if !ident_hit && !compact_hit && !space_hit {
+            continue;
+        }
+
+        if is_diag_message
+            && !ident_hit
+            && !compact_hit
+            && matches!(
+                *forbidden,
+                "gate_raw"
+                    | "raw_gate"
+                    | "raw_gate_score"
+                    | "raw_gate_scores"
+                    | "raw_score"
+                    | "raw_scores"
+                    | "gate_score"
+                    | "gate_scores"
+            )
+        {
             continue;
         }
 

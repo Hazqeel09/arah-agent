@@ -282,10 +282,7 @@ _early_out = None
 if not _pose_id and _inp.get("pose_path"):
     _load_resp = _dm_tb.call(
         "load_pose",
-        {
-            "path": str(_inp["pose_path"]),
-            "allow_chain_breaks": bool(_inp.get("allow_chain_breaks", True)),
-        },
+        {"path": str(_inp["pose_path"])},
     )
     if not _load_resp.ok:
         _early_out = sanitize_json_value(_load_resp.to_dict())
@@ -352,7 +349,7 @@ if _mode == "codesign":
     if not _params.get("pose_id") and _params.get("pose_path"):
         _lr = _dm_tb.call(
             "load_pose",
-            {"path": str(_params["pose_path"]), "allow_chain_breaks": True},
+            {"path": str(_params["pose_path"])},
         )
         if not _lr.ok:
             raise RuntimeError(f"Failed to load pose_path: {_lr.error_message}")
@@ -890,6 +887,7 @@ impl Plugin for DemoticPlugin {
         // 2. demotic_call (lossless sanitize_json_value(_resp.to_dict()) + shared _dm_tb!)
         {
             let h = Arc::clone(&handle);
+            let ws = svc.workspace.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "demotic_call".into(),
@@ -907,6 +905,7 @@ impl Plugin for DemoticPlugin {
                 },
                 Arc::new(move |args| {
                     let h = Arc::clone(&h);
+                    let ws = ws.clone();
                     Box::pin(async move {
                         let tool_name =
                             args.get("tool_name")
@@ -914,7 +913,9 @@ impl Plugin for DemoticPlugin {
                                 .ok_or_else(|| {
                                     ArahError::Runtime("demotic_call requires 'tool_name'".into())
                                 })?;
-                        let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        let mut call_args =
+                            args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        sanitize_demotic_call_output_paths(&ws, tool_name, &mut call_args)?;
                         let payload = serde_json::to_string(&json!({
                             "tool_name": tool_name,
                             "arguments": call_args,
@@ -931,7 +932,25 @@ impl Plugin for DemoticPlugin {
                         }
                         let resp_ok = res.value.get("ok").and_then(Value::as_bool) == Some(true);
                         if resp_ok && PREFLIGHT_DEMOTIC_TOOLS.contains(&tool_name) {
-                            h.preflight_completed.store(true, Ordering::SeqCst);
+                            let preflight_ok = if tool_name == "evaluate_preregistered_comparison" {
+                                res.value.pointer("/data/parity_ok").and_then(Value::as_bool)
+                                    == Some(true)
+                                    || res
+                                        .value
+                                        .pointer("/data/parity_report/parity_ok")
+                                        .and_then(Value::as_bool)
+                                        == Some(true)
+                                    || res
+                                        .value
+                                        .pointer("/data/parity/parity_ok")
+                                        .and_then(Value::as_bool)
+                                        == Some(true)
+                            } else {
+                                true
+                            };
+                            if preflight_ok {
+                                h.preflight_completed.store(true, Ordering::SeqCst);
+                            }
                         }
                         if resp_ok
                             && tool_name == "verify_minted_figure"
@@ -1204,6 +1223,7 @@ sanitize_json_value({
         {
             let h = Arc::clone(&handle);
             let tape = Arc::clone(&svc.tape);
+            let ws = svc.workspace.clone();
             let executor = Arc::new(TapeExecutor::new(Arc::clone(&tape)));
             pipe.register_tool(
                 ToolSpec {
@@ -1237,6 +1257,7 @@ sanitize_json_value({
                 },
                 Arc::new(move |args| {
                     let h = Arc::clone(&h);
+                    let ws = ws.clone();
                     let executor = Arc::clone(&executor);
                     Box::pin(async move {
                         let items = args
@@ -1253,11 +1274,12 @@ sanitize_json_value({
                             ));
                         }
 
-                        let batch_nonce = Uuid::new_v4().simple().to_string();
-                        let short_nonce = &batch_nonce[..12];
+                        let mutable_nonce = Uuid::new_v4().simple().to_string();
                         let mut nodes = Vec::new();
                         let mut slots = Vec::new();
                         let mut specs: BTreeMap<String, Value> = BTreeMap::new();
+                        let mut salts: BTreeMap<String, Value> = BTreeMap::new();
+                        let mut slot_ids_for_graph: Vec<String> = Vec::with_capacity(items.len());
                         for (idx, item) in items.iter().enumerate() {
                             let oid = item
                                 .get("oracle_id")
@@ -1266,8 +1288,12 @@ sanitize_json_value({
                                     ArahError::Runtime("oracle entry missing 'oracle_id'".into())
                                 })?;
                             let nid = format!("oracle_{idx}_{oid}");
-                            let sid = format!("slot_{idx}_{oid}_{short_nonce}");
+                            let salt = compute_oracle_cache_salt(&ws, item, &mutable_nonce);
+                            let spec_digest = arah_tape::arah_canonical_sha256(&salt)?;
+                            let sid = format!("slot_{idx}_{oid}_{}", &spec_digest[..12]);
+                            slot_ids_for_graph.push(sid.clone());
                             specs.insert(nid.clone(), item.clone());
+                            salts.insert(nid.clone(), salt);
                             slots.push(TapeSlot {
                                 slot_id: sid.clone(),
                                 chain_id: "demotic.oracle".into(),
@@ -1289,8 +1315,14 @@ sanitize_json_value({
                             });
                         }
 
+                        let batch_digest =
+                            arah_tape::arah_canonical_sha256(&json!(slot_ids_for_graph))?;
                         let ir = TapeGraphIR {
-                            graph_id: format!("demotic_batch_{}_{short_nonce}", nodes.len()),
+                            graph_id: format!(
+                                "demotic_batch_{}_{}",
+                                nodes.len(),
+                                &batch_digest[..12]
+                            ),
                             chains: vec![ChainSpec {
                                 chain_id: "demotic.oracle".into(),
                                 variance: Variance::Contravariant,
@@ -1307,7 +1339,7 @@ sanitize_json_value({
                         struct BatchOracleRunner {
                             h: Arc<DemoticServiceHandle>,
                             specs: BTreeMap<String, Value>,
-                            batch_nonce: String,
+                            salts: BTreeMap<String, Value>,
                         }
                         #[async_trait]
                         impl TapeNodeRunner for BatchOracleRunner {
@@ -1339,33 +1371,11 @@ sanitize_json_value({
                             }
 
                             fn node_cache_salt(&self, node: &NodeSpec) -> Option<Value> {
-                                let spec = self.specs.get(&node.node_id)?;
-                                let pose_file_digest = spec
-                                    .get("pose_path")
-                                    .and_then(Value::as_str)
-                                    .and_then(|pp| fs::read(pp).ok())
-                                    .map(|bytes| json!(arah_tape::sha256_hex(&bytes)))
-                                    .unwrap_or(Value::Null);
-                                Some(json!({
-                                    "oracle_id": spec.get("oracle_id").cloned().unwrap_or(Value::Null),
-                                    "config": spec.get("config").cloned().unwrap_or(Value::Null),
-                                    "pose_id": spec.get("pose_id").cloned().unwrap_or(Value::Null),
-                                    "pose_path": spec.get("pose_path").cloned().unwrap_or(Value::Null),
-                                    "pose_file_digest": pose_file_digest,
-                                    "candidate_pose_ids": spec.get("candidate_pose_ids").cloned().unwrap_or(Value::Null),
-                                    "sealed_holdout": spec.get("sealed_holdout").cloned().unwrap_or(Value::Null),
-                                    "seed": spec.get("seed").cloned().unwrap_or(Value::Null),
-                                    "budget_limit": spec.get("budget_limit").cloned().unwrap_or(Value::Null),
-                                    "batch_nonce": self.batch_nonce,
-                                }))
+                                self.salts.get(&node.node_id).cloned()
                             }
                         }
 
-                        let runner = Arc::new(BatchOracleRunner {
-                            h,
-                            specs,
-                            batch_nonce,
-                        });
+                        let runner = Arc::new(BatchOracleRunner { h, specs, salts });
                         let report = executor.execute(&ir, runner, None).await?;
                         Ok(serde_json::to_value(report)?)
                     })
@@ -1886,7 +1896,16 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                             ));
                         }
                         let mut out = res.value;
-                        h.preflight_completed.store(true, Ordering::SeqCst);
+                        let parity_ok = out.get("parity_ok").and_then(Value::as_bool) == Some(true)
+                            || out
+                                .pointer("/parity_report/parity_ok")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                            || out.pointer("/parity/parity_ok").and_then(Value::as_bool)
+                                == Some(true);
+                        if parity_ok {
+                            h.preflight_completed.store(true, Ordering::SeqCst);
+                        }
                         drop_tape_receipt(
                             &tape,
                             "demotic_preregistered_eval",
@@ -2030,6 +2049,23 @@ sanitize_json_value(_rep.to_dict() if hasattr(_rep, "to_dict") else {{
                                     .unwrap_or(".arah-agent/minted_figures")
                                     .to_string();
                                 let resolved_out = resolve_workspace_output_path(&ws, &raw_out)?;
+                                let raw_fig_id = obj
+                                    .get("figure_id")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        ArahError::Runtime(
+                                            "demotic_mint_figure(mode='mint') requires 'figure_id'"
+                                                .into(),
+                                        )
+                                    })?
+                                    .to_string();
+                                let safe_fig_id = validate_safe_figure_id(&raw_fig_id)?;
+                                verify_minted_figure_outputs_in_workspace(
+                                    &ws,
+                                    &resolved_out,
+                                    &safe_fig_id,
+                                )?;
+                                obj.insert("figure_id".into(), json!(safe_fig_id));
                                 obj.insert(
                                     "resolved_output_dir".into(),
                                     json!(resolved_out.display().to_string()),
@@ -2400,6 +2436,199 @@ pub(crate) fn validate_certifier_name(certifier: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_safe_figure_id(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ArahError::Security(format!(
+            "invalid figure_id '{raw}': must be 1..=128 ASCII characters matching ^[A-Za-z0-9_-]+$"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+fn verify_minted_figure_outputs_in_workspace(
+    workspace: &Path,
+    resolved_out_dir: &Path,
+    safe_figure_id: &str,
+) -> Result<()> {
+    for suffix in ["svg", "png", "mint.json"] {
+        let candidate = resolved_out_dir.join(format!("{safe_figure_id}.{suffix}"));
+        let candidate_str = candidate
+            .to_str()
+            .ok_or_else(|| ArahError::Security("minted figure path is not valid UTF-8".into()))?;
+        let _ = resolve_workspace_output_path(workspace, candidate_str)?;
+    }
+    Ok(())
+}
+
+fn validate_call_arg_output_path(
+    workspace: &Path,
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or_else(|| {
+        ArahError::Security(format!(
+            "demotic_call argument '{key}' must be a string path inside workspace"
+        ))
+    })?;
+    let resolved = resolve_workspace_output_path(workspace, raw)?;
+    obj.insert(key.to_string(), json!(resolved.display().to_string()));
+    Ok(Some(resolved))
+}
+
+fn sanitize_demotic_call_output_paths(
+    workspace: &Path,
+    tool_name: &str,
+    call_args: &mut Value,
+) -> Result<()> {
+    let Some(obj) = call_args.as_object_mut() else {
+        return Ok(());
+    };
+    match tool_name.trim() {
+        "mint_publication_figure" => {
+            let resolved_dir = validate_call_arg_output_path(workspace, obj, "output_dir")?;
+            if let Some(fig_val) = obj.get("figure_id")
+                && !fig_val.is_null()
+            {
+                let raw_id = fig_val.as_str().ok_or_else(|| {
+                    ArahError::Security("demotic_call argument 'figure_id' must be a string".into())
+                })?;
+                let safe_id = validate_safe_figure_id(raw_id)?;
+                if let Some(ref out_dir) = resolved_dir {
+                    verify_minted_figure_outputs_in_workspace(workspace, out_dir, &safe_id)?;
+                }
+                obj.insert("figure_id".to_string(), json!(safe_id));
+            }
+        }
+        "save_pose" => {
+            validate_call_arg_output_path(workspace, obj, "output_path")?;
+        }
+        "save_workspace" => {
+            validate_call_arg_output_path(workspace, obj, "directory")?;
+        }
+        "export_campaign_dossier" => {
+            validate_call_arg_output_path(workspace, obj, "out_dir")?;
+        }
+        "build_candidate_evidence_report" => {
+            validate_call_arg_output_path(workspace, obj, "html_output_path")?;
+        }
+        "repair_design_spec" => {
+            validate_call_arg_output_path(workspace, obj, "yaml_output_path")?;
+        }
+        "plan_confirmation_subset" => {
+            validate_call_arg_output_path(workspace, obj, "manifest_output_path")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn read_pose_file_digest(workspace: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.join(p)
+    };
+    if candidate.is_file() {
+        fs::read(&candidate).ok().map(|b| arah_tape::sha256_hex(&b))
+    } else {
+        None
+    }
+}
+
+fn compute_oracle_cache_salt(workspace: &Path, spec: &Value, mutable_nonce: &str) -> Value {
+    let mut uses_mutable_workspace_pose = spec
+        .get("pose_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let pose_file_digest = spec
+        .get("pose_path")
+        .and_then(Value::as_str)
+        .and_then(|pp| read_pose_file_digest(workspace, pp))
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+
+    let mut candidate_file_digests: BTreeMap<String, Value> = BTreeMap::new();
+    match spec.get("candidate_pose_ids") {
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    if let Some(dig) = read_pose_file_digest(workspace, s) {
+                        candidate_file_digests.insert(k.clone(), json!(dig));
+                    } else {
+                        uses_mutable_workspace_pose = true;
+                    }
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    if let Some(dig) = read_pose_file_digest(workspace, s) {
+                        candidate_file_digests.insert(s.to_string(), json!(dig));
+                    } else {
+                        uses_mutable_workspace_pose = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut config_candidate_file_digests: BTreeMap<String, Value> = BTreeMap::new();
+    if spec.get("candidate_pose_ids").is_none()
+        && let Some(cands) = spec
+            .get("config")
+            .and_then(|c| c.get("candidates"))
+            .and_then(Value::as_object)
+    {
+        let is_orth = spec.get("oracle_id").and_then(Value::as_str) == Some("orthogonal_selector");
+        for (k, v) in cands {
+            if let Some(s) = v.as_str() {
+                if let Some(dig) = read_pose_file_digest(workspace, s) {
+                    config_candidate_file_digests.insert(k.clone(), json!(dig));
+                } else if is_orth {
+                    uses_mutable_workspace_pose = true;
+                }
+            }
+        }
+    }
+
+    let mut salt = json!({
+        "oracle_id": spec.get("oracle_id").cloned().unwrap_or(Value::Null),
+        "config": spec.get("config").cloned().unwrap_or(Value::Null),
+        "pose_id": spec.get("pose_id").cloned().unwrap_or(Value::Null),
+        "pose_path": spec.get("pose_path").cloned().unwrap_or(Value::Null),
+        "pose_file_digest": pose_file_digest,
+        "candidate_pose_ids": spec.get("candidate_pose_ids").cloned().unwrap_or(Value::Null),
+        "candidate_file_digests": candidate_file_digests,
+        "config_candidate_file_digests": config_candidate_file_digests,
+        "sealed_holdout": spec.get("sealed_holdout").cloned().unwrap_or(Value::Null),
+        "seed": spec.get("seed").cloned().unwrap_or(Value::Null),
+        "budget_limit": spec.get("budget_limit").cloned().unwrap_or(Value::Null),
+    });
+    if uses_mutable_workspace_pose && let Some(obj) = salt.as_object_mut() {
+        obj.insert("mutable_pose_nonce".into(), json!(mutable_nonce));
+    }
+    salt
+}
+
 pub(crate) fn resolve_workspace_output_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2444,6 +2673,14 @@ pub(crate) fn resolve_workspace_output_path(workspace: &Path, raw: &str) -> Resu
     let mut existing = candidate.as_path();
     let mut tail: Vec<OsString> = Vec::new();
     while !existing.exists() {
+        if let Ok(lmeta) = fs::symlink_metadata(existing)
+            && lmeta.file_type().is_symlink()
+        {
+            return Err(ArahError::Security(format!(
+                "workspace path escape denied: '{trimmed}' traverses dangling symlink '{}'",
+                existing.display()
+            )));
+        }
         if let Some(name) = existing.file_name() {
             tail.push(name.to_os_string());
         } else {

@@ -171,7 +171,12 @@ impl TapeGraphIR {
             let outs = node_outputs.entry(n.node_id.clone()).or_default();
             for o in &n.outputs {
                 outs.insert(o.clone());
+                producer_of
+                    .entry(o.clone())
+                    .or_insert_with(|| n.node_id.clone());
             }
+        }
+        for n in &self.nodes {
             let ins = node_inputs.entry(n.node_id.clone()).or_default();
             for inp in &n.inputs {
                 ins.insert(inp.clone());
@@ -318,8 +323,9 @@ impl TapeGraphIR {
             scheduled.push(pick);
         }
 
-        let min_pebble_floor = peak_live_slots.max(non_markov_slots.len());
-        let fits_budget = memory_budget_bytes.is_none_or(|b| peak_live_bytes <= b);
+        let all_scheduled = done.len() == all_node_ids.len();
+        let min_pebble_floor = non_markov_slots.len();
+        let fits_budget = all_scheduled && memory_budget_bytes.is_none_or(|b| peak_live_bytes <= b);
         PebbleBoundsReport {
             graph_id: self.graph_id.clone(),
             schedule: scheduled,

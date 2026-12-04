@@ -38,6 +38,9 @@ static DEFEATIST_RE: LazyLock<Regex> = LazyLock::new(|| {
 static LONG_AA_SEQ_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[ACDEFGHIKLMNPQRSTVWY]{25,}\b").expect("valid regex"));
 
+static TAPE_UID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"tape:[A-Za-z0-9_.:-]+").expect("valid regex"));
+
 tokio::task_local! {
     /// Active task-local `SessionStore` for the currently executing `AgentLoop` (parent or child
     /// subagent), preventing subagents from mutating the parent's session via `context_manage`.
@@ -355,6 +358,7 @@ impl AgentLoop {
                     .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                 s.derive_model_messages(None)?
             };
+            let base_history_len = base_history.len();
             let live_drops = self
                 .tape
                 .read()
@@ -367,10 +371,11 @@ impl AgentLoop {
             // `edited_history_override` (never dropping new tool results AND never reverting prunes!).
             let mut context_edited_by_model = false;
             let mut working_edit_note: Option<String> = None;
+            let mut had_prior_override = false;
             let mut history = if let Some(ref mut wc) = working_ctx {
-                let had_override = edited_history_override.is_some();
                 let current_logical = if let Some(mut ov) = edited_history_override.take() {
-                    if base_cursor <= base_history.len() {
+                    if base_cursor <= base_history_len {
+                        had_prior_override = true;
                         ov.extend_from_slice(&base_history[base_cursor..]);
                         ov
                     } else {
@@ -379,12 +384,12 @@ impl AgentLoop {
                 } else {
                     base_history.clone()
                 };
-                base_cursor = base_history.len();
+                base_cursor = base_history_len;
 
                 let (next_hist, outcome) = wc.load_if_edited(&current_logical, &live_drops);
                 match outcome {
                     ContextEditOutcome::Unchanged => {
-                        if had_override {
+                        if had_prior_override {
                             edited_history_override = Some(current_logical.clone());
                         }
                         let _ = wc.save_snapshot(&current_logical, turn == 1);
@@ -418,7 +423,7 @@ impl AgentLoop {
                         working_edit_note = Some(format!(
                             "[harness] working_context.json ignored ({err_msg}); keeping previous context"
                         ));
-                        if had_override {
+                        if had_prior_override {
                             edited_history_override = Some(current_logical.clone());
                         }
                         let _ = wc.save_snapshot(&current_logical, false);
@@ -426,7 +431,7 @@ impl AgentLoop {
                     }
                 }
             } else {
-                base_cursor = base_history.len();
+                base_cursor = base_history_len;
                 base_history
             };
 
@@ -643,7 +648,12 @@ impl AgentLoop {
                             edit_rollback_retried = true;
                             history = rolled;
                             context_edited_by_model = false;
-                            edited_history_override = None;
+                            edited_history_override = if had_prior_override {
+                                Some(history.clone())
+                            } else {
+                                None
+                            };
+                            base_cursor = base_history_len;
                             let rb_note = format!(
                                 "[harness] working_context.json edit rejected by provider ({}); rolled back to last good snapshot.",
                                 err_s.chars().take(240).collect::<String>()
@@ -754,7 +764,7 @@ impl AgentLoop {
                 s.append(
                     "message",
                     "user",
-                    "[AUTONOMOUS CONTINUATION] An active goal is in progress. Do not stop to present option menus — execute the best next verified step directly.",
+                    "[AUTONOMOUS CONTINUATION] An active goal is in progress. Do not stop to present option menus: execute the best next verified step directly.",
                     None,
                     BTreeMap::new(),
                 )?;
@@ -873,6 +883,11 @@ impl AgentLoop {
                 } else {
                     self.pipeline.execute_batch(&snapshot, limited_calls).await
                 };
+                let post_batch_live_drops: Vec<String> = self
+                    .tape
+                    .read()
+                    .map(|t| t.live_drop_uids().into_iter().collect())
+                    .unwrap_or_default();
                 let mut conclude = false;
                 {
                     let mut s = self
@@ -937,7 +952,7 @@ impl AgentLoop {
                             && let Some(summary) =
                                 tr.output.get("summary").and_then(serde_json::Value::as_str)
                         {
-                            let uids: Vec<String> = tr
+                            let mut uids: Vec<String> = tr
                                 .output
                                 .get("preserved_tape_uids")
                                 .and_then(serde_json::Value::as_array)
@@ -948,7 +963,59 @@ impl AgentLoop {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            s.append_compaction_checkpoint(summary, &uids)?;
+                            // Include any live non-Markov Tape UIDs dropped by sibling tools
+                            // that executed alongside or after `context_manage(compact_now)`.
+                            for live_uid in &post_batch_live_drops {
+                                if !uids.contains(live_uid) {
+                                    uids.push(live_uid.clone());
+                                }
+                            }
+                            let mut merged_summary = summary.to_string();
+                            if batch_results.len() > 1 {
+                                let mut sibling_lines = Vec::new();
+                                for sib in &batch_results {
+                                    if sib.call_id == tr.call_id {
+                                        continue;
+                                    }
+                                    let compact_out = sib.to_compact_model_text();
+                                    for m in TAPE_UID_RE.find_iter(&compact_out) {
+                                        let cleaned = m.as_str().trim_end_matches(['.', ':']);
+                                        if cleaned.len() > "tape:".len()
+                                            && !uids.iter().any(|u| u == cleaned)
+                                        {
+                                            uids.push(cleaned.to_string());
+                                        }
+                                    }
+                                    let compact_single = compact_out.replace(['\r', '\n'], " ");
+                                    let status = if sib.ok { "ok" } else { "err" };
+                                    let preview = if compact_single.chars().count() > 400 {
+                                        let head: String =
+                                            compact_single.chars().take(397).collect();
+                                        format!("{head}...")
+                                    } else {
+                                        compact_single
+                                    };
+                                    sibling_lines
+                                        .push(format!("- {} [{}]: {}", sib.name, status, preview));
+                                }
+                                if !sibling_lines.is_empty() {
+                                    merged_summary
+                                        .push_str("\n\n[Same-turn tool results preserved]\n");
+                                    merged_summary.push_str(&sibling_lines.join("\n"));
+                                }
+                            }
+                            let missing_uids: Vec<&str> = uids
+                                .iter()
+                                .map(String::as_str)
+                                .filter(|u| !merged_summary.contains(*u))
+                                .collect();
+                            if !missing_uids.is_empty() {
+                                merged_summary.push_str(&format!(
+                                    "\nLive non-Markov tape UIDs: {}",
+                                    missing_uids.join(", ")
+                                ));
+                            }
+                            s.append_compaction_checkpoint(&merged_summary, &uids)?;
                             any_compacted = true;
                             edited_history_override = None;
                             base_cursor = 0;

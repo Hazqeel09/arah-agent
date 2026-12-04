@@ -15,7 +15,7 @@ use serde_json::json;
 
 use arah_config::{LoadOptions, explain_config, load_config, show_config};
 use arah_kernel::{PluginLanguage, scaffold_plugin};
-use arah_remote::RemoteClient;
+use arah_remote::{RemoteClient, resolve_default_unix_socket_path, unix_socket_staging_fits};
 use arah_tape::{OrderedValue, ProofCarryingBundle, TapeGraphIR, TermDocument, verify_tape_graph};
 use arah_tui::{KNOWN_ACTIONS, KeybindRouter, NonBlockingRenderer, ResolvedTheme};
 
@@ -99,14 +99,14 @@ pub enum Commands {
         host: Option<String>,
         #[arg(long)]
         port: Option<u16>,
-        /// Optional owner-only 0o600 local Unix-socket path for agent-to-agent RPC.
+        /// Owner-only 0o600 local Unix-socket path for agent-to-agent RPC (auto-resolved by default; pass 'none' or 'off' to disable).
         #[arg(long)]
         unix_socket: Option<PathBuf>,
     },
     /// Herdr-style multi-harness agent orchestration over the daemon's local 0o600 Unix socket.
     Agent {
-        /// Daemon Unix socket path (defaults to `$ARAH_SOCKET_PATH` or `<workspace>/.arah-agent/arah.sock`).
-        #[arg(long)]
+        /// Daemon Unix socket path (defaults to '$ARAH_SOCKET_PATH', config remote.unix_socket, or auto-resolved workspace socket).
+        #[arg(long, alias = "unix-socket")]
         socket: Option<PathBuf>,
         #[command(subcommand)]
         action: AgentCommands,
@@ -516,9 +516,35 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             app.shutdown().await?;
         }
         Commands::Agent { socket, action } => {
-            let sock = socket
-                .or_else(|| std::env::var_os("ARAH_SOCKET_PATH").map(PathBuf::from))
-                .unwrap_or_else(|| ws.join(".arah-agent").join("arah.sock"));
+            let sock = if let Some(p) = socket {
+                p
+            } else if let Some(env_p) = std::env::var_os("ARAH_SOCKET_PATH")
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+            {
+                PathBuf::from(env_p)
+            } else {
+                let canon_ws = std::fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+                let loaded = load_config(&load_opts);
+                let cfg_sock = loaded.config.remote.unix_socket.trim();
+                if cfg_sock.eq_ignore_ascii_case("none") || cfg_sock.eq_ignore_ascii_case("off") {
+                    anyhow::bail!(
+                        "remote.unix_socket is disabled ('{cfg_sock}'); pass --socket <path> or re-enable remote.unix_socket"
+                    );
+                }
+                if cfg_sock.is_empty() {
+                    resolve_default_unix_socket_path(&canon_ws)
+                } else {
+                    let explicit_path = PathBuf::from(cfg_sock);
+                    let default_candidate = canon_ws.join(".arah-agent").join("arah.sock");
+                    if !unix_socket_staging_fits(&explicit_path)
+                        && explicit_path == default_candidate
+                    {
+                        resolve_default_unix_socket_path(&canon_ws)
+                    } else {
+                        explicit_path
+                    }
+                }
+            };
             let (method, params) = match action {
                 AgentCommands::List { dag_node } => {
                     let mut p = json!({});

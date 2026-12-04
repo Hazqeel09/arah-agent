@@ -22,7 +22,10 @@ use arah_plugins::{
     ArahPlugin, CoreBuiltinsPlugin, CoreServices, DemoticPlugin, SynergyPlugin,
     discover_external_plugins,
 };
-use arah_remote::{DaemonSecurityPolicy, EventStreamRing, RpcHandler, RunningDaemon, start_daemon};
+use arah_remote::{
+    DaemonSecurityPolicy, EventStreamRing, RpcHandler, RunningDaemon,
+    resolve_default_unix_socket_path, start_daemon_with_options, unix_socket_staging_fits,
+};
 use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
 use arah_tape::{
     LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
@@ -926,28 +929,46 @@ impl ArahAgentApp {
             active_turn_queues: Arc::new(Mutex::new(None)),
         });
         let mut remote_cfg = self.config.remote.clone();
-        if !remote_cfg.unix_socket.is_empty() && remote_cfg.unix_socket.len() > 100 {
-            let hash = arah_tape::sha256_hex(self.workspace.to_string_lossy().as_bytes());
-            let short = &hash[..12];
-            let base = std::env::var("XDG_RUNTIME_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            remote_cfg.unix_socket = base
-                .join(format!("arah-{short}.sock"))
-                .display()
-                .to_string();
+        let trimmed_sock = remote_cfg.unix_socket.trim();
+        if trimmed_sock.eq_ignore_ascii_case("none") || trimmed_sock.eq_ignore_ascii_case("off") {
+            remote_cfg.unix_socket.clear();
+        } else if trimmed_sock.is_empty() {
+            #[cfg(unix)]
+            {
+                remote_cfg.unix_socket = resolve_default_unix_socket_path(&self.workspace)
+                    .display()
+                    .to_string();
+            }
+        } else {
+            let explicit_path = PathBuf::from(trimmed_sock);
+            if !unix_socket_staging_fits(&explicit_path) {
+                let default_candidate = self.workspace.join(".arah-agent").join("arah.sock");
+                if explicit_path == default_candidate {
+                    remote_cfg.unix_socket = resolve_default_unix_socket_path(&self.workspace)
+                        .display()
+                        .to_string();
+                } else {
+                    tracing::warn!(
+                        unix_socket = %explicit_path.display(),
+                        "configured remote.unix_socket exceeds the 104-byte Unix sun_path staging limit"
+                    );
+                }
+            }
         }
-        let daemon = start_daemon(remote_cfg, self.config.profile.name.clone(), handler).await?;
-        daemon.state.set_security_policy(DaemonSecurityPolicy {
+        let security_policy = DaemonSecurityPolicy {
             allow_shell_tool: self.config.security.allow_shell_tool,
             blocked_shell_patterns: self.config.security.blocked_shell_patterns.clone(),
             workspace_root: Some(self.workspace.clone()),
             allow_remote_custom_cmd: false,
-        });
-        daemon.state.attach_dag(Arc::clone(&self.services.dag));
-        Ok(daemon)
+        };
+        start_daemon_with_options(
+            remote_cfg,
+            self.config.profile.name.clone(),
+            handler,
+            security_policy,
+            Some(Arc::clone(&self.services.dag)),
+        )
+        .await
     }
 
     pub async fn shutdown(&self) -> Result<()> {

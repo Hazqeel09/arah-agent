@@ -7,7 +7,7 @@
 //! 4. Persists every produced slot onto `TapeStore` with `OneProducer` and non-Markov `Drop != Discard`.
 //! 5. Supports optional live Lean 4 formal proof promotion (`VerificationLevel::Formal`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -54,19 +54,57 @@ pub struct TapeExecutionReport {
     pub lean_report: Option<LeanCheckReport>,
 }
 
+const MAX_DET_CACHE_ENTRIES: usize = 1024;
+
 type WaveNodeOutcome = (String, Option<String>, BTreeMap<String, Value>, bool);
+
+struct BoundedDetCache {
+    entries: HashMap<String, BTreeMap<String, Value>>,
+    order: VecDeque<String>,
+}
+
+impl BoundedDetCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<BTreeMap<String, Value>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: BTreeMap<String, Value>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key.clone())
+        {
+            e.insert(value);
+            return;
+        }
+        while self.entries.len() >= MAX_DET_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
 
 /// Verified, wave-parallel, deterministically memoized multi-chain Tape executor.
 pub struct TapeExecutor {
     tape: Arc<RwLock<TapeStore>>,
-    det_cache: Mutex<HashMap<String, BTreeMap<String, Value>>>,
+    det_cache: Mutex<BoundedDetCache>,
 }
 
 impl TapeExecutor {
     pub fn new(tape: Arc<RwLock<TapeStore>>) -> Self {
         Self {
             tape,
-            det_cache: Mutex::new(HashMap::new()),
+            det_cache: Mutex::new(BoundedDetCache::new()),
         }
     }
 
@@ -241,7 +279,7 @@ impl TapeExecutor {
                 };
 
                 if let Some(ck) = &cache_key
-                    && let Some(cached) = self.det_cache.lock().await.get(ck).cloned()
+                    && let Some(cached) = self.det_cache.lock().await.get(ck)
                 {
                     let nid_c = nid.clone();
                     let ck_c = Some(ck.clone());

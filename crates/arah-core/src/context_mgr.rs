@@ -405,6 +405,7 @@ pub struct WorkingContextBridge {
     path: PathBuf,
     last_good_path: PathBuf,
     last_good_items: Option<Vec<ChatMessage>>,
+    pre_edit_snapshot: Option<Vec<ChatMessage>>,
     last_written_sha: Option<String>,
     saved_len: usize,
     edited_pending: bool,
@@ -718,6 +719,7 @@ impl WorkingContextBridge {
             path,
             last_good_path,
             last_good_items: None,
+            pre_edit_snapshot: None,
             last_written_sha: None,
             saved_len: 0,
             edited_pending: false,
@@ -732,8 +734,25 @@ impl WorkingContextBridge {
         self.edited_pending
     }
 
+    /// Captures the current verified logical history as the rollback baseline before applying
+    /// a newly detected unverified model edit. No-op while an unverified edit is already pending
+    /// so consecutive unverified edits cannot clobber the verified baseline.
+    pub fn capture_pre_edit_baseline(&mut self, current_history: &[ChatMessage]) {
+        if self.edited_pending || current_history.is_empty() {
+            return;
+        }
+        self.pre_edit_snapshot = Some(current_history.to_vec());
+        let doc = WorkingContextDoc {
+            items: current_history.to_vec(),
+        };
+        if let Ok(raw) = serde_json::to_vec_pretty(&doc) {
+            let _ = atomic_write_bytes(&self.last_good_path, &raw, true);
+        }
+    }
+
     pub fn mark_api_accepted(&mut self, items: &[ChatMessage]) -> Result<()> {
         self.edited_pending = false;
+        self.pre_edit_snapshot = None;
         self.save_snapshot(items, true)
     }
 
@@ -783,6 +802,9 @@ impl WorkingContextBridge {
                 );
             }
         };
+        if !self.edited_pending && self.pre_edit_snapshot.is_none() {
+            self.capture_pre_edit_baseline(current_history);
+        }
         let tail = if self.saved_len <= current_history.len() {
             &current_history[self.saved_len..]
         } else {
@@ -807,11 +829,14 @@ impl WorkingContextBridge {
         )
     }
 
-    /// Rolls back to the in-memory / out-of-band `.last_good.json` snapshot if an upstream API
-    /// rejects a model-edited transcript (HTTP 400 / 422 / unpaired tool call).
+    /// Rolls back to the pre-edit snapshot (or in-memory / out-of-band `.last_good.json` snapshot)
+    /// if an upstream API rejects a model-edited transcript (HTTP 400 / 422 / unpaired tool call).
     pub fn rollback_to_last_good(&mut self) -> Result<Option<Vec<ChatMessage>>> {
         self.edited_pending = false;
-        let items = if let Some(mem) = self.last_good_items.clone() {
+        let items = if let Some(pre) = self.pre_edit_snapshot.take() {
+            self.last_good_items = Some(pre.clone());
+            pre
+        } else if let Some(mem) = self.last_good_items.clone() {
             mem
         } else if self.last_good_path.is_file() {
             let raw = fs::read(&self.last_good_path)?;

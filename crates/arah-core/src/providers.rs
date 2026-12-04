@@ -173,7 +173,9 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
         });
     }
     // Check `nano` / `mini` variants BEFORE flagship `gpt-5` / `gpt-4` / `o3` / `o4`!
-    if m_dash.contains("gpt-5-nano") || (m_dash.contains("gpt-") && m_dash.contains("nano")) {
+    if (m_dash.contains("gpt-5") && m_dash.contains("nano"))
+        || (m_dash.contains("gpt-") && m_dash.contains("nano"))
+    {
         return Some(ModelPricing {
             input_per_m: 0.05,
             cached_input_per_m: 0.005,
@@ -185,7 +187,7 @@ pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPri
             context_window: 400_000,
         });
     }
-    if m_dash.contains("gpt-5-mini") {
+    if (m_dash.contains("gpt-5") || m_dash.contains("gpt-6")) && m_dash.contains("mini") {
         return Some(ModelPricing {
             input_per_m: 0.25,
             cached_input_per_m: 0.025,

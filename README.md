@@ -1,155 +1,165 @@
 <h1 align="center">arah-agent</h1>
 
 <p align="center">
-  <strong>A verification-first, modular Rust agent harness for general workflows, Arah, Demotic, and remote compute fleets.</strong>
+  <strong>A verification-first, adaptive Rust agent harness for general work, Arah, Demotic, and multi-harness compute fleets.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/Hazqeel09/arah-agent/actions/workflows/ci.yml">
-    <img src="https://github.com/Hazqeel09/arah-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    <img src="https://img.shields.io/github/actions/workflow/status/Hazqeel09/arah-agent/ci.yml?branch=main&style=flat&label=CI&labelColor=222222&color=2EA043" alt="CI" />
   </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-58A6FF.svg" alt="License: MIT" />
+  <a href="https://github.com/Hazqeel09/arah-agent/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Hazqeel09/arah-agent?style=flat&label=release&labelColor=222222&color=58A6FF" alt="Release" />
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/Rust-2024-DEA584.svg" alt="Rust 2024" />
+    <img src="https://img.shields.io/badge/Rust-2024%20%C2%B7%200%20unsafe-DEA584?style=flat&labelColor=222222" alt="Rust 2024, zero unsafe" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-666666?style=flat&labelColor=222222" alt="License: MIT" />
   </a>
 </p>
 
 <p align="center">
+  <sub>4 profiles &middot; Arah v1.2 (36 tools) &middot; Demotic v0.15 (98 tools, 14 oracles, 56 Lean-4 proofs) &middot; FreeHand adaptive tiers &middot; BYOS + E2EE v2</sub>
+</p>
+
+<p align="center">
   <a href="#install">Install</a> &bull;
+  <a href="#quick-start">Quick Start</a> &bull;
+  <a href="#why-arah-agent">Why</a> &bull;
   <a href="#profiles">Profiles</a> &bull;
-  <a href="#getting-started">Getting Started</a> &bull;
-  <a href="#remote-access">Remote Access</a> &bull;
-  <a href="docs/PLUGIN_GUIDE.md">Plugins</a> &bull;
+  <a href="#subscriptions-byos--mcp">Subscriptions</a> &bull;
+  <a href="#multi-harness-fleet--remote">Fleet &amp; Remote</a> &bull;
+  <a href="#security--scope">Security</a> &bull;
   <a href="docs/ARCHITECTURE.md">Docs</a>
 </p>
 
-`arah-agent` is an open-source native Rust agent harness built around strict verification, multi-environment execution, and composable plugins. Use it as a clean standalone harness, specialize it for **Arah**, **Demotic**, or **both together**, or extend it with your own plugins in Python, TypeScript, or Rust.
+> Freedom for the author. Ironclad proofs for the verifier.
+
+`arah-agent` is an open-source, `#![forbid(unsafe_code)]` Rust harness designed for frontier models without losing scientific rigor. In `frontier` mode it gives strong models lean, KV-cache-stable context and progressive tool disclosure while enforcing OS-isolated Author/Verifier boundaries, monotonic guards, Lean 4 proof checks, and cryptographic receipts outside the prompt.
 
 ## Install
 
-Install the latest release with one command (verifies SHA-256 checksums, with automatic source-build fallback):
+Install the latest release with SHA-256 verification (falls back to building from source automatically):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh
 ```
 
-Pick a default specialization profile at install time:
+Pass `--profile <core | arah | demotic | arah-demotic>` to pick your default specialization (for example, `... | sh -s -- --profile arah-demotic`). Roll back or uninstall cleanly without touching session data in `~/.arah-agent/` via `--rollback` or `--uninstall`.
+
+## Quick Start
 
 ```sh
-# Bare harness (no Arah, no Demotic)
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --profile core
-
-# Arah-specialized harness
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --profile arah
-
-# Demotic-specialized harness
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --profile demotic
-
-# Combined Arah + Demotic harness
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --profile arah-demotic
-```
-
-Rollback or uninstall cleanly (never deletes session data in `~/.arah-agent/`):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --rollback
-curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/install.sh | sh -s -- --uninstall
+arah-agent login                                # Connect BYOS subscription, OpenRouter PKCE, or API key
+cd /path/to/project && arah-agent               # Launch interactive inline TUI (auto-detects tier & venvs)
+arah-agent run -p "Audit repo and verify tests" # Run a single non-interactive turn
+arah-agent setup-mcp antigravity                # Expose tools + MCP App in Antigravity, Claude, Codex, or Kimi
+arah-agent daemon --host 127.0.0.1 --port 7420  # Start E2EE v2 Web/Mobile console + 0o600 local agent socket
 ```
 
 ## Why arah-agent
 
-- **Native Rust core, multi-venv Python workers:** fast startup, `#![forbid(unsafe_code)]`, secret-scrubbed isolated workers across separate virtual environments (`core`, `arah`, `demotic`, or custom toolchains), plus crash-recoverable JSONL sessions & SHA-256-verified spill blobs.
-- **Bring Your Own Subscription (BYOS) + Native Providers:** run directly on official subscription protocols (**Google Antigravity** `agy acp`, **OpenAI Codex** `codex app-server`, **Kimi Code** `kimi acp`), expose all `arah-agent` tools + an interactive **Antigravity MCP App** (`ui://arah-agent/console.html`) over official MCP 2025-03-26 (`arah-agent setup-mcp <antigravity|claude|codex|kimi>`), or connect native streaming APIs (Anthropic, OpenAI, DeepSeek, OpenRouter PKCE, Gemini, Ollama) with prompt caching, 429 backoff, 413 auto-compaction, and mid-stream TTSR abort.
-- **OS-isolated Author / Verifier separation:** sealed Arah claims, holdouts, and `ReportGuard` objects live in a separate OS process with recursive leak blocking across return values, stdout, stderr, and tracebacks before data crosses back to the author.
-- **Verification by construction & Proof-Carrying Execution (`arah-pce-v1`):** append-only monotonic security guards (`require_director`, `ban_donor_vendoring`, `strict_training_free`, `preflight_gate`), stale-anchor-proof Hashline edits, wave-parallel taped dataflow execution, Lean 4 anti-spoofed `#print axioms` auditing, and offline-verifiable hash-chained proof bundles.
-- **Built for real remote compute:** private-by-default X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon with bounded event-ring cursor replay, peer presence, TTL-safe decision gates, 3-pane live Web/Mobile workspace console (diffs, proof auditor, `#pair=` auto-connect), host/GPU stall watchdog, MooseFS-safe RunPod sync, and SQLite WAL fleet orchestration.
-- **Zero-lock-in plugin ecosystem:** every domain integration is a composable plugin; third-party plugins run over a language-agnostic JSON-RPC protocol in Python, TypeScript, or Rust.
+| Dimension | Typical agent harness | Minimal / FreeHand-style harness | `arah-agent` |
+| :--- | :--- | :--- | :--- |
+| **Model overhead** | Ships 40+ full tool schemas and verbose scaffolding every turn | Minimal prompt, small tool surface, model-directed context | Adaptive `frontier` / `guided` tiers: progressive disclosure (`tool_search` + `tool_invoke`), KV-cache-stable prefixes, ephemeral `[harness]` meter |
+| **Scientific & code verification** | Prompt instructions the model can rationalize past | Relies on general shell tests | OS-isolated Author/Verifier process split, recursive leak blocker, monotonic guards, 56 Lean 4 barriers, offline `arah-pce-v1` proof bundles |
+| **Multi-harness & subscriptions** | Locks into one API key or vendor CLI | Single model loop | Official BYOS protocols (`agy acp`, `codex app-server`, `kimi acp`), MCP 2025-03-26 server + MCP App, plus 9-harness `agent` supervisor |
+| **Remote & GPU execution** | Local terminal only | Local terminal only | Private X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon, 3-pane live Web/Mobile console, GPU stall watchdog, MooseFS-safe RunPod sync |
+
+### What you get
+
+- **Adaptive LLM efficiency without blind spots:** `frontier` mode cuts per-turn schema overhead ~80% via progressive tool disclosure while keeping Anthropic, OpenAI, and OpenRouter KV-cache prefixes byte-stable.
+- **OS-isolated Author/Verifier separation:** Sealed Arah holdouts, claims, and `ReportGuard` objects stay in a separate OS process with recursive leak blocking across return values, stdout, stderr, and tracebacks.
+- **100% Arah v1.2 & Demotic v0.15 coverage:** Run Arah's 36 MCP tools and Demotic's 98 tools, 14 SHA-256 oracles, and 56 Lean 4 proofs simultaneously across isolated Python virtual environments.
+- **Verification by construction:** Append-only monotonic guards, stale-anchor-proof Hashline edits, wave-parallel taped dataflow execution, and SHA-256-chained `CallTrace` and `arah-pce-v1` audit bundles.
+- **Herdr-grade multi-harness supervision:** Supervise Claude Code, Codex, Antigravity, Kimi, Pi, OpenCode, or `arah-agent` workers over a `0o600` Unix socket with hot-reloadable TOML lifecycle detection and DAG settlement.
+- **BYOS subscriptions & native streaming APIs:** Use official subscription transports, one-click OpenRouter PKCE, native streaming providers, or local Ollama with exact cost caps and zero fabricated local-model costs.
+- **Zero-lock-in plugins:** Every domain integration is a composable plugin; scaffold custom JSON-RPC plugins in Python, TypeScript, or Rust in one command.
 
 ## Profiles
 
-Install ships five native entrypoints. Pick the exact scope you want:
+Install ships five native entrypoints so you load only the capabilities you need:
 
 | Command | Profile | Included Capabilities |
 | :--- | :--- | :--- |
-| `arah-agent-bare` | `core` | Standalone harness: native workspace tools (`hashline_edit`, `write_file`, `batch_read`, `grep_search`, `glob_find`), Internal VFS, persistent Python REPL, bounded subagents, TapeExecutor, Watchdog, Continual `/refine`, SQLite fleet DAG, MCP server, E2EE v2 daemon. |
-| `arah-agent-arah` | `arah` | Adds OS-isolated Author/Verifier sandbox, 24-tool `ArahMCPServer` bridge, live `ProcedureLibrary` Director, sealed `ReportGuard`, protocol certifier, anytime-valid `EProcess`, `UCB1EditPrior`, e-process regression bisection, and monotonic Arah guards. |
-| `arah-agent-demotic` | `demotic` | Adds persistent Demotic venv worker, 85-tool `AgentToolbox`, 10 deterministic SHA-256 oracles, 38 live formal theorem certifiers, fragility/predictor discovery, VoI/USD planner, preflight GPU gate, and unit-discipline TTSR. |
-| `arah-agent-science` | `arah-demotic` | Runs Arah and Demotic simultaneously across separate venvs with cross-venv Proof-Carrying Scientific Execution (`arah-pce-v1`) linking Demotic oracles & theorems, Arah protocol/e-process/`ReportGuard`, and Lean 4 formal proofs into offline-auditable bundles. |
-| `arah-agent` | configurable | Auto-uses workspace config or `--profile <core\|arah\|demotic\|arah-demotic>`. |
+| `arah-agent-bare` | `core` | Standalone harness: Hashline edits, VFS slicing, persistent Python REPL, bounded subagents, TapeExecutor, Watchdog, Continual `/refine`, SQLite WAL DAG, MCP server, E2EE v2 daemon, `agent` supervisor. |
+| `arah-agent-arah` | `arah` | Full **Arah v1.2.0**: OS-isolated Author/Verifier sandbox, 36-tool `ArahMCPServer`, 24 `ProcedureLibrary` workflows, zero-SGD solvers, formal kernel verification, `PredictionCache`, cross-tier VoI planner, CRN/Nash/Renyi DP/noisy bisect, taped pebble bounds, MXFP surgery, BOM/in-toto/DSSE provenance. |
+| `arah-agent-demotic` | `demotic` | Full **Demotic v0.15.0**: isolated Demotic venv worker, 98-tool `AgentToolbox`, 14 deterministic SHA-256 oracles, 56 Lean 4 formal proofs, CellGemma virtual-cell co-design, orthogonal all-atom reranker, pre-registered condition-parity eval, proof-carrying `mintfig` + claim auditor, 83-element MLIP + conservative force audit. |
+| `arah-agent-science` | `arah-demotic` | Simultaneous cross-venv Arah + Demotic with the Proven-Claim Substrate (`demotic.interop.{recipes,oracles,donors,arch,bundle}`) and offline-auditable `arah-pce-v1` proof bundles. |
+| `arah-agent` | configurable | Auto-uses workspace config or `--profile <core \| arah \| demotic \| arah-demotic>`. |
 
-## Getting Started
+## Subscriptions (BYOS) & MCP
 
-Launch the interactive terminal session from your project directory:
-
-```sh
-cd /path/to/project
-arah-agent
-```
-
-### Subscriptions (BYOS) & Providers
-
-Use your existing AI subscriptions without extracting or spoofing OAuth tokens, or plug in API keys:
+Use existing AI subscriptions through official host protocols without scraping or spoofing OAuth tokens, or connect direct API keys:
 
 | Provider | Inside `arah-agent` (`/login`) | Native Host Bridge (`setup-mcp`) |
 | :--- | :--- | :--- |
-| **Google Antigravity** | `sub:antigravity` via official `agy acp` (`agy acp --login`) | `arah-agent setup-mcp antigravity` (installs MCP tools + `ui://arah-agent/console.html` MCP App + Arah skill) |
-| **OpenAI Codex** | `sub:codex` via official `codex app-server` (`codex login`, ChatGPT Plus/Pro) | `arah-agent setup-mcp codex` |
+| **Google Antigravity** | `sub:antigravity` via official `agy acp` (`agy acp --login`) | `arah-agent setup-mcp antigravity` (tools + `ui://arah-agent/console.html` MCP App + Arah skill) |
+| **OpenAI Codex** | `sub:codex` via official `codex app-server` (`codex login`) | `arah-agent setup-mcp codex` |
 | **Kimi Code** | `sub:kimi` via official `kimi acp` (`kimi login`) | `arah-agent setup-mcp kimi` |
-| **Claude** | `ANTHROPIC_API_KEY` (or `sub:claude` CLI for API/enterprise) | `arah-agent setup-mcp claude` (recommended for consumer Pro/Max inside native Claude Code) |
-| **OpenRouter / APIs / Ollama** | One-click OpenRouter OAuth 2.0 PKCE S256, masked API key + live verification (`DeepSeek`, `Anthropic`, `OpenAI`, `Gemini`, `Kimi`), local Ollama `/api/tags`, or custom PKCE/Device Flow | All profiles supported |
+| **Claude** | `ANTHROPIC_API_KEY` (or `sub:claude` for API/enterprise) | `arah-agent setup-mcp claude` (recommended for consumer Pro/Max inside native Claude Code) |
+| **OpenRouter / APIs / Ollama** | One-click OpenRouter PKCE S256, verified API keys (`Anthropic`, `OpenAI`, `DeepSeek`, `Gemini`, `Kimi`), local Ollama `/api/tags` | All profiles supported |
 
-> Note on Claude Pro/Max: Anthropic restricts consumer Claude Pro/Max subscription OAuth tokens in third-party agent harnesses. Run `arah-agent setup-mcp claude` to expose every `arah-agent` Arah/Demotic/verification tool and skill directly inside native Claude Code while staying 100% compliant.
+> **Claude Pro/Max note:** Anthropic restricts consumer Claude Pro/Max OAuth tokens in third-party harnesses. Run `arah-agent setup-mcp claude` to expose every `arah-agent` verification, Arah, and Demotic tool inside native Claude Code.
 
-### Interactive TUI
+## Multi-Harness Fleet & Remote
 
-The inline-viewport TUI preserves native terminal scrollback and mouse copy-paste, supports 4 WCAG AA themes (`dark`, `oled`, `light`, `high-contrast`), and ships full keyboard ergonomics:
-- **Inline popups:** type `/` for slash commands, `@` to attach workspace files, `$` for Arah/Demotic skills, and `#` for tape/proof anchors (`Tab` completes, `Enter` runs, `Esc` closes).
-- **Live mid-turn steering:** keep typing and press `Enter` while the agent is streaming to steer the active turn without aborting.
-- **Shortcuts & leader chords:** `Ctrl+O` toggle thinking drawer, `Ctrl+M` / `Alt+M` model switcher, `Shift+Tab` cycle reasoning effort, `Ctrl+S` stash/pop draft, `Ctrl+Z` / `Ctrl+Y` undo/redo, `Ctrl+X` leader chords (`i` verify, `t` tape graph, `r` doctor, `c` compact, `Shift+R` reload, `q` quit).
-- **Slash commands:** `/login`, `/model`, `/theme`, `/profile`, `/verify`, `/gates`, `/guards`, `/proof`, `/doctor`, `/inspect`, `/tools`, `/tool`, `/vfs`, `/sessions`, `/branch`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/goal`, `/reload`, `/daemon`, `/clear`, `/help`, `/quit`.
+### Supervise Any CLI Agent (`arah-agent agent`)
 
-Useful one-shot CLI commands:
+When the daemon is running, it exposes an owner-only (`0o600` + peer-UID verified) local Unix socket for orchestrating heterogeneous agents with 5-state lifecycle detection (`idle`, `working`, `blocked`, `done`, `unknown`), pre-flight blocked guards, 2-phase `--wait`, and automatic SQLite WAL DAG settlement:
 
 ```sh
-arah-agent login                        # Guided subscription (BYOS), PKCE & API key setup
-arah-agent setup-mcp antigravity        # Register arah-agent MCP + MCP App in Antigravity (or claude | codex | kimi; add --global)
-arah-agent mcp                          # Run official MCP 2025-03-26 JSON-RPC stdio server
-arah-agent doctor                       # Verify subscriptions, config, sessions, Lean 4 & Arah/Demotic venvs
-arah-agent inspect                      # Inspect profile, plugins, tools, guards & detected venvs
-arah-agent --resume <session-id>        # Resume a persisted JSONL session
-arah-agent +validate-config             # Validate merged configuration (supports config_files includes)
-arah-agent +explain-config              # Show provenance of every config key
-arah-agent +list-actions                # List all TUI keybind actions
-arah-agent +list-themes                 # List built-in TUI themes
-arah-agent +list-keybinds               # List active keybindings and chords
-arah-agent completions zsh              # Generate shell completions (bash | zsh | fish)
-arah-agent-arah tool arah_mcp_list      # Invoke any registered tool directly
-arah-agent-demotic tool demotic_list_theorems
-arah-agent tape verify-bundle <bundle.json>   # Offline cryptographic audit of an arah-pce-v1 proof bundle
-arah-agent run -p "Audit the workspace and summarize findings"
+arah-agent agent start worker-1 --kind claude --dag-node eval_a   # Start or register a managed agent
+arah-agent agent prompt worker-1 "Run kernel verification" --wait # Pre-flight blocked check + 2-phase wait
+arah-agent agent wait worker-1 --until done,blocked               # Push-driven wait (zero polling)
+arah-agent agent explain worker-1                                 # Show exact hook or TOML rule that fired
+arah-agent agent list && arah-agent agent read worker-1 --lines 80
 ```
 
-Scaffold and load your own third-party plugin:
+Drop custom TOML detection manifests in `~/.config/arah-agent/agent-detection/` and run `arah-agent agent reload-manifests` without restarting the daemon.
 
-```sh
-arah-agent plugin init my_metrics --lang python   # or --lang ts | --lang rust
-arah-agent inspect
-```
-
-## Remote Access
-
-Start the private-by-default encrypted daemon on your workstation, Tailscale node, or GPU server:
+### Encrypted Web & Mobile Console
 
 ```sh
 arah-agent daemon --host 127.0.0.1 --port 7420
+arah-agent connect --url ws://127.0.0.1:7420/ws --token <PAIRING_TOKEN> --method status
 ```
 
-Open `http://<host>:<port>/` (or paste a `#pair=<token>` link) for the zero-build 3-pane E2EE v2 Web/Mobile Workspace Console with live streaming chat, collapsible diffs, `arah-pce-v1` proof auditor, 1-click Decision Gates, and Dark/Light OKLCH themes, or connect from the CLI:
+Open `http://<host>:<port>/` (or paste a `#pair=<token>` link) for the zero-build 3-pane E2EE v2 Web/Mobile Workspace Console with streaming chat, collapsible diffs, the `arah-pce-v1` proof auditor, 1-click Decision Gates, and a live `Agents` panel showing real-time status, blocked attention banners, and output logs.
+
+## Interactive TUI & CLI
+
+The inline-viewport TUI preserves native terminal scrollback and mouse selection, ships 4 WCAG AA themes (`dark`, `oled`, `light`, `high-contrast`), and supports live mid-turn steering (type and press `Enter` while streaming to steer without aborting):
+
+- **Inline triggers:** `/` commands (including `/tier` to toggle `auto` / `frontier` / `guided`), `@` workspace files, `$` Arah/Demotic skills, and `#` tape/proof anchors.
+- **Inspect bindings & config:** run `arah-agent +list-keybinds`, `+list-themes`, `+validate-config`, or `+explain-config`.
+
+Common one-shot commands:
 
 ```sh
-arah-agent connect --url ws://127.0.0.1:7420/ws --token <PAIRING_TOKEN> --method status
+arah-agent doctor                              # Check subscriptions, config, venvs, Lean 4 & SQLite WAL
+arah-agent inspect                             # Dump active profile, plugins, tools, guards & venvs
+arah-agent --resume <session-id>               # Resume a crash-recoverable JSONL session
+arah-agent completions zsh                     # Generate bash | zsh | fish completions
+arah-agent tool arah_mcp_list                  # Invoke any registered tool directly
+arah-agent tape verify-bundle <bundle.json>    # Pure-Rust offline cryptographic proof bundle audit
+arah-agent plugin init my_metrics --lang ts    # Scaffold an external plugin (python | ts | rust)
+```
+
+## Security & Scope
+
+- **Local execution boundary:** `shell_run`, `python_repl`, and spawned agents run with your OS user permissions (plus configurable `blocked_shell_patterns` and workspace path containment). Run untrusted repositories inside a container or VM.
+- **Author/Verifier isolation:** Arah's OS-process Verifier separation, recursive raw-gate leak blocker, and monotonic guards enforce research integrity across agent turns; they are deterministic software boundaries, not a hardware sandbox.
+- **Explicit proof tiers:** `structural` verifies graph invariants and SHA-256 receipts; `certified` additionally requires a clean, anti-spoofed Lean 4 `#print axioms` check (`propext`, `Classical.choice`, `Quot.sound` only).
+- **Remote daemon hardening:** Remote WebSocket peers authenticate via X25519 + HKDF-SHA256 + AES-256-GCM and are blocked by default from arbitrary `custom_cmd`, escaping `workspace_root`, or spoofing local hook `agent.report_state` transitions.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Documentation

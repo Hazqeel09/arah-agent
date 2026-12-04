@@ -127,7 +127,7 @@ pub const WEB_CONSOLE_HTML: &str = r###"<!DOCTYPE html>
         <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="byos" type="button">BYOS</button>
         <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="rpc" type="button">RPC</button>
       </div>
-      <div class="inspector-body" id="inspector-body"></div>
+      <div class="inspector-body" id="inspector-body" role="tabpanel"></div>
     </aside>
   </div>
 
@@ -1663,6 +1663,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const attentionAgents = deriveAttentionAgents(s);
     const blockedAgents = deriveBlockedAgents(s);
     if (changed(s, prev, ['health', 'gates', 'agents', 'guards', 'sessions', 'activeSessionId', 'sessionFilter', 'transport'])) {
+      el('new-session-btn').disabled = s.transport !== 'connected';
       el('stat-peers').textContent = String((s.health && s.health.connected_peers) ?? 0);
       const activeAgentsCount = (s.agents || []).filter((a) => !a.stopped).length;
       el('stat-agents').textContent = String(activeAgentsCount);
@@ -1688,6 +1689,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
     // 3d. Center timeline entries (only rebuilt when entries or active session actually changes!)
     if (changed(s, prev, ['sessions', 'activeSessionId', 'entries', 'transport'])) {
+      el('refresh-all-btn').disabled = s.transport !== 'connected';
       const activeSess = s.sessions.find((x) => x.session_id === s.activeSessionId);
       el('active-thread-title').textContent = activeSess
         ? (activeSess.title || activeSess.session_id)
@@ -1730,7 +1732,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
 
     // 3e. Attached Priority Banner Stack (Notice / Lag + Pending Decision Gates + Blocked Agents)
-    if (changed(s, prev, ['gates', 'agents', 'noticeBanner'])) {
+    if (changed(s, prev, ['gates', 'agents', 'noticeBanner', 'transport'])) {
+      const connected = s.transport === 'connected';
       const bStack = el('banner-stack');
       clearNode(bStack);
       if (s.noticeBanner) {
@@ -1750,12 +1753,14 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         const acts = mk('div', 'banner-actions');
         const inspBtn = mk('button', 'btn primary sm', 'Inspect');
         inspBtn.type = 'button';
+        inspBtn.disabled = !connected;
         inspBtn.addEventListener('click', () => {
           selectTab('agents');
           inspectAgentOutput(ag.id);
         });
         const stopBtn = mk('button', 'btn danger sm', 'Stop');
         stopBtn.type = 'button';
+        stopBtn.disabled = !connected;
         stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
         acts.appendChild(inspBtn);
         acts.appendChild(stopBtn);
@@ -1771,9 +1776,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         const acts = mk('div', 'banner-actions');
         const okBtn = mk('button', 'btn ok sm', 'Approve');
         okBtn.type = 'button';
+        okBtn.disabled = !connected;
         okBtn.addEventListener('click', () => decideGate(g.gate_id, 'approve'));
         const noBtn = mk('button', 'btn danger sm', 'Reject');
         noBtn.type = 'button';
+        noBtn.disabled = !connected;
         noBtn.addEventListener('click', () => decideGate(g.gate_id, 'reject'));
         acts.appendChild(okBtn);
         acts.appendChild(noBtn);
@@ -1903,6 +1910,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function renderInspectorTab(s, prev) {
     const body = el('inspector-body');
+    const connected = s.transport === 'connected';
 
     // RPC tab uses persistent DOM inputs so typing NEVER loses focus!
     if (s.activeTab === 'rpc') {
@@ -1948,7 +1956,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       if (document.activeElement !== rpcTabNodes.pInp && rpcTabNodes.pInp.value !== s.rpcParams) {
         rpcTabNodes.pInp.value = s.rpcParams;
       }
-      rpcTabNodes.runBtn.disabled = s.transport !== 'connected';
+      rpcTabNodes.runBtn.disabled = !connected;
       rpcTabNodes.pre.hidden = !s.rpcOutput;
       rpcTabNodes.pre.textContent = s.rpcOutput || '';
       return;
@@ -1963,6 +1971,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       t.appendChild(mk('span', '', 'SQLite WAL Decision Gates'));
       const refBtn = mk('button', 'btn sm', 'Refresh');
       refBtn.type = 'button';
+      refBtn.disabled = !connected;
       refBtn.addEventListener('click', () => syncGates());
       t.appendChild(refBtn);
       sec.appendChild(t);
@@ -1971,7 +1980,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
       const listSec = mk('section', 'insp-section');
       if (!s.gates.length) {
-        listSec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No decision gates recorded yet.' : 'Connect E2EE to view live gates.'));
+        listSec.appendChild(mk('div', 'meta-text', connected ? 'No decision gates recorded yet.' : 'Connect E2EE to view live gates.'));
       }
       for (const g of s.gates) {
         const row = mk('div', 'insp-row');
@@ -1986,9 +1995,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           acts.style.marginTop = '8px';
           const okB = mk('button', 'btn ok sm', 'Approve');
           okB.type = 'button';
+          okB.disabled = !connected;
           okB.addEventListener('click', () => decideGate(g.gate_id, 'approve'));
           const noB = mk('button', 'btn danger sm', 'Reject');
           noB.type = 'button';
+          noB.disabled = !connected;
           noB.addEventListener('click', () => decideGate(g.gate_id, 'reject'));
           acts.appendChild(okB);
           acts.appendChild(noB);
@@ -2004,17 +2015,26 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       const sec = mk('section', 'insp-section');
       const head = mk('div', 'section-head');
       head.appendChild(mk('span', '', 'Managed Multi-Harness Agents'));
+      const headActs = mk('div', 'banner-actions');
+      const reloadBtn = mk('button', 'btn sm', 'Reload');
+      reloadBtn.type = 'button';
+      reloadBtn.disabled = !connected;
+      reloadBtn.title = 'Reload harness detection manifests';
+      reloadBtn.addEventListener('click', () => reloadAgentManifests());
       const refBtn = mk('button', 'btn sm', 'Refresh');
       refBtn.type = 'button';
+      refBtn.disabled = !connected;
       refBtn.addEventListener('click', () => syncAgents());
-      head.appendChild(refBtn);
+      headActs.appendChild(reloadBtn);
+      headActs.appendChild(refBtn);
+      head.appendChild(headActs);
       sec.appendChild(head);
       sec.appendChild(mk('div', 'meta-text', 'Live lifecycle tracking across arah-agent, Claude, Codex, Antigravity, Kimi, Pi, OpenCode, Gemini, and Cursor.'));
       body.appendChild(sec);
 
       const listSec = mk('section', 'insp-section');
       if (!s.agents.length) {
-        listSec.appendChild(mk('div', 'meta-text', s.transport === 'connected' ? 'No managed agents running.' : 'Connect E2EE to inspect managed agents.'));
+        listSec.appendChild(mk('div', 'meta-text', connected ? 'No managed agents running.' : 'Connect E2EE to inspect managed agents.'));
       }
       for (const ag of s.agents) {
         const row = mk('div', 'insp-row');
@@ -2043,17 +2063,19 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         acts.style.marginTop = '8px';
         const readBtn = mk('button', 'btn sm', 'Read');
         readBtn.type = 'button';
+        readBtn.disabled = !connected;
         readBtn.addEventListener('click', () => inspectAgentOutput(ag.id));
         const explainBtn = mk('button', 'btn sm', 'Explain');
         explainBtn.type = 'button';
+        explainBtn.disabled = !connected;
         explainBtn.addEventListener('click', () => explainManagedAgent(ag.id));
         const seenBtn = mk('button', 'btn ok sm', 'Mark Seen');
         seenBtn.type = 'button';
-        seenBtn.disabled = !ag.unseen_done;
+        seenBtn.disabled = !connected || !ag.unseen_done;
         seenBtn.addEventListener('click', () => markAgentSeen(ag.id));
         const stopBtn = mk('button', 'btn danger sm', 'Stop');
         stopBtn.type = 'button';
-        stopBtn.disabled = Boolean(ag.stopped);
+        stopBtn.disabled = !connected || Boolean(ag.stopped);
         stopBtn.addEventListener('click', () => stopManagedAgent(ag.id));
         acts.appendChild(readBtn);
         acts.appendChild(explainBtn);
@@ -2085,6 +2107,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       ct.appendChild(mk('span', '', 'Workspace Git Diff'));
       const b = mk('button', 'btn sm', 'Refresh');
       b.type = 'button';
+      b.disabled = !connected;
       b.addEventListener('click', () => syncDiff());
       ct.appendChild(b);
       sec.appendChild(ct);
@@ -2149,6 +2172,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       pt.appendChild(mk('span', '', 'Proof Bundles (arah-pce-v1)'));
       const pb = mk('button', 'btn sm', 'Scan');
       pb.type = 'button';
+      pb.disabled = !connected;
       pb.addEventListener('click', () => syncProofs());
       pt.appendChild(pb);
       pc.appendChild(pt);
@@ -2160,6 +2184,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           row.appendChild(mk('span', 'mono meta-text', bp));
           const vb = mk('button', 'btn sm primary', 'Verify');
           vb.type = 'button';
+          vb.disabled = !connected;
           vb.addEventListener('click', () => verifyProof(bp));
           row.appendChild(vb);
           pc.appendChild(row);
@@ -2178,6 +2203,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       bt.appendChild(mk('span', '', 'BYOS Subscription Bridges'));
       const bb = mk('button', 'btn sm', 'Probe');
       bb.type = 'button';
+      bb.disabled = !connected;
       bb.addEventListener('click', () => syncByos());
       bt.appendChild(bb);
       bc.appendChild(bt);
@@ -2468,6 +2494,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       const res = await activeClient.call('agent.list', {});
       store.update({ agents: (res && Array.isArray(res.agents)) ? res.agents : [] });
     } catch (_) {}
+  }
+
+  async function reloadAgentManifests() {
+    if (!activeClient) return;
+    try {
+      const res = await activeClient.call('agent.reload_manifests', {});
+      const total = (res && typeof res.total_manifests === 'number') ? res.total_manifests : 0;
+      store.update({ noticeBanner: `Reloaded ${total} harness detection manifests.` });
+      await syncAgents();
+    } catch (err) {
+      store.update({ noticeBanner: 'Failed to reload manifests: ' + String(err.message || err) });
+    }
   }
 
   async function inspectAgentOutput(target) {
@@ -3036,7 +3074,7 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         }
       });
       postRpc('ui/initialize', {
-        appInfo: { name: 'arah-agent-console', version: '0.4.0' },
+        appInfo: { name: 'arah-agent-console', version: '0.5.0' },
         appCapabilities: {},
         protocolVersion: '2026-01-26'
       }).then((res) => {

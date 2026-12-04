@@ -25,6 +25,7 @@ use axum::response::{Html, IntoResponse, Json};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -461,6 +462,7 @@ fn emit_agent_lifecycle_events(events: &EventStreamRing, tr: &AgentStateTransiti
             "previous_state": tr.previous_state,
             "state": tr.state,
             "state_change_seq": tr.state_change_seq,
+            "exit_code": tr.exit_code,
             "reason": tr.reason,
         })
     });
@@ -532,13 +534,91 @@ fn sync_agent_transition_to_dag(
             .ok()
             .and_then(|mut map| map.remove(&tr.agent_id));
         if let Some(did) = dispatch_id {
-            let note = format!(
-                "managed agent {} ({}) exited without completion",
-                tr.name, tr.agent_id
-            );
-            let _ = dag.settle_dispatch(&did, DispatchStatus::Ended, None, Some(&note));
+            if tr.exit_code == Some(0) {
+                let note = format!(
+                    "managed agent {} ({}) exited cleanly (exit_code=0)",
+                    tr.name, tr.agent_id
+                );
+                let _ = dag.settle_dispatch(&did, DispatchStatus::Settled, Some(0), Some(&note));
+            } else {
+                let note = format!(
+                    "managed agent {} ({}) exited with failure (exit_code={:?})",
+                    tr.name, tr.agent_id, tr.exit_code
+                );
+                let _ = dag.settle_dispatch(&did, DispatchStatus::Ended, tr.exit_code, Some(&note));
+            }
         }
     }
+}
+
+/// Maximum safe Unix domain socket path length in bytes (`sun_path` is 104 bytes on macOS,
+/// 108 bytes on Linux, including the trailing NUL terminator).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+/// Conservative byte overhead appended to `parent` by zero-TOCTOU staging (`/.as_XXXXXXXX/s`).
+const UNIX_SOCKET_STAGING_OVERHEAD_BYTES: usize = 16;
+
+/// Returns `true` iff both `path` and its zero-TOCTOU sibling staging socket
+/// (`<parent>/.as_XXXXXXXX/s`) fit within the 103-byte Unix `sun_path` limit (104 with NUL).
+pub fn unix_socket_staging_fits(path: &Path) -> bool {
+    let path_bytes = path.as_os_str().as_encoded_bytes().len();
+    if path_bytes == 0 || path_bytes > MAX_UNIX_SOCKET_PATH_BYTES {
+        return false;
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_bytes = parent.as_os_str().as_encoded_bytes().len();
+    parent_bytes.saturating_add(UNIX_SOCKET_STAGING_OVERHEAD_BYTES) <= MAX_UNIX_SOCKET_PATH_BYTES
+}
+
+fn sha256_short_12(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(12);
+    for &b in &digest[..6] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Resolves the canonical default local Unix-socket path for `workspace`, relocating to a
+/// deterministic short hashed path (`ag-<12hex>.sock`) whenever `<workspace>/.arah-agent/arah.sock`
+/// or its zero-TOCTOU staging socket would exceed the macOS 104-byte `sun_path` limit.
+pub fn resolve_default_unix_socket_path(workspace: &Path) -> PathBuf {
+    let candidate = workspace.join(".arah-agent").join("arah.sock");
+    if unix_socket_staging_fits(&candidate) {
+        return candidate;
+    }
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let short = sha256_short_12(canonical.as_os_str().as_encoded_bytes());
+    let sock_name = format!("ag-{short}.sock");
+
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join(&sock_name);
+            if unix_socket_staging_fits(&p) {
+                return p;
+            }
+        }
+    }
+
+    let tmp_p = std::env::temp_dir().join(&sock_name);
+    if unix_socket_staging_fits(&tmp_p) {
+        return tmp_p;
+    }
+
+    #[cfg(unix)]
+    {
+        let unix_tmp = PathBuf::from("/tmp").join(&sock_name);
+        if unix_socket_staging_fits(&unix_tmp) {
+            return unix_tmp;
+        }
+    }
+
+    tmp_p
 }
 
 #[cfg(unix)]
@@ -559,6 +639,18 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<(UnixListener, u32)> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    let stage_id = Uuid::new_v4().simple().to_string();
+    let stage_dir = parent.join(format!(".as_{}", &stage_id[..8]));
+    let stage_sock = stage_dir.join("s");
+    let path_len = path.as_os_str().as_encoded_bytes().len();
+    let stage_sock_len = stage_sock.as_os_str().as_encoded_bytes().len();
+    if path_len > MAX_UNIX_SOCKET_PATH_BYTES || stage_sock_len > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(ArahError::Remote(format!(
+            "unix socket path '{}' ({path_len} bytes) or staging path '{}' ({stage_sock_len} bytes) exceeds the {MAX_UNIX_SOCKET_PATH_BYTES}-byte Unix sun_path limit (104 bytes including NUL on macOS); pass a shorter --unix-socket path",
+            path.display(),
+            stage_sock.display(),
+        )));
+    }
     if parent != Path::new(".") {
         std::fs::create_dir_all(parent).map_err(|e| {
             ArahError::Remote(format!(
@@ -612,8 +704,6 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<(UnixListener, u32)> {
 
     // Zero-TOCTOU bind: create 0o700 sibling staging dir, bind + chmod 0o600 inside it,
     // atomically rename onto `path`, then remove the empty staging dir.
-    let stage_id = Uuid::new_v4().simple().to_string();
-    let stage_dir = parent.join(format!(".as_{}", &stage_id[..8]));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&stage_dir)
@@ -624,7 +714,6 @@ fn bind_owner_only_unix_socket(path: &Path) -> Result<(UnixListener, u32)> {
             ))
         })?;
 
-    let stage_sock = stage_dir.join("s");
     let listener = match UnixListener::bind(&stage_sock) {
         Ok(l) => l,
         Err(e) => {
@@ -677,6 +766,18 @@ pub async fn start_daemon(
     profile: impl Into<String>,
     rpc: Arc<dyn RpcHandler>,
 ) -> Result<RunningDaemon> {
+    start_daemon_with_options(config, profile, rpc, DaemonSecurityPolicy::default(), None).await
+}
+
+/// Starts the remote daemon with `security_policy` and optional `dag` applied to [`DaemonState`]
+/// BEFORE binding either the TCP/WS or local Unix-socket listener (zero startup policy/DAG race).
+pub async fn start_daemon_with_options(
+    config: RemoteConfig,
+    profile: impl Into<String>,
+    rpc: Arc<dyn RpcHandler>,
+    security_policy: DaemonSecurityPolicy,
+    dag: Option<Arc<OrchestrationDAG>>,
+) -> Result<RunningDaemon> {
     let parsed: SocketAddr = if let Ok(ip) = config
         .host
         .trim()
@@ -698,22 +799,33 @@ pub async fn start_daemon(
     }
 
     let unix_socket_cfg = config.unix_socket.trim().to_string();
+    let unix_disabled = unix_socket_cfg.is_empty()
+        || unix_socket_cfg.eq_ignore_ascii_case("none")
+        || unix_socket_cfg.eq_ignore_ascii_case("off");
+    #[cfg(not(unix))]
+    if !unix_disabled {
+        return Err(ArahError::Remote(
+            "remote.unix_socket is only supported on Unix platforms".into(),
+        ));
+    }
+
+    let state = Arc::new(DaemonState::new(config, profile, rpc));
+    state.set_security_policy(security_policy);
+    if let Some(d) = dag {
+        state.attach_dag(d);
+    }
+
     #[cfg(unix)]
-    let (unix_socket_path, unix_listener) = if !unix_socket_cfg.is_empty() {
+    let (unix_socket_path, unix_listener) = if !unix_disabled {
         let path = PathBuf::from(&unix_socket_cfg);
         let (ul, owner_uid) = bind_owner_only_unix_socket(&path)?;
+        state.managed_agents.set_socket_path(Some(path.clone()));
         (Some(path), Some((ul, owner_uid)))
     } else {
         (None, None)
     };
     #[cfg(not(unix))]
-    let unix_socket_path: Option<PathBuf> = if !unix_socket_cfg.is_empty() {
-        return Err(ArahError::Remote(
-            "remote.unix_socket is only supported on Unix platforms".into(),
-        ));
-    } else {
-        None
-    };
+    let unix_socket_path: Option<PathBuf> = None;
 
     let listener = match TcpListener::bind(parsed).await {
         Ok(l) => l,
@@ -725,13 +837,6 @@ pub async fn start_daemon(
         }
     };
     let actual_addr = listener.local_addr()?;
-
-    let state = Arc::new(DaemonState::new(config, profile, rpc));
-    if let Some(ref sock_path) = unix_socket_path {
-        state
-            .managed_agents
-            .set_socket_path(Some(sock_path.clone()));
-    }
 
     let app = Router::new()
         .route("/", get(handle_index))
@@ -2323,6 +2428,165 @@ mod unix_rpc_tests {
             tasks.iter().find(|t| t.task_id == "t_b").unwrap().status,
             arah_runtime::TaskStatus::Ready
         );
+
+        daemon.stop().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn iter3_unix_socket_staging_resolver_sun_path_guard_and_fast_child_dag_settlement() {
+        let short_ws = PathBuf::from("/tmp/arah_short_ws");
+        let resolved_short = resolve_default_unix_socket_path(&short_ws);
+        assert_eq!(
+            resolved_short,
+            short_ws.join(".arah-agent").join("arah.sock")
+        );
+        assert!(unix_socket_staging_fits(&resolved_short));
+
+        // Deep workspace whose `<ws>/.arah-agent/arah.sock` staging path exceeds 103 bytes
+        let deep_ws = PathBuf::from(format!("/tmp/{}", "deep_segment_".repeat(8)));
+        let raw_candidate = deep_ws.join(".arah-agent").join("arah.sock");
+        assert!(!unix_socket_staging_fits(&raw_candidate));
+        let relocated = resolve_default_unix_socket_path(&deep_ws);
+        assert!(
+            unix_socket_staging_fits(&relocated),
+            "relocated socket must fit macOS sun_path staging limit: {}",
+            relocated.display()
+        );
+        let fname = relocated.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("ag-") && fname.ends_with(".sock"));
+
+        // Explicit overlong --unix-socket fails cleanly with sun_path message before binding
+        let err_long = start_daemon_with_options(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: raw_candidate.display().to_string(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+            DaemonSecurityPolicy::default(),
+            None,
+        )
+        .await
+        .err()
+        .expect("overlong unix_socket must fail");
+        assert!(
+            err_long.to_string().contains("sun_path"),
+            "expected sun_path error, got: {err_long}"
+        );
+
+        // Zero startup policy/DAG race via `start_daemon_with_options` + fast child exit settlement!
+        let uid = Uuid::new_v4().simple().to_string();
+        let base_dir = PathBuf::from("/tmp").join(format!("ag_d3_{}", &uid[..8]));
+        let ws_dir = base_dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let sock_path = base_dir.join("a.sock");
+
+        let dag = Arc::new(OrchestrationDAG::open(base_dir.join("dag.sqlite")).unwrap());
+        let run_id = dag.create_run(Some("run_fast"), "fast exit test").unwrap();
+        dag.create_task(&run_id, Some("t_ok"), "Fast OK", "generic", &[])
+            .unwrap();
+        dag.create_task(
+            &run_id,
+            Some("t_next"),
+            "Downstream",
+            "generic",
+            &["t_ok".to_string()],
+        )
+        .unwrap();
+        dag.create_task(&run_id, Some("t_fail"), "Fast Fail", "generic", &[])
+            .unwrap();
+
+        let daemon = start_daemon_with_options(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: sock_path.display().to_string(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+            DaemonSecurityPolicy {
+                allow_shell_tool: true,
+                blocked_shell_patterns: vec!["rm -rf".into()],
+                workspace_root: Some(ws_dir.clone()),
+                allow_remote_custom_cmd: false,
+            },
+            Some(Arc::clone(&dag)),
+        )
+        .await
+        .unwrap();
+
+        // Security policy is active immediately upon return (no post-bind race)
+        assert_eq!(
+            daemon.state.security_policy().workspace_root,
+            Some(ws_dir.clone())
+        );
+
+        // Start fast exit-0 child (never leaves Idle) -> settles t_ok as Done and promotes t_next to Ready!
+        let _ = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.start",
+            json!({
+                "name": "fast_ok",
+                "kind": "generic",
+                "cwd": ws_dir.display().to_string(),
+                "dag_node_id": "t_ok",
+                "custom_cmd": ["sh", "-c", "exit 0"],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Start fast exit-1 child (never leaves Idle) -> settles t_fail as Failed!
+        let _ = dispatch_rpc_with_origin(
+            &daemon.state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "agent.start",
+            json!({
+                "name": "fast_fail",
+                "kind": "generic",
+                "cwd": ws_dir.display().to_string(),
+                "dag_node_id": "t_fail",
+                "custom_cmd": ["sh", "-c", "exit 1"],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let tasks = dag.list_tasks(Some(&run_id)).unwrap();
+            let ok_done = tasks
+                .iter()
+                .find(|t| t.task_id == "t_ok")
+                .is_some_and(|t| t.status == arah_runtime::TaskStatus::Done);
+            let next_ready = tasks
+                .iter()
+                .find(|t| t.task_id == "t_next")
+                .is_some_and(|t| t.status == arah_runtime::TaskStatus::Ready);
+            let fail_failed = tasks
+                .iter()
+                .find(|t| t.task_id == "t_fail")
+                .is_some_and(|t| t.status == arah_runtime::TaskStatus::Failed);
+            if ok_done && next_ready && fail_failed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fast child exits did not settle DAG tasks in time: {tasks:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
 
         daemon.stop().await;
         let _ = std::fs::remove_dir_all(&base_dir);

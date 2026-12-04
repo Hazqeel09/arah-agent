@@ -650,11 +650,15 @@ impl Plugin for CoreBuiltinsPlugin {
                         } else {
                             raw_name
                         };
-                        if name.eq_ignore_ascii_case("demotic")
-                            || name.to_ascii_lowercase().starts_with("demotic_")
-                        {
+                        let lower = name.to_ascii_lowercase();
+                        if lower == "demotic" || lower.starts_with("demotic_") {
                             return Err(ArahError::Security(format!(
                                 "kernel '{name}' is reserved for DemoticPlugin; use demotic_* tools instead of python_repl"
+                            )));
+                        }
+                        if lower == "arah" || lower.starts_with("arah_") || lower == "verifier" {
+                            return Err(ArahError::Security(format!(
+                                "kernel '{name}' is reserved for ArahPlugin/Verifier; use arah_* tools instead of python_repl"
                             )));
                         }
                         let timeout_s = args
@@ -1008,49 +1012,88 @@ impl Plugin for CoreBuiltinsPlugin {
                                 }))
                             }
                             "compact_now" => {
-                                let s = sess_arc
-                                    .read()
-                                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                                let before = s.derive_model_messages(None)?;
-                                let before_tokens: usize = before
-                                    .iter()
-                                    .map(arah_core::ContextManager::estimate_message_tokens)
-                                    .sum();
-                                let mut summary = args
+                                let in_agent_loop = arah_core::loop_engine::CURRENT_SESSION
+                                    .try_with(|_| ())
+                                    .is_ok();
+                                let user_summary = args
                                     .get("summary")
                                     .and_then(Value::as_str)
                                     .map(str::trim)
-                                    .filter(|v| !v.is_empty())
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "[COMPACTION CHECKPOINT] Condensed {} prior messages (~{before_tokens} est tokens).",
-                                            before.len()
-                                        )
-                                    });
-                                if !live_uids.is_empty()
-                                    && !live_uids.iter().all(|u| summary.contains(u))
-                                {
-                                    summary.push_str(&format!(
-                                        "\nLive non-Markov tape UIDs: {}",
-                                        live_uids.join(", ")
-                                    ));
+                                    .filter(|v| !v.is_empty());
+                                let build_payload = |before_len: usize,
+                                                     before_tokens: usize,
+                                                     uids: &[String]|
+                                 -> (String, usize) {
+                                    let mut summary = user_summary
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "[COMPACTION CHECKPOINT] Condensed {before_len} prior messages (~{before_tokens} est tokens)."
+                                            )
+                                        });
+                                    if !uids.is_empty()
+                                        && !uids.iter().all(|u| summary.contains(u))
+                                    {
+                                        summary.push_str(&format!(
+                                            "\nLive non-Markov tape UIDs: {}",
+                                            uids.join(", ")
+                                        ));
+                                    }
+                                    let after_tokens =
+                                        arah_core::ContextManager::estimate_tokens(&summary) + 4;
+                                    (summary, after_tokens)
+                                };
+                                if in_agent_loop {
+                                    // Inside `AgentLoop::run_turn`: never append a compaction
+                                    // checkpoint mid-turn inside an in-flight tool handler (would
+                                    // orphan the closing `role == "tool"` messages). Return
+                                    // deferred payload so `AgentLoop` appends it cleanly strictly
+                                    // AFTER all `role == "tool"` results of this batch are persisted!
+                                    let s = sess_arc.read().map_err(|_| {
+                                        ArahError::Runtime("session lock poisoned".into())
+                                    })?;
+                                    let before = s.derive_model_messages(None)?;
+                                    let before_tokens: usize = before
+                                        .iter()
+                                        .map(arah_core::ContextManager::estimate_message_tokens)
+                                        .sum();
+                                    let (summary, after_tokens) =
+                                        build_payload(before.len(), before_tokens, &live_uids);
+                                    Ok(json!({
+                                        "deferred_compaction": true,
+                                        "summary": summary,
+                                        "before_messages": before.len(),
+                                        "after_messages": 1,
+                                        "before_tokens": before_tokens,
+                                        "after_tokens": after_tokens,
+                                        "preserved_tape_uids": live_uids,
+                                    }))
+                                } else {
+                                    // Outside `AgentLoop` (e.g. `arah-agent tool context_manage`,
+                                    // MCP `tools/call`, Remote RPC): commit the checkpoint directly
+                                    // under write lock!
+                                    let mut s = sess_arc.write().map_err(|_| {
+                                        ArahError::Runtime("session lock poisoned".into())
+                                    })?;
+                                    let before = s.derive_model_messages(None)?;
+                                    let before_tokens: usize = before
+                                        .iter()
+                                        .map(arah_core::ContextManager::estimate_message_tokens)
+                                        .sum();
+                                    let (summary, after_tokens) =
+                                        build_payload(before.len(), before_tokens, &live_uids);
+                                    s.append_compaction_checkpoint(&summary, &live_uids)?;
+                                    Ok(json!({
+                                        "compacted": true,
+                                        "deferred_compaction": false,
+                                        "summary": summary,
+                                        "before_messages": before.len(),
+                                        "after_messages": 1,
+                                        "before_tokens": before_tokens,
+                                        "after_tokens": after_tokens,
+                                        "preserved_tape_uids": live_uids,
+                                    }))
                                 }
-                                // Never append a compaction checkpoint mid-turn inside an in-flight
-                                // tool handler (would orphan the closing `role == "tool"` messages).
-                                // Return deferred payload so `AgentLoop` appends it cleanly right
-                                // after all `role == "tool"` results of this batch are persisted!
-                                let after_tokens =
-                                    arah_core::ContextManager::estimate_tokens(&summary) + 4;
-                                Ok(json!({
-                                    "deferred_compaction": true,
-                                    "summary": summary,
-                                    "before_messages": before.len(),
-                                    "after_messages": 1,
-                                    "before_tokens": before_tokens,
-                                    "after_tokens": after_tokens,
-                                    "preserved_tape_uids": live_uids,
-                                }))
                             }
                             other => Err(ArahError::Runtime(format!(
                                 "unknown context_manage action '{other}' (expected status|inspect|compact_now)"

@@ -245,7 +245,11 @@ _passed = bool(_rep.digest) and (not _require_selected or _rep.selected_candidat
     "selected_candidate": _rep.selected_candidate,
     "selected_verdict": str(_rep.selected_verdict),
     "should_escalate_compute": bool(_rep.should_escalate_compute),
-    "cached_streams_preserved": bool(_rep.cached_streams_preserved),
+    "cached_streams_preserved": (
+        list(_rep.cached_streams_preserved)
+        if isinstance(_rep.cached_streams_preserved, (list, tuple, set))
+        else bool(_rep.cached_streams_preserved)
+    ),
     "baseline_k_eff": float(_rep.baseline_k_eff),
     "baseline_gls_variance": float(_rep.baseline_gls_variance),
     "panel_size": int(_rep.panel_size),

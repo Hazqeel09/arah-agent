@@ -349,39 +349,46 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Scans the active branch for any unclosed `assistant(tool_calls)` (even if followed by
-    /// a user/steering message after a crash) and appends deterministic synthetic `role = "tool"`
-    /// closers (`TOOL_OUTCOME_UNKNOWN`) so OpenAI/DeepSeek/Anthropic APIs never reject the session.
+    /// Repairs unclosed `assistant(tool_calls)` directly at the active tail of the current
+    /// branch by appending deterministic synthetic `role = "tool"` closers (`TOOL_OUTCOME_UNKNOWN`).
+    /// If a non-tool message (e.g., a user/steering message) already intervened after an earlier
+    /// unclosed `assistant`, this does NOT append an orphaned `role = "tool"` after that message;
+    /// instead, `derive_model_messages` strips dangling `tool_calls` lacking adjacent tool results.
     pub fn repair_dangling_tool_calls(&mut self) -> Result<usize> {
-        let msgs = self.derive_messages_inner(None, false)?;
-        let mut closed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for m in &msgs {
-            if m.role == "tool"
-                && let Some(cid) = &m.tool_call_id
-            {
-                closed_ids.insert(cid.clone());
-            }
-        }
+        let msgs = self.derive_raw_branch(None, false)?;
+        let mut tail_closed_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut pending: Vec<(String, String)> = Vec::new();
-        for m in &msgs {
+        for m in msgs.iter().rev() {
+            if m.role == "tool" {
+                if let Some(cid) = &m.tool_call_id {
+                    tail_closed_ids.insert(cid.clone());
+                }
+                continue;
+            }
             if m.role == "assistant" && !m.tool_calls.is_empty() {
+                let mut seen_pending: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
                 for tc in &m.tool_calls {
-                    if !closed_ids.contains(&tc.call_id) {
+                    if !tail_closed_ids.contains(&tc.call_id)
+                        && seen_pending.insert(tc.call_id.as_str())
+                    {
                         pending.push((tc.call_id.clone(), tc.name.clone()));
                     }
                 }
             }
+            break;
         }
         let mut repaired = 0;
         for (call_id, tool_name) in pending {
             let mut meta = BTreeMap::new();
             meta.insert(
                 "tool_call_id".to_string(),
-                serde_json::Value::String(call_id.clone()),
+                serde_json::Value::String(call_id),
             );
             meta.insert(
                 "tool_name".to_string(),
-                serde_json::Value::String(tool_name.clone()),
+                serde_json::Value::String(tool_name),
             );
             meta.insert(
                 "synthetic_repair".to_string(),
@@ -495,7 +502,7 @@ impl SessionStore {
                 )
             } else {
                 format!(
-                    "[spilled blob uri:session://blob/{sha} bytes:{} — call vfs_read on URI for full content]\n{head_preview}\n[... omitted {} chars ...]\n{tail_preview}",
+                    "[spilled blob uri:session://blob/{sha} bytes:{} - call vfs_read on URI for full content]\n{head_preview}\n[... omitted {} chars ...]\n{tail_preview}",
                     raw_content.len(),
                     char_count.saturating_sub(1600)
                 )
@@ -550,7 +557,7 @@ impl SessionStore {
         self.derive_messages_inner(leaf_id, false)
     }
 
-    fn derive_messages_inner(
+    fn derive_raw_branch(
         &self,
         leaf_id: Option<&str>,
         hydrate_blobs: bool,
@@ -636,32 +643,62 @@ impl SessionStore {
             cur = entry.parent_id.clone();
         }
         chain.reverse();
+        Ok(chain)
+    }
+
+    fn derive_messages_inner(
+        &self,
+        leaf_id: Option<&str>,
+        hydrate_blobs: bool,
+    ) -> Result<Vec<ChatMessage>> {
+        let chain = self.derive_raw_branch(leaf_id, hydrate_blobs)?;
         if !hydrate_blobs {
-            // Defense-in-depth: strip any orphaned `role == "tool"` messages lacking a matching
-            // preceding `assistant(tool_calls)` in the projected window (e.g., if a legacy or
-            // crash-interrupted session persisted a compaction checkpoint mid-turn).
-            let mut seen_call_ids = std::collections::HashSet::new();
-            let mut sanitized = Vec::with_capacity(chain.len());
-            for m in chain {
-                if m.role == "assistant" {
-                    for tc in &m.tool_calls {
-                        seen_call_ids.insert(tc.call_id.clone());
-                    }
-                    sanitized.push(m);
-                } else if m.role == "tool" {
-                    if let Some(cid) = &m.tool_call_id
-                        && seen_call_ids.contains(cid)
-                    {
-                        sanitized.push(m);
-                    }
-                } else {
-                    sanitized.push(m);
-                }
-            }
-            return Ok(sanitized);
+            return Ok(sanitize_model_messages(chain));
         }
         Ok(chain)
     }
+}
+
+/// Defense-in-depth sanitizer for LLM prompt projections: enforces strictly adjacent
+/// `assistant(tool_calls) <-> tool` pairing by stripping dangling `tool_calls` that lack
+/// adjacent `role == "tool"` results (e.g., when a steering/user message intervened before a
+/// crash) and dropping any orphaned/duplicate `role == "tool"` entries.
+fn sanitize_model_messages(chain: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut sanitized = Vec::with_capacity(chain.len());
+    let mut iter = chain.into_iter().peekable();
+    while let Some(mut msg) = iter.next() {
+        if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+            let declared_ids: std::collections::HashSet<String> =
+                msg.tool_calls.iter().map(|tc| tc.call_id.clone()).collect();
+            let mut matched_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut adjacent_tools: Vec<ChatMessage> = Vec::new();
+            while iter.peek().is_some_and(|next| next.role == "tool") {
+                if let Some(tool_msg) = iter.next()
+                    && let Some(cid) = &tool_msg.tool_call_id
+                    && declared_ids.contains(cid)
+                    && matched_ids.insert(cid.clone())
+                {
+                    adjacent_tools.push(tool_msg);
+                }
+            }
+            let original_tc_count = msg.tool_calls.len();
+            let mut kept_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            msg.tool_calls.retain(|tc| {
+                matched_ids.contains(&tc.call_id) && kept_ids.insert(tc.call_id.clone())
+            });
+            let stripped_any = msg.tool_calls.len() < original_tc_count;
+            if !(stripped_any && msg.tool_calls.is_empty() && msg.content.trim().is_empty()) {
+                sanitized.push(msg);
+                sanitized.extend(adjacent_tools);
+            }
+        } else if msg.role != "tool" {
+            // Non-tool messages pass through; orphaned `role == "tool"` entries lacking an
+            // immediately preceding `assistant(tool_calls)` are dropped.
+            sanitized.push(msg);
+        }
+    }
+    sanitized
 }
 
 fn sanitize_title(raw: &str) -> String {

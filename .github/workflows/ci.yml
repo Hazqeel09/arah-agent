@@ -60,6 +60,8 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_byos_acp_codex_claude_mock_subprocesses_and_adversarial_edge_cases
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_node_webcrypto_e2ee_js_client_against_rust_daemon
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_real_unix_pty_chords_mentions_effort_draft_preserve_and_sigterm
+          cargo test --package arah-cli --test e2e_all_personas v05_iter3_llm_efficiency_freehand_kv_cache_and_calltrace_e2e
+          cargo test --package arah-cli --test e2e_all_personas v05_iter3_herdr_unix_socket_cli_agent_dag_and_web_console_e2e
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -106,5 +108,7 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_byos_acp_codex_claude_mock_subprocesses_and_adversarial_edge_cases
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_node_webcrypto_e2ee_js_client_against_rust_daemon
           cargo test --package arah-cli --test e2e_all_personas v04_iter3_real_unix_pty_chords_mentions_effort_draft_preserve_and_sigterm
+          cargo test --package arah-cli --test e2e_all_personas v05_iter3_llm_efficiency_freehand_kv_cache_and_calltrace_e2e
+          cargo test --package arah-cli --test e2e_all_personas v05_iter3_herdr_unix_socket_cli_agent_dag_and_web_console_e2e
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh
