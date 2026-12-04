@@ -5,27 +5,77 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  check:
-    name: fmt, clippy, and unit tests
-    runs-on: ubuntu-latest
+  check-linux:
+    name: Linux (fmt, clippy, Lean 4, unit & E2E tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install Lean 4 toolchain via elan (for live arah-tape formal axiom tests)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy strict (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run core workspace tests
+      - name: Run all workspace library tests (including live Lean 4, E2EE v2, SQLite DAG, WorkerKernel)
         run: cargo test --workspace --lib
-      - name: Run bare & custom plugin E2E tests
+      - name: Run bare & custom plugin E2E tests (including all 5 compiled CLI binaries)
         run: |
+          set -euo pipefail
           cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
           cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
-      - name: Check installer POSIX shell syntax
+      - name: Verify installer POSIX syntax, rollback, and uninstall
+        run: |
+          set -euo pipefail
+          sh -n scripts/install.sh
+          ./scripts/install.sh --help
+          TMP_PREFIX="$(mktemp -d)"
+          mkdir -p "$TMP_PREFIX/bin" "$TMP_PREFIX/share/arah-agent/bin" "$TMP_PREFIX/share/arah-agent.old/bin"
+          printf '#!/bin/sh\necho new\n' > "$TMP_PREFIX/share/arah-agent/bin/arah-agent"
+          printf '#!/bin/sh\necho old\n' > "$TMP_PREFIX/share/arah-agent.old/bin/arah-agent"
+          chmod +x "$TMP_PREFIX/share/arah-agent/bin/arah-agent" "$TMP_PREFIX/share/arah-agent.old/bin/arah-agent"
+          ./scripts/install.sh --prefix "$TMP_PREFIX" --rollback
+          test "$("$TMP_PREFIX/bin/arah-agent")" = "old"
+          ./scripts/install.sh --prefix "$TMP_PREFIX" --uninstall
+          test ! -e "$TMP_PREFIX/bin/arah-agent"
+          rm -rf "$TMP_PREFIX"
+
+  check-macos:
+    name: macOS 15 (compile, unit & bare E2E tests)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Run core cross-platform tests (excluding Lean 4 live host binary)
+        run: |
+          set -euo pipefail
+          cargo test --workspace --lib -- --skip live_lean4_verifier_promotes_clean_theorem_and_rejects_sorry
+          cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
+          cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
+      - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh

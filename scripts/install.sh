@@ -9,6 +9,8 @@
 #   --profile <core|arah|demotic|arah-demotic>  Set default profile in ~/.config/arah-agent/config.toml
 #   --version <vX.Y.Z>                          Pin an exact release tag (default: latest)
 #   --prefix <dir>                              Install prefix (default: ~/.local)
+#   --archive <path.tar.gz>                     Install from a local release tarball (offline / CI verify)
+#   --checksums <SHA256SUMS>                    Verify --archive against a local SHA256SUMS file
 #   --from-source                               Build directly from source with Cargo
 #   --rollback                                  Restore the previous .old installation cleanly
 #   --uninstall                                 Remove installed binaries (never touches ~/.arah-agent/ data)
@@ -19,6 +21,8 @@ REPO="${ARAH_AGENT_REPO:-Hazqeel09/arah-agent}"
 PREFIX="${ARAH_AGENT_PREFIX:-$HOME/.local}"
 VERSION="${ARAH_AGENT_VERSION:-latest}"
 DEFAULT_PROFILE="${ARAH_AGENT_PROFILE:-}"
+LOCAL_ARCHIVE=""
+LOCAL_CHECKSUMS=""
 FROM_SOURCE=0
 ROLLBACK=0
 UNINSTALL=0
@@ -32,7 +36,7 @@ log() { printf '[arah-agent install] %s\n' "$*"; }
 die() { printf '[arah-agent install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -52,6 +56,14 @@ while [ $# -gt 0 ]; do
       BIN_DIR="$PREFIX/bin"
       SHARE_DIR="$PREFIX/share/arah-agent"
       ROLLBACK_DIR="$PREFIX/share/arah-agent.old"
+      ;;
+    --archive)
+      shift; [ $# -gt 0 ] || die "--archive requires a file path"
+      LOCAL_ARCHIVE="$1"
+      ;;
+    --checksums)
+      shift; [ $# -gt 0 ] || die "--checksums requires a file path"
+      LOCAL_CHECKSUMS="$1"
       ;;
     --from-source) FROM_SOURCE=1 ;;
     --rollback) ROLLBACK=1 ;;
@@ -211,7 +223,27 @@ install_prebuilt() {
   publish_stage "$stage"
 }
 
-if [ "$FROM_SOURCE" -eq 1 ]; then
+install_local_archive() {
+  [ -f "$LOCAL_ARCHIVE" ] || die "archive not found: $LOCAL_ARCHIVE"
+  command -v tar >/dev/null 2>&1 || die "tar is required"
+  if [ -n "$LOCAL_CHECKSUMS" ]; then
+    [ -f "$LOCAL_CHECKSUMS" ] || die "checksums file not found: $LOCAL_CHECKSUMS"
+    verify_sha256 "$LOCAL_ARCHIVE" "$LOCAL_CHECKSUMS"
+  fi
+  tmp_ext="$(mktemp -d)"
+  trap 'rm -rf "$tmp_ext"' EXIT INT TERM
+  stage="$tmp_ext/stage"
+  mkdir -p "$stage/bin"
+  tar -xzf "$LOCAL_ARCHIVE" -C "$stage/bin"
+  for b in $BINARIES; do
+    [ -f "$stage/bin/$b" ] && chmod 755 "$stage/bin/$b"
+  done
+  publish_stage "$stage"
+}
+
+if [ -n "$LOCAL_ARCHIVE" ]; then
+  install_local_archive
+elif [ "$FROM_SOURCE" -eq 1 ]; then
   install_from_source
 else
   install_prebuilt
