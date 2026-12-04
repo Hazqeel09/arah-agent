@@ -71,4 +71,4 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 4
-debug = "line-tables-only"
+strip = "symbols"

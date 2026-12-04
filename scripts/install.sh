@@ -32,7 +32,7 @@ log() { printf '[arah-agent install] %s\n' "$*"; }
 die() { printf '[arah-agent install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
