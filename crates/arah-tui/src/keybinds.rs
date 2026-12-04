@@ -4,11 +4,46 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const KNOWN_ACTIONS: &[(&str, &str)] = &[
+    (
+        "toggle_inspector",
+        "Toggle live plugin/tape/guard inspector panel",
+    ),
+    (
+        "show_tape_graph",
+        "Display active TapeGraphIR slots and verification receipt",
+    ),
+    (
+        "show_remote_status",
+        "Show E2EE v2 daemon status and connected peer count",
+    ),
+    (
+        "compact_context",
+        "Run Tape-safe non-destructive context compaction",
+    ),
+    (
+        "reload_config",
+        "Reload configuration files and keybinds without restarting",
+    ),
+    (
+        "interrupt_or_cancel",
+        "Cancel active streaming turn or tool batch",
+    ),
+    ("save_state", "Checkpoint SQLite WAL and SessionStore state"),
+    ("quit", "Shut down workers cleanly and exit"),
+    (
+        "unbind",
+        "Remove any existing binding for the specified chord",
+    ),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeybindAction {
     pub action: String,
     pub performable: bool,
     pub unconsumed: bool,
+    pub all: bool,
+    pub global: bool,
     pub chain: Vec<String>,
 }
 
@@ -38,13 +73,14 @@ impl KeybindRouter {
         r.bind(&format!("{l}>t"), "show_tape_graph");
         r.bind(&format!("{l}>r"), "show_remote_status");
         r.bind(&format!("{l}>c"), "performable:compact_context");
+        r.bind(&format!("{l}>R"), "reload_config");
         r.bind(&format!("{l}>q"), "quit");
         r.bind("ctrl+c", "unconsumed:interrupt_or_cancel");
         r
     }
 
     /// Binds a chord sequence like `"ctrl+a>i"` to a Ghostty-style prefixed action
-    /// (`performable:`, `unconsumed:`, `chain:a+b`).
+    /// (`performable:`, `unconsumed:`, `all:`, `global:`, `chain:a+b`, or `unbind`).
     pub fn bind(&mut self, chord_expr: &str, action_expr: &str) {
         let seq: Vec<String> = chord_expr
             .split('>')
@@ -55,14 +91,26 @@ impl KeybindRouter {
             return;
         }
         let mut rest = action_expr.trim();
+        if rest.eq_ignore_ascii_case("unbind") {
+            self.bindings.remove(&seq);
+            return;
+        }
         let mut performable = false;
         let mut unconsumed = false;
+        let mut all = false;
+        let mut global = false;
         loop {
             if let Some(after) = rest.strip_prefix("performable:") {
                 performable = true;
                 rest = after.trim();
             } else if let Some(after) = rest.strip_prefix("unconsumed:") {
                 unconsumed = true;
+                rest = after.trim();
+            } else if let Some(after) = rest.strip_prefix("all:") {
+                all = true;
+                rest = after.trim();
+            } else if let Some(after) = rest.strip_prefix("global:") {
+                global = true;
                 rest = after.trim();
             } else {
                 break;
@@ -84,6 +132,8 @@ impl KeybindRouter {
                 action: rest.to_string(),
                 performable,
                 unconsumed,
+                all,
+                global,
                 chain,
             },
         );

@@ -1,7 +1,7 @@
 //! Ghostty-grade single-source-of-truth configuration schema, deep-merge loader,
 //! declarative compatibility renames, typed static conditionals, and non-fatal diagnostics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -631,17 +631,47 @@ fn apply_dotted_key(
     provenance.insert(dotted, source.to_string());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_toml_table(
     root: &mut serde_json::Map<String, serde_json::Value>,
     table: &toml::map::Map<String, toml::Value>,
     source: &str,
+    base_dir: Option<&Path>,
+    visited_files: &mut BTreeSet<PathBuf>,
     state: &ConditionState,
     provenance: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut when_table: Option<&toml::map::Map<String, toml::Value>> = None;
+    let mut include_specs: Vec<String> = Vec::new();
 
     for (top_k, top_v) in table {
+        if top_k == "config_files" || top_k == "config-file" {
+            match top_v {
+                toml::Value::String(s) => include_specs.push(s.clone()),
+                toml::Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            include_specs.push(s.to_string());
+                        } else {
+                            diagnostics.push(Diagnostic::new(
+                                DiagnosticSeverity::Error,
+                                top_k,
+                                "config_files entries must be string paths",
+                                source,
+                            ));
+                        }
+                    }
+                }
+                _ => diagnostics.push(Diagnostic::new(
+                    DiagnosticSeverity::Error,
+                    top_k,
+                    "config_files must be a path string or array of path strings",
+                    source,
+                )),
+            }
+            continue;
+        }
         if top_k == "when" {
             when_table = top_v.as_table();
             continue;
@@ -681,6 +711,71 @@ fn apply_toml_table(
         }
     }
 
+    // Ghostty-style recursive `config_files` includes with `?optional` & canonical cycle detection
+    for raw_spec in include_specs {
+        let (optional, path_part) = match raw_spec.trim().strip_prefix('?') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, raw_spec.trim()),
+        };
+        if path_part.is_empty() {
+            continue;
+        }
+        let candidate = {
+            let p = PathBuf::from(path_part);
+            if p.is_absolute() {
+                p
+            } else if let Some(dir) = base_dir {
+                dir.join(p)
+            } else {
+                p
+            }
+        };
+        if !candidate.exists() {
+            if !optional {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticSeverity::Error,
+                    "config_files",
+                    format!("included config file not found: {}", candidate.display()),
+                    source,
+                ));
+            }
+            continue;
+        }
+        if !candidate.is_file() {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                "config_files",
+                format!(
+                    "included config path is not a regular file: {}",
+                    candidate.display()
+                ),
+                source,
+            ));
+            continue;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if visited_files.contains(&canon) {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                "config_files",
+                format!("config_files cycle detected at '{}'", canon.display()),
+                source,
+            ));
+            continue;
+        }
+        visited_files.insert(canon.clone());
+        apply_file_layer(
+            root,
+            &canon,
+            &canon.display().to_string(),
+            visited_files,
+            state,
+            provenance,
+            diagnostics,
+        );
+        visited_files.remove(&canon);
+    }
+
     if let Some(when_map) = when_table {
         for (expr, body) in when_map {
             let Some(sub_tbl) = body.as_table() else {
@@ -697,6 +792,8 @@ fn apply_toml_table(
                     root,
                     sub_tbl,
                     &format!("{source}[when:{expr}]"),
+                    base_dir,
+                    visited_files,
                     state,
                     provenance,
                     diagnostics,
@@ -922,6 +1019,7 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
     let root_map = root_val.as_object_mut().expect("root is object");
     let mut diagnostics = Vec::new();
     let mut provenance = BTreeMap::new();
+    let mut visited_files = BTreeSet::new();
 
     // Layer 2: Profile manifest (workspace custom profile or built-in embedded profile)
     let custom_profile_path = opts.workspace.as_ref().map(|ws| {
@@ -934,6 +1032,7 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
             root_map,
             &p,
             &format!("profile:{eff_profile}"),
+            &mut visited_files,
             &state,
             &mut provenance,
             &mut diagnostics,
@@ -943,6 +1042,8 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
             root_map,
             raw,
             &format!("profile:{eff_profile}"),
+            opts.workspace.as_deref(),
+            &mut visited_files,
             &state,
             &mut provenance,
             &mut diagnostics,
@@ -965,6 +1066,7 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
             root_map,
             &p,
             &p.display().to_string(),
+            &mut visited_files,
             &state,
             &mut provenance,
             &mut diagnostics,
@@ -979,6 +1081,7 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
                 root_map,
                 &p,
                 &p.display().to_string(),
+                &mut visited_files,
                 &state,
                 &mut provenance,
                 &mut diagnostics,
@@ -993,6 +1096,7 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
                 root_map,
                 p,
                 &p.display().to_string(),
+                &mut visited_files,
                 &state,
                 &mut provenance,
                 &mut diagnostics,
@@ -1065,12 +1169,24 @@ fn apply_file_layer(
     root: &mut serde_json::Map<String, serde_json::Value>,
     path: &Path,
     source: &str,
+    visited_files: &mut BTreeSet<PathBuf>,
     state: &ConditionState,
     provenance: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let inserted = visited_files.insert(canon.clone());
     match std::fs::read_to_string(path) {
-        Ok(text) => apply_str_layer(root, &text, source, state, provenance, diagnostics),
+        Ok(text) => apply_str_layer(
+            root,
+            &text,
+            source,
+            path.parent(),
+            visited_files,
+            state,
+            provenance,
+            diagnostics,
+        ),
         Err(e) => diagnostics.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "config",
@@ -1078,18 +1194,33 @@ fn apply_file_layer(
             source,
         )),
     }
+    if inserted {
+        visited_files.remove(&canon);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_str_layer(
     root: &mut serde_json::Map<String, serde_json::Value>,
     raw: &str,
     source: &str,
+    base_dir: Option<&Path>,
+    visited_files: &mut BTreeSet<PathBuf>,
     state: &ConditionState,
     provenance: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match raw.parse::<toml::Table>() {
-        Ok(tbl) => apply_toml_table(root, &tbl, source, state, provenance, diagnostics),
+        Ok(tbl) => apply_toml_table(
+            root,
+            &tbl,
+            source,
+            base_dir,
+            visited_files,
+            state,
+            provenance,
+            diagnostics,
+        ),
         Err(e) => diagnostics.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "config",
@@ -1260,5 +1391,46 @@ mod tests {
         assert!(bare_res.ok(), "diags: {:?}", bare_res.diagnostics);
         assert_eq!(bare_res.config.profile.name, "core");
         assert_eq!(bare_res.config.profile.plugins, vec!["core"]);
+    }
+
+    #[test]
+    fn ghostty_config_files_supports_relative_optional_and_rejects_cycles() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("base.toml");
+        let child = dir.path().join("child.toml");
+        std::fs::write(&child, "[tui]\ntheme = \"solarized-dark\"\nfps_cap = 120\n").unwrap();
+        std::fs::write(
+            &base,
+            "config_files = [\"child.toml\", \"?missing_optional.toml\"]\n",
+        )
+        .unwrap();
+
+        let ok_res = load_config(&LoadOptions {
+            profile: Some("core".into()),
+            config_paths: vec![base],
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(ok_res.ok(), "diags: {:?}", ok_res.diagnostics);
+        assert_eq!(ok_res.config.tui.theme, "solarized-dark");
+        assert_eq!(ok_res.config.tui.fps_cap, 120);
+
+        // Cycle detection: a.toml -> b.toml -> a.toml
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        std::fs::write(&a, "config_files = [\"b.toml\"]\n").unwrap();
+        std::fs::write(&b, "config_files = [\"a.toml\"]\n").unwrap();
+        let cyc = load_config(&LoadOptions {
+            profile: Some("core".into()),
+            config_paths: vec![a],
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(!cyc.ok());
+        assert!(
+            cyc.diagnostics
+                .iter()
+                .any(|d| d.message.contains("cycle detected"))
+        );
     }
 }

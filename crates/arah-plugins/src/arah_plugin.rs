@@ -819,6 +819,141 @@ _d = diagnose_capacity(**_kwargs)
             )?;
         }
 
+        // 7e. arah_ucb1_select (live arah.run.UCB1EditPrior bandit edit-family allocation + regret bounds)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "arah_ucb1_select".into(),
+                    description: "Update and rank Arah edit families using live arah.run.UCB1EditPrior bandit exploration with pseudo-regret ceilings.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "families": { "type": "array", "items": { "type": "string" } },
+                            "c": { "type": "number" },
+                            "observations": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "family": { "type": "string" },
+                                        "reward": { "type": "number" }
+                                    },
+                                    "required": ["family", "reward"]
+                                }
+                            }
+                        }
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from arah.run import UCB1EditPrior
+
+_inp = json.loads({args_json:?})
+_fams = tuple(_inp.get("families") or ("ridge_fit", "null_space_fit", "scale_region", "exact_branch", "polish"))
+_c = float(_inp.get("c", 1.4142135623730951))
+_prior = UCB1EditPrior(_fams, c=_c)
+for _obs in _inp.get("observations", []):
+    _prior.update(str(_obs["family"]), float(_obs["reward"]))
+{{
+    "selected": str(_prior.select()),
+    "ranked": [[str(k), float(v)] for k, v in _prior.ranked()],
+    "counts": {{str(k): int(v) for k, v in _prior.counts.items()}},
+    "mean_rewards": {{str(k): (float(v) if v is not None else None) for k, v in _prior.mean_rewards.items()}},
+    "rounds": int(_prior.rounds),
+    "ucb_scores": {{str(k): (float(v) if v != float("inf") else "inf") for k, v in _prior.ucb_scores().items()}},
+}}
+"#
+                        );
+                        let res = h.sandbox.exec_author(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_ucb1_select",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let _ = h.append_journal("ucb1_select", &res.value);
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
+        // 7f. arah_bisect_regression (live arah.run.bisect_regression anytime-valid e-process regression localization)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "arah_bisect_regression".into(),
+                    description: "Statistically localize the exact regressing commit/checkpoint using live anytime-valid e-process bisection (arah.run.bisect_regression) inside Verifier OS PID.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "commit_chain": { "type": "array", "items": { "type": "string" } },
+                            "scores_by_commit": { "type": "object" },
+                            "alpha": { "type": "number" },
+                            "low": { "type": "number" },
+                            "high": { "type": "number" },
+                            "higher_is_better": { "type": "boolean" },
+                            "method": { "type": "string" }
+                        },
+                        "required": ["commit_chain", "scores_by_commit"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from arah.run import bisect_regression
+
+_inp = json.loads({args_json:?})
+_chain = list(_inp["commit_chain"])
+_scores = dict(_inp["scores_by_commit"])
+_res = bisect_regression(
+    _chain,
+    lambda cid: [float(x) for x in _scores[cid]],
+    alpha=float(_inp.get("alpha", 0.05)),
+    low=float(_inp.get("low", -1.0)),
+    high=float(_inp.get("high", 1.0)),
+    method=str(_inp.get("method", "grapa")),
+    higher_is_better=bool(_inp.get("higher_is_better", True)),
+)
+_res.to_json() if hasattr(_res, "to_json") else {{
+    "culprit_commit": getattr(_res, "culprit_commit", getattr(_res, "bad_commit", None)),
+    "good_commit": getattr(_res, "good_commit", None),
+    "bad_commit": getattr(_res, "bad_commit", None),
+    "summary": repr(_res),
+}}
+"#
+                        );
+                        let res = h.sandbox.exec_verifier_sanitized(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_bisect_regression",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let _ = h.append_journal("bisect_regression", &res.value);
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
         // Monotonic Guard: require arah_director_rank before hardcoded model selection
         if config.security.require_director_for_model_selection {
             let consulted = Arc::clone(&director_consulted);

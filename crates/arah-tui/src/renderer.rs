@@ -2,8 +2,11 @@
 //! (`Active -> Settled -> Committed`) and DEC 2026 synchronized update framing.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::theme::{ResolvedTheme, osc9_4_progress};
 
 pub const DEC_2026_BEGIN: &str = "\x1b[?2026h";
 pub const DEC_2026_END: &str = "\x1b[?2026l";
@@ -60,6 +63,11 @@ pub struct NonBlockingRenderer {
     dirty: DirtyFlags,
     frame_seq: u64,
     last_frame: String,
+    theme: ResolvedTheme,
+    fps_cap: u32,
+    inline_scrollback: bool,
+    last_paint: Option<Instant>,
+    progress: Option<(u8, u8)>,
 }
 
 impl NonBlockingRenderer {
@@ -74,7 +82,48 @@ impl NonBlockingRenderer {
             dirty: DirtyFlags::all(),
             frame_seq: 0,
             last_frame: String::new(),
+            theme: ResolvedTheme::resolve("dark"),
+            fps_cap: 60,
+            inline_scrollback: true,
+            last_paint: None,
+            progress: None,
         }
+    }
+
+    pub fn with_settings(
+        mut self,
+        theme_name: &str,
+        fps_cap: u32,
+        inline_scrollback: bool,
+    ) -> Self {
+        self.theme = ResolvedTheme::resolve(theme_name);
+        self.fps_cap = fps_cap.max(1);
+        self.inline_scrollback = inline_scrollback;
+        self.dirty = DirtyFlags::all();
+        self
+    }
+
+    pub fn theme(&self) -> &ResolvedTheme {
+        &self.theme
+    }
+
+    pub fn set_progress(&mut self, state: u8, percent: u8) {
+        self.progress = Some((state, percent));
+        self.dirty.header = true;
+    }
+
+    pub fn clear_progress(&mut self) {
+        self.progress = Some((0, 0));
+        self.dirty.header = true;
+    }
+
+    /// Returns `true` if `fps_cap` frame pacing permits painting now.
+    pub fn frame_budget_ready(&self) -> bool {
+        let Some(last) = self.last_paint else {
+            return true;
+        };
+        let min_interval = Duration::from_secs_f64(1.0 / f64::from(self.fps_cap.max(1)));
+        last.elapsed() >= min_interval
     }
 
     pub fn set_status(&mut self, status: impl Into<String>) {
@@ -163,10 +212,17 @@ impl NonBlockingRenderer {
         }
         let mut body = String::with_capacity(512);
         body.push_str(DEC_2026_BEGIN);
-        body.push_str(&format!("=== {} | {} ===\n", self.title, self.status_line));
-        for line in &self.committed_lines {
-            body.push_str(line);
-            body.push('\n');
+        if let Some((st, pct)) = self.progress {
+            body.push_str(&osc9_4_progress(st, pct));
+        }
+        let header = format!("=== {} | {} ===", self.title, self.status_line);
+        body.push_str(&self.theme.paint(&self.theme.accent_sgr, &header));
+        body.push('\n');
+        if self.inline_scrollback {
+            for line in &self.committed_lines {
+                body.push_str(line);
+                body.push('\n');
+            }
         }
         for slot in self.slots.values() {
             let badge = match slot.state {
@@ -188,6 +244,7 @@ impl NonBlockingRenderer {
 
         self.dirty = DirtyFlags::default();
         self.frame_seq += 1;
+        self.last_paint = Some(Instant::now());
         self.last_frame = body.clone();
         Some(body)
     }

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use arah_config::{Config, ConfigLoadResult, LoadOptions, load_config};
 use arah_core::{
     AgentLoop, ContextManager, ContinualHarness, HashlineEditor, InternalVFS, LlmProvider,
-    LoopTurnOutcome, SessionStore, SubagentSupervisor, ToolExecutionPipeline, TtsrEngine,
-    build_provider, resolve_api_key,
+    LoopTurnOutcome, SessionStore, StreamSink, SubagentSupervisor, ToolExecutionPipeline,
+    TtsrEngine, build_provider, resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -315,6 +315,17 @@ impl ArahAgentApp {
         goal: Option<&str>,
         provider_override: Option<Arc<dyn LlmProvider>>,
     ) -> Result<LoopTurnOutcome> {
+        self.run_prompt_streaming(prompt, goal, provider_override, None)
+            .await
+    }
+
+    pub async fn run_prompt_streaming(
+        &self,
+        prompt: &str,
+        goal: Option<&str>,
+        provider_override: Option<Arc<dyn LlmProvider>>,
+        stream_sink: Option<StreamSink>,
+    ) -> Result<LoopTurnOutcome> {
         let provider: Arc<dyn LlmProvider> = match provider_override {
             Some(p) => p,
             None => build_provider(&self.config.provider, None)?,
@@ -338,6 +349,9 @@ impl ArahAgentApp {
             Arc::clone(&self.services.ttsr),
             Some(Arc::clone(&self.services.continual)),
         );
+        if let Some(sink) = stream_sink {
+            agent = agent.with_stream_sink(sink);
+        }
         agent.run_turn(prompt, goal).await
     }
 
@@ -457,12 +471,17 @@ impl RpcHandler for AppRpcHandler {
                     .get("prompt")
                     .and_then(Value::as_str)
                     .ok_or_else(|| ArahError::Remote("open_gate requires 'prompt'".into()))?;
+                let ttl_ms = params.get("ttl_ms").and_then(Value::as_i64);
                 let rec = self
                     .app
                     .services
                     .dag
-                    .open_decision_gate(run_id, gate_id, prompt)?;
+                    .open_decision_gate_with_ttl(run_id, gate_id, prompt, ttl_ms)?;
                 Ok(serde_json::to_value(rec)?)
+            }
+            "expire_gates" => {
+                let expired = self.app.services.dag.expire_stale_gates()?;
+                Ok(json!({"expired_count": expired}))
             }
             "decide_gate" => {
                 let gate_id = params

@@ -9,11 +9,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use arah_config::{ProviderConfig, normalize_profile_name, user_config_path};
+use arah_config::{
+    LoadOptions, ProviderConfig, load_config, normalize_profile_name, user_config_path,
+};
 use arah_core::{
     ContextManager, LlmProvider, SessionStore, build_provider, load_saved_credentials_map,
 };
 use arah_remote::RunningDaemon;
+use arah_tui::{NonBlockingRenderer, ResolvedTheme};
 
 use crate::app::ArahAgentApp;
 
@@ -275,6 +278,7 @@ fn print_help<W: Write>(writer: &mut W) -> Result<()> {
          \x20 /subagents                    List parallel child subagents & drain coalesced inbox\n\
          \x20 /goal <objective|clear>       Set or clear an active autonomous goal\n\
          \x20 /profile [name]               Show or switch default profile (core | arah | demotic | arah-demotic)\n\
+         \x20 /reload                       Hot-reload provider & TUI settings from config.toml\n\
          \x20 /daemon                       Start the E2EE v2 remote daemon & print pairing token\n\
          \x20 /quit                         Shut down workers cleanly and exit\n"
     )?;
@@ -290,6 +294,12 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     let mut active_provider_cfg = app.config.provider.clone();
     let mut active_goal: Option<String> = None;
     let mut active_daemon: Option<RunningDaemon> = None;
+    let mut renderer = NonBlockingRenderer::new("arah-agent").with_settings(
+        &app.config.tui.theme,
+        app.config.tui.fps_cap,
+        app.config.tui.inline_scrollback,
+    );
+    let _active_theme: ResolvedTheme = renderer.theme().clone();
 
     let loaded = app.loaded_plugins().await;
     let tools = app.services.pipeline.list_specs();
@@ -569,6 +579,30 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             }
             continue;
         }
+        if line == "/reload" {
+            let reloaded = load_config(&LoadOptions {
+                profile: Some(app.config.profile.name.clone()),
+                workspace: Some(app.workspace.clone()),
+                include_user_global: true,
+                ..Default::default()
+            });
+            active_provider_cfg = reloaded.config.provider.clone();
+            renderer = NonBlockingRenderer::new("arah-agent").with_settings(
+                &reloaded.config.tui.theme,
+                reloaded.config.tui.fps_cap,
+                reloaded.config.tui.inline_scrollback,
+            );
+            writeln!(
+                writer,
+                "Reloaded config: provider={} / {}, theme={}, fps_cap={}, diagnostics={}",
+                active_provider_cfg.name,
+                active_provider_cfg.model,
+                reloaded.config.tui.theme,
+                reloaded.config.tui.fps_cap,
+                reloaded.diagnostics.len()
+            )?;
+            continue;
+        }
         if line == "/daemon" {
             if let Some(d) = &active_daemon {
                 let tok = d.state.issue_pairing_token(None).await;
@@ -620,22 +654,31 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             }
         };
 
+        renderer.set_progress(3, 0);
         match app
             .run_prompt(line, active_goal.as_deref(), Some(provider))
             .await
         {
             Ok(out) => {
-                if !out.tool_results.is_empty() {
+                renderer.clear_progress();
+                if !out.tool_results.is_empty() || out.usage.input_tokens > 0 {
                     writeln!(
                         writer,
-                        "[executed {} tool call(s) across {} turn(s)]",
+                        "[executed {} tool call(s) across {} turn(s) | tokens in:{} out:{} cache_read:{} est:${:.4}]",
                         out.tool_results.len(),
-                        out.turns_executed
+                        out.turns_executed,
+                        out.usage.input_tokens,
+                        out.usage.output_tokens,
+                        out.usage.cache_read_tokens,
+                        out.usage.estimated_cost_usd
                     )?;
                 }
                 writeln!(writer, "\n{}\n", out.final_response)?;
             }
-            Err(e) => writeln!(writer, "Turn error: {e}")?,
+            Err(e) => {
+                renderer.clear_progress();
+                writeln!(writer, "Turn error: {e}")?;
+            }
         }
     }
 

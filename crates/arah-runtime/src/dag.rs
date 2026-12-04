@@ -167,11 +167,17 @@ impl OrchestrationDAG {
                 prompt TEXT NOT NULL,
                 winner TEXT,
                 decided_by TEXT,
-                decided_ms INTEGER
+                decided_ms INTEGER,
+                expires_at_ms INTEGER
             );
             ",
         )
         .map_err(|e| ArahError::Orchestration(format!("sqlite schema init failed: {e}")))?;
+        // Forward-compatible migration for pre-existing DBs lacking `expires_at_ms`
+        let _ = conn.execute(
+            "ALTER TABLE decision_gates ADD COLUMN expires_at_ms INTEGER",
+            [],
+        );
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -422,18 +428,30 @@ impl OrchestrationDAG {
         gate_id: &str,
         prompt: &str,
     ) -> Result<DecisionGateRecord> {
+        self.open_decision_gate_with_ttl(run_id, gate_id, prompt, None)
+    }
+
+    pub fn open_decision_gate_with_ttl(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        prompt: &str,
+        ttl_ms: Option<i64>,
+    ) -> Result<DecisionGateRecord> {
+        let now = now_ms();
+        let expires_at = ttl_ms.map(|d| now.saturating_add(d.max(1)));
         let conn = self
             .conn
             .lock()
             .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
         conn.execute(
             "INSERT OR IGNORE INTO runs (run_id, goal, created_ms) VALUES (?1, '', ?2)",
-            params![run_id, now_ms()],
+            params![run_id, now],
         )
         .map_err(|e| ArahError::Orchestration(format!("ensure_run failed: {e}")))?;
         conn.execute(
-            "INSERT INTO decision_gates (gate_id, run_id, prompt, winner, decided_by, decided_ms) VALUES (?1, ?2, ?3, NULL, NULL, NULL)",
-            params![gate_id, run_id, prompt],
+            "INSERT INTO decision_gates (gate_id, run_id, prompt, winner, decided_by, decided_ms, expires_at_ms) VALUES (?1, ?2, ?3, NULL, NULL, NULL, ?4)",
+            params![gate_id, run_id, prompt, expires_at],
         )
         .map_err(|e| ArahError::Orchestration(format!("open_decision_gate failed: {e}")))?;
         Ok(DecisionGateRecord {
@@ -445,13 +463,31 @@ impl OrchestrationDAG {
         })
     }
 
-    /// Atomic first-write-wins `DecisionGate`: returns `(won, current_winner)`.
+    /// Atomically expires all unresolved decision gates whose `expires_at_ms <= now_ms()`,
+    /// returning the number of gates transitioned to `winner = "expired"`.
+    pub fn expire_stale_gates(&self) -> Result<usize> {
+        let now = now_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
+        let changed = conn
+            .execute(
+                "UPDATE decision_gates SET winner = 'expired', decided_by = 'ttl_watchdog', decided_ms = ?1 WHERE winner IS NULL AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                params![now],
+            )
+            .map_err(|e| ArahError::Orchestration(format!("expire_stale_gates failed: {e}")))?;
+        Ok(changed)
+    }
+
+    /// Atomic first-write-wins `DecisionGate`: expires stale gates first, then returns `(won, current_winner)`.
     pub fn decide_gate(
         &self,
         gate_id: &str,
         decision: &str,
         actor: &str,
     ) -> Result<(bool, String)> {
+        let _ = self.expire_stale_gates();
         let conn = self
             .conn
             .lock()

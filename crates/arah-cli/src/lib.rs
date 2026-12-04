@@ -15,7 +15,7 @@ use arah_config::{LoadOptions, explain_config, load_config, show_config};
 use arah_kernel::{PluginLanguage, scaffold_plugin};
 use arah_remote::RemoteClient;
 use arah_tape::{OrderedValue, TapeGraphIR, TermDocument, verify_tape_graph};
-use arah_tui::{KeybindRouter, NonBlockingRenderer};
+use arah_tui::{KNOWN_ACTIONS, KeybindRouter, NonBlockingRenderer, ResolvedTheme};
 
 pub use app::ArahAgentApp;
 pub use chat::{
@@ -149,11 +149,16 @@ pub enum TapeCommands {
 pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // Ghostty-style `+action` CLI utilities (`+show-config`, `+validate-config`, `+explain-config`, `+list-keybinds`)
+    // Ghostty-style `+action` CLI utilities
     if let Some(pos) = raw_args.iter().position(|a| {
         matches!(
             a.as_str(),
-            "+show-config" | "+validate-config" | "+explain-config" | "+list-keybinds"
+            "+show-config"
+                | "+validate-config"
+                | "+explain-config"
+                | "+list-keybinds"
+                | "+list-actions"
+                | "+list-themes"
         )
     }) {
         let action = raw_args[pos].clone();
@@ -215,6 +220,12 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 }
                 for (chord, act) in router.list_bindings() {
                     let mut prefix = String::new();
+                    if act.all {
+                        prefix.push_str("all:");
+                    }
+                    if act.global {
+                        prefix.push_str("global:");
+                    }
                     if act.performable {
                         prefix.push_str("performable:");
                     }
@@ -222,6 +233,23 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                         prefix.push_str("unconsumed:");
                     }
                     println!("{chord:<18} = {prefix}{}", act.action);
+                }
+                return Ok(());
+            }
+            "+list-actions" => {
+                for (name, doc) in KNOWN_ACTIONS {
+                    println!("{name:<22} {doc}");
+                }
+                return Ok(());
+            }
+            "+list-themes" => {
+                for th in ResolvedTheme::builtin_themes() {
+                    let active = if th.name == loaded.config.tui.theme {
+                        " (active)"
+                    } else {
+                        ""
+                    };
+                    println!("{:<18} [{}]{active}", th.name, th.mode);
                 }
                 return Ok(());
             }
@@ -453,7 +481,7 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
 }
 
 fn print_shell_completions(shell: &str) -> Result<()> {
-    let cmds = "chat login set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds";
+    let cmds = "chat login set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds +list-actions +list-themes";
     let bins = "arah-agent arah-agent-bare arah-agent-arah arah-agent-demotic arah-agent-science";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => {

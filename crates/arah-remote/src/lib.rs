@@ -4,6 +4,7 @@
 pub mod client;
 pub mod daemon;
 pub mod e2ee;
+pub mod events;
 pub mod web_ui;
 
 pub use client::RemoteClient;
@@ -13,6 +14,10 @@ pub use daemon::{
 pub use e2ee::{
     ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeRole, EncryptedEnvelope, EphemeralKeypair,
     ServerHello,
+};
+pub use events::{
+    ConnectedPeerInfo, DEFAULT_EVENT_RING_CAPACITY, DaemonEvent, EventCursor, EventReplayBatch,
+    EventStreamRing, ReplayStatus,
 };
 pub use web_ui::WEB_CONSOLE_HTML;
 
@@ -145,6 +150,106 @@ mod tests {
         stream.read_to_string(&mut buf).await.unwrap();
         assert!(buf.contains("503 Service Unavailable"), "got: {buf}");
 
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn iter2_event_ring_generation_cursor_replay_eviction_cooldown_and_peer_presence() {
+        use std::time::Duration;
+
+        let ring = EventStreamRing::new(42, 16);
+        let first = ring.publish("gate.opened", json!({"gate_id": "g1"}));
+        assert_eq!(first.generation, 42);
+        assert_eq!(first.sequence, 1);
+
+        // Cooldown deduplicates identical burst keys
+        assert!(
+            ring.publish_with_cooldown("alert:gpu", Duration::from_secs(60), "watchdog", json!({}))
+                .is_some()
+        );
+        assert!(
+            ring.publish_with_cooldown("alert:gpu", Duration::from_secs(60), "watchdog", json!({}))
+                .is_none()
+        );
+
+        // Complete replay from cursor seq=1 yields only seq=2
+        let batch = ring.replay_since(
+            Some(&EventCursor {
+                generation: 42,
+                sequence: 1,
+            }),
+            50,
+        );
+        assert_eq!(batch.status, ReplayStatus::Complete);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.cursor.sequence, 2);
+
+        // Wrong generation -> Unavailable
+        let mismatch = ring.replay_since(
+            Some(&EventCursor {
+                generation: 99,
+                sequence: 1,
+            }),
+            50,
+        );
+        assert!(matches!(
+            mismatch.status,
+            ReplayStatus::Unavailable { ref reason } if reason == "event_generation_changed"
+        ));
+
+        // Eviction gap when > 16 events pushed
+        for i in 0..20 {
+            ring.publish("tick", json!({"i": i}));
+        }
+        let gapped = ring.replay_since(
+            Some(&EventCursor {
+                generation: 42,
+                sequence: 1,
+            }),
+            50,
+        );
+        assert!(matches!(
+            gapped.status,
+            ReplayStatus::Unavailable { ref reason } if reason == "event_ring_evicted_gap"
+        ));
+
+        // Live daemon peer presence + `poll_events` + `issue_peer_ticket` over E2EE v2!
+        let daemon = start_daemon(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let tok = daemon.state.issue_pairing_token(Some(60)).await;
+        let mut c = RemoteClient::connect(&daemon.ws_url(), &tok).await.unwrap();
+        let peers = c.rpc("list_peers", json!({})).await.unwrap();
+        assert_eq!(peers.as_array().unwrap().len(), 1);
+        let polled = c.rpc("poll_events", json!({})).await.unwrap();
+        assert_eq!(polled["status"], json!("complete"));
+        assert!(
+            polled["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["topic"] == json!("peer.connected"))
+        );
+        let issued = c
+            .rpc("issue_peer_ticket", json!({"ttl_s": 30}))
+            .await
+            .unwrap();
+        assert!(
+            issued["ticket"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("ticket_"))
+        );
+        c.close().await;
         daemon.stop().await;
     }
 }

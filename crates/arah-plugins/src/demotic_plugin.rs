@@ -655,6 +655,207 @@ _b = dm_oracles.run_domain_oracle(_inp["oracle_id"], config=dict(_inp.get("confi
             )?;
         }
 
+        // 9. demotic_certify_theorem (invokes ANY of Demotic's 38 live `certify_*` formal theorem certifiers & drops onto TapeStore!)
+        {
+            let h = Arc::clone(&handle);
+            let tape = Arc::clone(&svc.tape);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_certify_theorem".into(),
+                    description: "Invoke any of Demotic's 38 formal Lean-backed `certify_*` theorem certifiers (e.g. certify_consensus_scoring, certify_conformal_shift, certify_d_optimal_batch) and drop the certificate onto TapeStore.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "certifier": { "type": "string", "description": "Name starting with certify_ (e.g. certify_consensus_scoring)" },
+                            "kwargs": { "type": "object" }
+                        },
+                        "required": ["certifier"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    let tape = Arc::clone(&tape);
+                    Box::pin(async move {
+                        let certifier = args
+                            .get("certifier")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                ArahError::Runtime("demotic_certify_theorem requires 'certifier'".into())
+                            })?;
+                        if !certifier.starts_with("certify_")
+                            || !certifier
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            return Err(ArahError::Security(format!(
+                                "invalid Demotic certifier name '{certifier}' (must match certify_*)"
+                            )));
+                        }
+                        let kwargs = args.get("kwargs").cloned().unwrap_or_else(|| json!({}));
+                        let payload = serde_json::to_string(&json!({
+                            "certifier": certifier,
+                            "kwargs": kwargs,
+                        }))?;
+                        let code = format!(
+                            r#"
+import json
+from demotic import theorems as _dm_thms
+
+_inp = json.loads({payload:?})
+_fn_name = str(_inp["certifier"])
+_fn = getattr(_dm_thms, _fn_name, None)
+if not callable(_fn):
+    _avail = sorted(a for a in dir(_dm_thms) if a.startswith("certify_"))
+    raise ValueError(f"Unknown Demotic certifier '{{_fn_name}}'. Available: {{_avail[:12]}} ({{len(_avail)}} total)")
+_cert = _fn(**dict(_inp.get("kwargs") or {{}}))
+_out = _cert.to_dict() if hasattr(_cert, "to_dict") else {{
+    "certifier": _fn_name,
+    "passed": bool(getattr(_cert, "passed", getattr(_cert, "certified", True))),
+    "summary": str(getattr(_cert, "summary", repr(_cert))),
+    "theorem_ref": str(getattr(_cert, "theorem_ref", "")),
+}}
+_out["certifier"] = _fn_name
+_out
+"#
+                        );
+                        let res = h.worker.exec(&code, 60.0).await?;
+                        if !res.ok {
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_certify_theorem",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let mut out = res.value;
+                        if let Ok(mut store) = tape.write() {
+                            let entry = store.put_value(
+                                None,
+                                "demotic_certify_theorem",
+                                "demotic.oracle",
+                                "TheoremCertificate",
+                                out.clone(),
+                                true,
+                            )?;
+                            let _ = store.drop_slot(&entry.uid);
+                            out["tape_uid"] = json!(entry.uid);
+                            out["tape_uri"] = json!(format!("tape://{}", entry.uid));
+                        }
+                        Ok(out)
+                    })
+                }),
+            )?;
+        }
+
+        // 10. demotic_plan_next_action (live demotic.planning.voi.plan_next_action VoI/USD budget optimizer!)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_plan_next_action".into(),
+                    description: "Optimize next bio-design experiment or compute run by Expected Value of Information per USD/hour via demotic.planning.voi.plan_next_action.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "candidates": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "candidate_id": { "type": "string" },
+                                        "mean_utility": { "type": "number" },
+                                        "std_utility": { "type": "number" },
+                                        "is_vetoed": { "type": "boolean" }
+                                    },
+                                    "required": ["candidate_id", "mean_utility", "std_utility"]
+                                }
+                            },
+                            "actions": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "action_id": { "type": "string" },
+                                        "action_kind": { "type": "string" },
+                                        "candidate_id": { "type": "string" },
+                                        "cost_usd": { "type": "number" },
+                                        "turnaround_hours": { "type": "number" },
+                                        "measurement_noise_std": { "type": "number" },
+                                        "description": { "type": "string" }
+                                    },
+                                    "required": ["action_id", "action_kind", "candidate_id", "cost_usd"]
+                                }
+                            },
+                            "budget_usd": { "type": "number" },
+                            "time_cost_per_hour_usd": { "type": "number" }
+                        },
+                        "required": ["candidates", "actions"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from demotic.planning.voi import CandidateBelief, ActionSpec, plan_next_action
+
+_inp = json.loads({args_json:?})
+_cands = [
+    CandidateBelief(
+        candidate_id=str(c["candidate_id"]),
+        mean_utility=float(c["mean_utility"]),
+        std_utility=float(c["std_utility"]),
+        is_vetoed=bool(c.get("is_vetoed", False)),
+    )
+    for c in _inp["candidates"]
+]
+_acts = [
+    ActionSpec(
+        action_id=str(a["action_id"]),
+        action_kind=str(a["action_kind"]),
+        candidate_id=str(a["candidate_id"]),
+        cost_usd=float(a["cost_usd"]),
+        turnaround_hours=float(a.get("turnaround_hours", 1.0)),
+        measurement_noise_std=float(a.get("measurement_noise_std", 0.05)),
+        description=str(a.get("description", "")),
+    )
+    for a in _inp["actions"]
+]
+_rep = plan_next_action(
+    _cands,
+    _acts,
+    budget_usd=float(_inp.get("budget_usd", 1000.0)),
+    time_cost_per_hour_usd=float(_inp.get("time_cost_per_hour_usd", 0.0)),
+)
+_rep.to_dict() if hasattr(_rep, "to_dict") else {{
+    "current_best_candidate": str(_rep.current_best_candidate),
+    "current_best_utility": float(_rep.current_best_utility),
+    "remaining_budget_usd": float(_rep.remaining_budget_usd),
+    "should_stop": bool(_rep.should_stop),
+    "stop_reason": _rep.stop_reason,
+    "recommended_action_id": getattr(_rep.recommended_action, "action_id", None) if _rep.recommended_action else None,
+}}
+"#
+                        );
+                        let res = h.worker.exec(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_plan_next_action",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
         // Monotonic Guard: demotic.preflight_gate blocks expensive GPU calls before preflight audit
         if config.demotic.require_preflight_audit {
             let done = Arc::clone(&preflight_completed);

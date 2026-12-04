@@ -140,11 +140,24 @@ impl InternalVFS {
     }
 
     fn read_session_uri(&self, rest: &str) -> Result<String> {
-        let sid = rest.trim_matches('/');
+        let trimmed = rest.trim_matches('/');
         let map = self
             .sessions
             .read()
             .map_err(|_| ArahError::Runtime("sessions lock poisoned".into()))?;
+        if let Some(sha) = trimmed.strip_prefix("blob/") {
+            for sess in map.values() {
+                if let Ok(guard) = sess.read()
+                    && let Ok(content) = guard.read_blob(sha)
+                {
+                    return Ok(content);
+                }
+            }
+            return Err(ArahError::Runtime(format!(
+                "session blob '{sha}' not found in any attached session"
+            )));
+        }
+        let sid = trimmed;
         if sid.is_empty() || sid == "list" {
             let ids: Vec<String> = map.keys().cloned().collect();
             return Ok(serde_json::to_string_pretty(&ids)?);

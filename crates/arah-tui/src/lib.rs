@@ -2,10 +2,14 @@
 
 pub mod keybinds;
 pub mod renderer;
+pub mod theme;
 
-pub use keybinds::{KeyDispatch, KeybindAction, KeybindRouter};
+pub use keybinds::{KNOWN_ACTIONS, KeyDispatch, KeybindAction, KeybindRouter};
 pub use renderer::{
     DEC_2026_BEGIN, DEC_2026_END, DirtyFlags, NonBlockingRenderer, SlotState, SpeculativeSlot,
+};
+pub use theme::{
+    ResolvedTheme, osc7_cwd, osc8_hyperlink, osc9_4_progress, osc52_clipboard, sanitize_osc_param,
 };
 
 #[cfg(test)]
@@ -94,5 +98,26 @@ mod tests {
         let frame2 = renderer.render_if_dirty().expect("dirty after commit");
         assert!(frame2.contains("[python_repl] ok (42)"));
         assert!(!frame2.contains("[ACTIVE:python_repl]"));
+    }
+
+    #[test]
+    fn theme_catalog_osc_sanitization_and_keybind_unbind_flags() {
+        assert_eq!(ResolvedTheme::builtin_themes().len(), 4);
+        // Escape injection stripped cleanly from OSC 8 hyperlinks
+        let link = osc8_hyperlink("file:///tmp/a\x1b]0;evil\x07.txt", "a\x1b[31m.txt");
+        assert!(!link.contains("evil\x07"));
+        assert!(link.starts_with("\x1b]8;;file:///tmp/a]0;evil.txt\x1b\\"));
+        assert_eq!(osc9_4_progress(1, 65), "\x1b]9;4;1;65\x1b\\");
+        assert_eq!(osc9_4_progress(0, 0), "\x1b]9;4;0\x1b\\");
+
+        let mut router = KeybindRouter::with_defaults("ctrl+a");
+        router.bind("ctrl+a>g", "all:global:reload_config");
+        let listed = router.list_bindings();
+        let g = listed.iter().find(|(k, _)| k == "ctrl+a>g").unwrap();
+        assert!(g.1.all && g.1.global);
+
+        // unbind removes binding cleanly
+        router.bind("ctrl+a>i", "unbind");
+        assert!(router.list_bindings().iter().all(|(k, _)| k != "ctrl+a>i"));
     }
 }

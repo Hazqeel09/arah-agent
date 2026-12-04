@@ -3,16 +3,19 @@
 //! dependency on `arah` or `demotic`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use arah_config::Config;
 use arah_core::{
-    ContinualHarness, HashlineEditOp, HashlineEditor, InternalVFS, SubagentSupervisor,
-    ToolExecutionPipeline, ToolSpec, TtsrEngine, TtsrRuleSpec, TtsrSeverity, build_provider,
+    ContinualHarness, EntryKind, EntryScope, HashlineEditOp, HashlineEditor, InternalVFS,
+    SubagentSupervisor, ToolExecutionPipeline, ToolSpec, TtsrEngine, TtsrRuleSpec, TtsrSeverity,
+    build_provider, compute_line_tag,
 };
 use arah_kernel::{KernelContext, Plugin};
 use arah_runtime::{
@@ -189,6 +192,286 @@ impl Plugin for CoreBuiltinsPlugin {
                             .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?
                             .apply_edits(path, &ops, enforce_seen)?;
                         Ok(serde_json::to_value(out)?)
+                    })
+                }),
+            )?;
+        }
+
+        // 3b. write_file (atomic workspace-contained creation/overwrite populating seen_lines)
+        {
+            let ed = Arc::clone(&svc.editor);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "write_file".into(),
+                    description: "Create or atomically overwrite a workspace-contained file and record its Hashline anchors.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" },
+                            "create_parents": { "type": "boolean" }
+                        },
+                        "required": ["path", "content"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let ed = Arc::clone(&ed);
+                    Box::pin(async move {
+                        let path = args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Edit("write_file requires 'path'".into()))?;
+                        let content = args
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Edit("write_file requires 'content'".into()))?;
+                        let create_parents = args
+                            .get("create_parents")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let out = ed
+                            .lock()
+                            .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?
+                            .write_file_atomic(path, content, create_parents)?;
+                        Ok(serde_json::to_value(out)?)
+                    })
+                }),
+            )?;
+        }
+
+        // 3c. batch_read (concurrency-safe multi-file Hashline read in 1 tool turn)
+        {
+            let ed = Arc::clone(&svc.editor);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "batch_read".into(),
+                    description: "Read multiple workspace files with [N#TAG] Hashline anchors in a single concurrency-safe turn.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "requests": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string" },
+                                        "start_line": { "type": "integer" },
+                                        "end_line": { "type": "integer" }
+                                    },
+                                    "required": ["path"]
+                                }
+                            }
+                        },
+                        "required": ["requests"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let ed = Arc::clone(&ed);
+                    Box::pin(async move {
+                        let reqs = args
+                            .get("requests")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| ArahError::Edit("batch_read requires 'requests' array".into()))?;
+                        let mut guard = ed
+                            .lock()
+                            .map_err(|_| ArahError::Edit("editor lock poisoned".into()))?;
+                        let mut results = Vec::with_capacity(reqs.len());
+                        for item in reqs {
+                            let path = item
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let s = item
+                                .get("start_line")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok());
+                            let e = item
+                                .get("end_line")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok());
+                            match guard.read_tagged(path, s, e) {
+                                Ok(tagged) => results.push(json!({"path": path, "ok": true, "tagged": tagged})),
+                                Err(err) => results.push(json!({"path": path, "ok": false, "error": err.to_string()})),
+                            }
+                        }
+                        Ok(json!({ "files": results }))
+                    })
+                }),
+            )?;
+        }
+
+        // 3d. grep_search (native Rust concurrency-safe regex search returning Hashline-ready [N#TAG] hits)
+        {
+            let ws = svc.workspace.clone();
+            pipe.register_tool(
+                ToolSpec {
+                    name: "grep_search".into(),
+                    description: "Fast native Rust concurrency-safe regex search across workspace files returning Hashline-tagged [line#TAG] matches.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "subdir": { "type": "string" },
+                            "extension": { "type": "string" },
+                            "max_matches": { "type": "integer" }
+                        },
+                        "required": ["pattern"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let ws = ws.clone();
+                    Box::pin(async move {
+                        let pat = args
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("grep_search requires 'pattern'".into()))?;
+                        let re = Regex::new(pat)
+                            .map_err(|e| ArahError::Runtime(format!("invalid regex '{pat}': {e}")))?;
+                        let ext_filter = args
+                            .get("extension")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim_start_matches('.').to_ascii_lowercase());
+                        let max_matches = args
+                            .get("max_matches")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(100)
+                            .clamp(1, 500);
+                        let search_root = match args.get("subdir").and_then(Value::as_str) {
+                            Some(sub) if !sub.trim().is_empty() => {
+                                let cand = fs::canonicalize(ws.join(sub))?;
+                                if !cand.starts_with(&ws) {
+                                    return Err(ArahError::Security("grep_search subdir escapes workspace".into()));
+                                }
+                                cand
+                            }
+                            _ => ws.clone(),
+                        };
+
+                        let mut matches = Vec::new();
+                        let mut truncated = false;
+                        walk_workspace_files(&search_root, &mut |path| {
+                            if matches.len() >= max_matches {
+                                truncated = true;
+                                return;
+                            }
+                            if let Some(ref ext) = ext_filter {
+                                let actual = path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(str::to_ascii_lowercase);
+                                if actual.as_deref() != Some(ext.as_str()) {
+                                    return;
+                                }
+                            }
+                            let Ok(meta) = fs::metadata(path) else {
+                                return;
+                            };
+                            if meta.len() > 2 * 1024 * 1024 {
+                                return;
+                            }
+                            let Ok(text) = fs::read_to_string(path) else {
+                                return;
+                            };
+                            let rel = path
+                                .strip_prefix(&ws)
+                                .unwrap_or(path)
+                                .display()
+                                .to_string();
+                            for (idx, line) in text.lines().enumerate() {
+                                if re.is_match(line) {
+                                    let lineno = idx + 1;
+                                    let tag = compute_line_tag(line);
+                                    matches.push(json!({
+                                        "path": rel,
+                                        "line": lineno,
+                                        "tag": tag,
+                                        "anchor": format!("[{lineno}#{tag}]"),
+                                        "text": line,
+                                    }));
+                                    if matches.len() >= max_matches {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        Ok(json!({
+                            "pattern": pat,
+                            "count": matches.len(),
+                            "truncated": truncated,
+                            "matches": matches,
+                        }))
+                    })
+                }),
+            )?;
+        }
+
+        // 3e. glob_find (native Rust concurrency-safe file finder skipping build/vcs dirs)
+        {
+            let ws = svc.workspace.clone();
+            pipe.register_tool(
+                ToolSpec {
+                    name: "glob_find".into(),
+                    description: "Find files in the workspace matching a glob pattern (e.g. '*.rs', 'src/**/*.py') without shell overhead.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "max_results": { "type": "integer" }
+                        },
+                        "required": ["pattern"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let ws = ws.clone();
+                    Box::pin(async move {
+                        let pat = args
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("glob_find requires 'pattern'".into()))?;
+                        let re = glob_to_regex(pat)?;
+                        let max_results = args
+                            .get("max_results")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(200)
+                            .clamp(1, 1000);
+                        let mut paths = Vec::new();
+                        let mut truncated = false;
+                        walk_workspace_files(&ws, &mut |path| {
+                            if paths.len() >= max_results {
+                                truncated = true;
+                                return;
+                            }
+                            let rel = path
+                                .strip_prefix(&ws)
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if re.is_match(&rel) || (!pat.contains('/') && re.is_match(&name)) {
+                                paths.push(rel);
+                            }
+                        });
+                        paths.sort();
+                        Ok(json!({
+                            "pattern": pat,
+                            "count": paths.len(),
+                            "truncated": truncated,
+                            "paths": paths,
+                        }))
                     })
                 }),
             )?;
@@ -512,28 +795,33 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
-        // 9. continual_refine
+        // 9. continual_refine (supports real workspace `verifier_command`, typed EntryKind & EntryScope)
         {
             let cont = Arc::clone(&svc.continual);
+            let ws = svc.workspace.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "continual_refine".into(),
-                    description: "Commit a verifier-gated continual harness /refine rule with atomic rollback history.".into(),
+                    description: "Commit a verifier-gated continual harness /refine rule (optionally backed by a real shell verifier_command) with atomic rollback history.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "key": { "type": "string" },
                             "value": { "type": "string" },
+                            "kind": { "type": "string", "description": "prompt | memory | skill | subagent" },
+                            "scope": { "type": "string", "description": "local | global" },
+                            "verifier_command": { "type": "string", "description": "Shell command that must exit 0 to authorize commit" },
                             "verifier_passed": { "type": "boolean" },
                             "verifier_note": { "type": "string" }
                         },
-                        "required": ["key", "value", "verifier_passed"]
+                        "required": ["key", "value"]
                     }),
                     concurrency_safe: false,
                     owner_plugin: "core".into(),
                 },
                 Arc::new(move |args| {
                     let cont = Arc::clone(&cont);
+                    let ws = ws.clone();
                     Box::pin(async move {
                         let key = args
                             .get("key")
@@ -543,6 +831,27 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("value")
                             .and_then(Value::as_str)
                             .ok_or_else(|| ArahError::Runtime("continual_refine requires 'value'".into()))?;
+                        let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("prompt") {
+                            "memory" => EntryKind::Memory,
+                            "skill" => EntryKind::Skill,
+                            "subagent" => EntryKind::Subagent,
+                            _ => EntryKind::Prompt,
+                        };
+                        let scope = match args.get("scope").and_then(Value::as_str).unwrap_or("local") {
+                            "global" => EntryScope::Global,
+                            _ => EntryScope::Local,
+                        };
+                        if let Some(cmd) = args
+                            .get("verifier_command")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let (rev, output) = cont
+                                .write()
+                                .map_err(|_| ArahError::Runtime("continual lock poisoned".into()))?
+                                .refine_with_command(key, value, kind, scope, cmd, &ws)?;
+                            return Ok(json!({ "revision": rev, "verifier_output": output }));
+                        }
                         let passed = args
                             .get("verifier_passed")
                             .and_then(Value::as_bool)
@@ -554,7 +863,7 @@ impl Plugin for CoreBuiltinsPlugin {
                         let rev = cont
                             .write()
                             .map_err(|_| ArahError::Runtime("continual lock poisoned".into()))?
-                            .refine(key, value, passed, note)?;
+                            .refine_typed(key, value, kind, scope, passed, note)?;
                         Ok(serde_json::to_value(rev)?)
                     })
                 }),
@@ -784,4 +1093,56 @@ impl Plugin for CoreBuiltinsPlugin {
         }))?;
         Ok(())
     }
+}
+
+fn walk_workspace_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | ".venv" | "venv" | "target" | "node_modules" | "__pycache__" | ".arah-agent"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_workspace_files(&path, cb);
+        } else if path.is_file() {
+            cb(&path);
+        }
+    }
+}
+
+fn glob_to_regex(glob: &str) -> Result<Regex> {
+    let mut rx = String::from("^");
+    let chars: Vec<char> = glob.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    rx.push_str(".*");
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        rx.push_str("/?");
+                        i += 1;
+                    }
+                    continue;
+                }
+                rx.push_str("[^/]*");
+            }
+            '?' => rx.push_str("[^/]"),
+            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
+                rx.push('\\');
+                rx.push(chars[i]);
+            }
+            c => rx.push(c),
+        }
+        i += 1;
+    }
+    rx.push('$');
+    Regex::new(&rx).map_err(|e| ArahError::Runtime(format!("invalid glob '{glob}': {e}")))
 }

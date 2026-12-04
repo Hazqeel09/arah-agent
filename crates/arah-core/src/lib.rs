@@ -12,17 +12,20 @@ pub mod ttsr;
 pub mod vfs;
 
 pub use context_mgr::{ContextBuildResult, ContextManager};
-pub use continual::{ContinualHarness, HarnessRevision};
+pub use continual::{ContinualHarness, EntryKind, EntryScope, HarnessRevision};
 pub use edit::{
     HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
+    normalize_copied_prefixes,
 };
 pub use loop_engine::{AgentLoop, LoopTurnOutcome, redact_operations_only};
 pub use pipeline::{
     GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler, ToolSpec, ToolStepSnapshot,
 };
 pub use providers::{
-    AnthropicProvider, LlmProvider, MockProvider, ModelResponse, OpenAICompatibleProvider,
-    build_provider, load_saved_credentials_map, parse_tool_arguments_recoverably, resolve_api_key,
+    AbortSignal, AnthropicProvider, LlmProvider, MockProvider, ModelResponse,
+    OpenAICompatibleProvider, SseDecoder, StreamEvent, StreamSink, TokenUsage, build_provider,
+    is_context_overflow_error, load_saved_credentials_map, parse_tool_arguments_recoverably,
+    resolve_api_key,
 };
 pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};
 pub use subagent::{SubagentState, SubagentSummary, SubagentSupervisor};
@@ -309,22 +312,13 @@ mod tests {
         cfg.loop_cfg.compaction_trigger_ratio = 0.5;
 
         let provider = Arc::new(MockProvider::new(vec![
-            ModelResponse {
-                content: "Estimated score is 0.628?".into(),
-                tool_calls: vec![],
-                finish_reason: "stop".into(),
-            },
-            ModelResponse {
-                content: "Would you like me to proceed with Option A: X or Option B: Y?".into(),
-                tool_calls: vec![],
-                finish_reason: "stop".into(),
-            },
-            ModelResponse {
-                content: "Verified metric = 0.812 on handle MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFK."
-                    .into(),
-                tool_calls: vec![],
-                finish_reason: "stop".into(),
-            },
+            ModelResponse::text_only("Estimated score is 0.628?"),
+            ModelResponse::text_only(
+                "Would you like me to proceed with Option A: X or Option B: Y?",
+            ),
+            ModelResponse::text_only(
+                "Verified metric = 0.812 on handle MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFK.",
+            ),
         ]));
 
         let pipe = Arc::new(ToolExecutionPipeline::new(None));
@@ -435,6 +429,8 @@ mod tests {
                 }],
                 tool_call_id: None,
                 tool_name: None,
+                reasoning_content: None,
+                thinking_signature: None,
             });
             tool_hist.push(ChatMessage {
                 role: "tool".into(),
@@ -443,6 +439,8 @@ mod tests {
                 tool_calls: vec![],
                 tool_call_id: Some(format!("c_{i}")),
                 tool_name: Some("probe".into()),
+                reasoning_content: None,
+                thinking_signature: None,
             });
         }
         let tool_built = cm.build_context(&tool_hist, None, &BTreeSet::new());
@@ -543,16 +541,12 @@ mod tests {
         assert!(denied.is_err());
 
         // Spawn two parallel subagents and collect both
-        let p1 = Arc::new(MockProvider::new(vec![ModelResponse {
-            content: "finding alpha".into(),
-            tool_calls: vec![],
-            finish_reason: "stop".into(),
-        }]));
-        let p2 = Arc::new(MockProvider::new(vec![ModelResponse {
-            content: "finding beta".into(),
-            tool_calls: vec![],
-            finish_reason: "stop".into(),
-        }]));
+        let p1 = Arc::new(MockProvider::new(vec![ModelResponse::text_only(
+            "finding alpha",
+        )]));
+        let p2 = Arc::new(MockProvider::new(vec![ModelResponse::text_only(
+            "finding beta",
+        )]));
         let s1 = sup.spawn("researcher", "q1", None, 0, p1).await.unwrap();
         let s2 = sup.spawn("verifier", "q2", None, 1, p2).await.unwrap();
 
@@ -582,5 +576,326 @@ mod tests {
         let cancelled = sup.cancel(&s3.subagent_id).await.unwrap();
         assert_eq!(cancelled.state, SubagentState::Cancelled);
         assert_eq!(sup.list().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn iter2_sse_decoder_overflow_classifier_session_repair_and_blob_vfs_recovery() {
+        // 1. SseDecoder handles \r\n split right across chunk boundary without false dispatch
+        let mut dec = SseDecoder::new();
+        assert!(dec.push_chunk("data: {\"a\":1}\r").is_empty());
+        let evs = dec.push_chunk("\n\r\ndata: {\"b\":2}\n\n");
+        assert_eq!(evs, vec!["{\"a\":1}", "{\"b\":2}"]);
+
+        // 2. Overflow classifier distinguishes HTTP 413 / token overflow from 429 rate limits
+        assert!(is_context_overflow_error(
+            "provider returned HTTP 413: prompt is too long"
+        ));
+        assert!(is_context_overflow_error(
+            "context_length_exceeded: maximum context length"
+        ));
+        assert!(!is_context_overflow_error(
+            "provider returned HTTP 429: rate_limit_exceeded"
+        ));
+
+        // 3. Session crash/fork tail repair + budgeted derive_model_messages + session://blob/ recovery
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let sess_dir = tmp.path().join("sessions");
+        let sha = {
+            let mut s = SessionStore::open_or_create(&sess_dir, Some("crash_s"), "crash")
+                .unwrap()
+                .with_spill_threshold(128);
+            s.append("message", "user", "run tool", None, BTreeMap::new())
+                .unwrap();
+            let big = "M".repeat(4000);
+            let e_big = s
+                .append("message", "user", big, None, BTreeMap::new())
+                .unwrap();
+            let mut meta = BTreeMap::new();
+            meta.insert(
+                "tool_calls".into(),
+                serde_json::to_value(vec![ToolCallRequest {
+                    call_id: "dangling_call_1".into(),
+                    name: "shell_run".into(),
+                    arguments: serde_json::json!({"command": "echo hi"}),
+                }])
+                .unwrap(),
+            );
+            // Simulate abrupt crash right after assistant tool_call (no role="tool" persisted!)
+            s.append("message", "assistant", "", None, meta).unwrap();
+            e_big.blob_ref.unwrap()
+        };
+
+        // Re-opening automatically repairs the dangling tool call!
+        let repaired = Arc::new(RwLock::new(
+            SessionStore::open_or_create(&sess_dir, Some("crash_s"), "ignored").unwrap(),
+        ));
+        let model_msgs = repaired
+            .read()
+            .unwrap()
+            .derive_model_messages(None)
+            .unwrap();
+        // Spilled message stays compact in model projection, NOT 4000 chars!
+        assert!(
+            model_msgs[1]
+                .content
+                .contains(&format!("session://blob/{sha}"))
+        );
+        assert!(model_msgs[1].content.len() < 2200);
+        // Synthetic tool closer appended cleanly
+        let last = model_msgs.last().unwrap();
+        assert_eq!(last.role, "tool");
+        assert_eq!(last.tool_call_id.as_deref(), Some("dangling_call_1"));
+        assert!(last.content.contains("TOOL_OUTCOME_UNKNOWN"));
+
+        // Lossless blob recovery via InternalVFS `session://blob/<sha>`
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("t"), 1024)));
+        let vfs = InternalVFS::new(&ws, tape);
+        vfs.attach_session(Arc::clone(&repaired));
+        let recovered = vfs.read(&format!("session://blob/{sha}")).await.unwrap();
+        assert_eq!(recovered.len(), 4000);
+        assert!(recovered.chars().all(|c| c == 'M'));
+    }
+
+    #[test]
+    fn iter2_hashline_relocates_shifted_anchors_strips_copied_prefixes_and_gives_rich_diagnostics()
+    {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.py"), "alpha = 1\nbeta = 2\ngamma = 3\n").unwrap();
+
+        let mut ed = HashlineEditor::new(&ws).unwrap();
+        let _ = ed.read_tagged("f.py", None, None).unwrap();
+        let tag_beta = compute_line_tag("beta = 2");
+
+        // External edit prepends two lines, shifting `beta = 2` from line 2 -> line 4
+        fs::write(
+            ws.join("f.py"),
+            "# header 1\n# header 2\nalpha = 1\nbeta = 2\ngamma = 3\n",
+        )
+        .unwrap();
+
+        // Model submits old line 2 + accidentally copied `[2#TAG] ` prefix on new_lines!
+        let out = ed
+            .apply_edits(
+                "f.py",
+                &[HashlineEditOp {
+                    start_line: 2,
+                    start_tag: tag_beta,
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["[2#beef] beta = 222".into()],
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.relocated_anchors, vec!["2->4".to_string()]);
+        assert_eq!(out.normalized_prefixes, 1);
+        assert!(
+            fs::read_to_string(ws.join("f.py"))
+                .unwrap()
+                .contains("beta = 222")
+        );
+
+        // Truly stale anchor returns rich context lines for 1-turn self-correction
+        let err = ed
+            .apply_edits(
+                "f.py",
+                &[HashlineEditOp {
+                    start_line: 4,
+                    start_tag: "0000".into(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["x".into()],
+                }],
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Current context:"));
+        assert!(err.contains("beta = 222"));
+    }
+
+    #[tokio::test]
+    async fn iter2_midstream_ttsr_abort_observation_masking_loop_guard_and_command_verifier_refine()
+    {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Pre-compaction observation masking trims bulky older tool output while preserving live UIDs
+        let cm = ContextManager::new("sys", 100_000, 0.8);
+        let mut drops = BTreeSet::new();
+        drops.insert("tape:keep:99".to_string());
+        let mut hist = vec![
+            ChatMessage {
+                role: "tool".into(),
+                content: "A".repeat(2500),
+                entry_id: None,
+                tool_calls: vec![],
+                tool_call_id: Some("t1".into()),
+                tool_name: Some("shell_run".into()),
+                reasoning_content: None,
+                thinking_signature: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: format!("tape:keep:99 {}", "B".repeat(2500)),
+                entry_id: None,
+                tool_calls: vec![],
+                tool_call_id: Some("t2".into()),
+                tool_name: Some("tape_drop".into()),
+                reasoning_content: None,
+                thinking_signature: None,
+            },
+        ];
+        for i in 0..8 {
+            hist.push(ChatMessage::simple("user", format!("recent {i}")));
+        }
+        let built = cm.build_context(&hist, None, &drops);
+        assert_eq!(built.masked_observations, 1);
+        assert!(
+            built
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Observation masked"))
+        );
+        assert!(
+            built
+                .messages
+                .iter()
+                .any(|m| m.content.contains("tape:keep:99") && m.content.len() > 2500)
+        );
+
+        // 2. True mid-stream TTSR abort on chunked MockProvider + ToolCallLoopGuard break!
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.register_tool(
+            ToolSpec {
+                name: "noop".into(),
+                description: "noop".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": true})) })),
+        )
+        .unwrap();
+
+        let repeat_tc = ToolCallRequest {
+            call_id: "c_rep".into(),
+            name: "noop".into(),
+            arguments: serde_json::json!({"x": 1}),
+        };
+        let provider = Arc::new(
+            MockProvider::new(vec![
+                // Chunked stream hits `0.628?` mid-stream and aborts BEFORE emitting trailing garbage!
+                ModelResponse::text_only("First part 0.628? NEVER_REACHED_TAIL"),
+                // Then repeats identical tool call 3 consecutive times -> LoopGuard breaks it!
+                ModelResponse {
+                    content: String::new(),
+                    tool_calls: vec![repeat_tc.clone()],
+                    finish_reason: "tool_calls".into(),
+                    reasoning_content: Some("thinking step 1".into()),
+                    thinking_signature: None,
+                    usage: TokenUsage::default(),
+                },
+                ModelResponse {
+                    content: String::new(),
+                    tool_calls: vec![repeat_tc.clone()],
+                    finish_reason: "tool_calls".into(),
+                    reasoning_content: None,
+                    thinking_signature: None,
+                    usage: TokenUsage::default(),
+                },
+                ModelResponse {
+                    content: String::new(),
+                    tool_calls: vec![repeat_tc],
+                    finish_reason: "tool_calls".into(),
+                    reasoning_content: None,
+                    thinking_signature: None,
+                    usage: TokenUsage::default(),
+                },
+                ModelResponse::text_only("Recovered after loop guard."),
+            ])
+            .with_stream_chunks(8),
+        );
+
+        let seen_stream = Arc::new(Mutex::new(String::new()));
+        let seen_c = Arc::clone(&seen_stream);
+
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess2"), Some("s_mid"), "mid").unwrap(),
+        ));
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b2"), 1024)));
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        ttsr.write()
+            .unwrap()
+            .register_rule(TtsrRuleSpec {
+                id: "no_guess".into(),
+                pattern: r"\b0\.\d{2,}\?".into(),
+                reminder: "Do not guess".into(),
+                severity: TtsrSeverity::Interrupt,
+                max_triggers_per_session: 2,
+                owner_plugin: "core".into(),
+            })
+            .unwrap();
+        let mut agent = AgentLoop::new(
+            Config::default(),
+            provider,
+            pipe,
+            Arc::clone(&session),
+            tape,
+            ContextManager::new("sys", 64_000, 0.8),
+            ttsr,
+            None,
+        )
+        .with_stream_sink(Arc::new(move |ev| {
+            if let StreamEvent::TextDelta(t) = ev {
+                seen_c.lock().unwrap().push_str(&t);
+            }
+        }));
+
+        let res = agent.run_turn("go", None).await.unwrap();
+        assert_eq!(res.ttsr_triggers.len(), 1);
+        assert_eq!(res.loop_guard_breaks, 1);
+        assert_eq!(res.final_response, "Recovered after loop guard.");
+        // Prove mid-stream abort stopped BEFORE `NEVER_REACHED_TAIL` was emitted!
+        assert!(!seen_stream.lock().unwrap().contains("NEVER_REACHED_TAIL"));
+        // Prove `reasoning_content` was persisted in SessionStore metadata!
+        let saved = session.read().unwrap().derive_messages(None).unwrap();
+        assert!(
+            saved
+                .iter()
+                .any(|m| m.reasoning_content.as_deref() == Some("thinking step 1"))
+        );
+
+        // 3. Command-backed ContinualHarness verifier gate rejects failing command & commits passing command
+        let mut cont = ContinualHarness::open(tmp.path().join("cont")).unwrap();
+        assert!(
+            cont.refine_with_command(
+                "bad_rule",
+                "x",
+                EntryKind::Skill,
+                EntryScope::Local,
+                "exit 1",
+                &ws
+            )
+            .is_err()
+        );
+        let (rev, cmd_out) = cont
+            .refine_with_command(
+                "good_rule",
+                "always run pytest",
+                EntryKind::Skill,
+                EntryScope::Global,
+                "echo verified_ok",
+                &ws,
+            )
+            .unwrap();
+        assert_eq!(rev.kind, EntryKind::Skill);
+        assert_eq!(rev.scope, EntryScope::Global);
+        assert!(cmd_out.contains("verified_ok"));
     }
 }

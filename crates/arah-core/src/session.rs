@@ -50,6 +50,13 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Preserved chain-of-thought (`reasoning_content` for DeepSeek-R1/V3.2 or `thinking` for Claude)
+    /// across multi-turn tool-calling loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Optional cryptographic thinking signature (Anthropic extended thinking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
 }
 
 impl ChatMessage {
@@ -61,6 +68,8 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            reasoning_content: None,
+            thinking_signature: None,
         }
     }
 }
@@ -148,7 +157,7 @@ impl SessionStore {
             entries.push(entry);
         }
 
-        Ok(Self {
+        let mut store = Self {
             session_id: header.session_id,
             path,
             blobs_dir,
@@ -158,7 +167,11 @@ impl SessionStore {
             head_id,
             title: header.title,
             created_ms: header.created_ms,
-        })
+        };
+        // Crash-recovery tail repair: close any dangling assistant tool_calls left open by
+        // an abrupt kill/crash so subsequent API calls never fail with HTTP 400.
+        let _ = store.repair_dangling_tool_calls();
+        Ok(store)
     }
 
     pub fn session_id(&self) -> &str {
@@ -206,7 +219,8 @@ impl SessionStore {
         Ok(headers)
     }
 
-    /// Moves the active branch head to an earlier entry ID (non-destructive tree branching).
+    /// Moves the active branch head to an earlier entry ID (non-destructive tree branching)
+    /// and repairs any dangling tool calls at the fork point.
     pub fn branch_from(&mut self, entry_id: &str) -> Result<()> {
         if !self.index.contains_key(entry_id) {
             return Err(ArahError::Runtime(format!(
@@ -214,7 +228,70 @@ impl SessionStore {
             )));
         }
         self.head_id = Some(entry_id.to_string());
+        let _ = self.repair_dangling_tool_calls()?;
         Ok(())
+    }
+
+    /// Scans the active branch for an unclosed `assistant(tool_calls)` tail (e.g. after a
+    /// crash or mid-turn branch) and appends deterministic synthetic `role = "tool"` closers
+    /// (`TOOL_OUTCOME_UNKNOWN`) so OpenAI/DeepSeek/Anthropic APIs never reject the session.
+    pub fn repair_dangling_tool_calls(&mut self) -> Result<usize> {
+        let msgs = self.derive_messages_inner(None, false)?;
+        let mut pending: Vec<(String, String)> = Vec::new();
+        for m in &msgs {
+            if m.role == "assistant" && !m.tool_calls.is_empty() {
+                pending.clear();
+                for tc in &m.tool_calls {
+                    pending.push((tc.call_id.clone(), tc.name.clone()));
+                }
+            } else if m.role == "tool" {
+                if let Some(cid) = &m.tool_call_id {
+                    pending.retain(|(id, _)| id != cid);
+                }
+            } else if m.role == "user" {
+                pending.clear();
+            }
+        }
+        let mut repaired = 0;
+        for (call_id, tool_name) in pending {
+            let mut meta = BTreeMap::new();
+            meta.insert(
+                "tool_call_id".to_string(),
+                serde_json::Value::String(call_id.clone()),
+            );
+            meta.insert(
+                "tool_name".to_string(),
+                serde_json::Value::String(tool_name.clone()),
+            );
+            meta.insert(
+                "synthetic_repair".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            let body = serde_json::json!({
+                "ok": false,
+                "error": "TOOL_OUTCOME_UNKNOWN: session crashed or branched before this tool call returned; inspect workspace state before retrying."
+            })
+            .to_string();
+            self.append("message", "tool", body, None, meta)?;
+            repaired += 1;
+        }
+        Ok(repaired)
+    }
+
+    /// Reads a content-addressed spilled session blob by 64-hex SHA-256 digest.
+    pub fn read_blob(&self, sha256: &str) -> Result<String> {
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ArahError::Security(format!(
+                "invalid session blob digest '{sha256}'"
+            )));
+        }
+        let path = self.blobs_dir.join(format!("{sha256}.blob"));
+        if !path.is_file() {
+            return Err(ArahError::Runtime(format!(
+                "session blob '{sha256}' not found"
+            )));
+        }
+        Ok(fs::read_to_string(path)?)
     }
 
     /// Updates the session title in O(1) by overwriting ONLY the fixed 256-byte header slot.
@@ -247,14 +324,29 @@ impl SessionStore {
             if !blob_path.exists() {
                 fs::write(&blob_path, raw_content.as_bytes())?;
             }
-            let preview: String = raw_content.chars().take(200).collect();
-            (
+            let head_preview: String = raw_content.chars().take(1200).collect();
+            let char_count = raw_content.chars().count();
+            let tail_preview: String = if char_count > 1600 {
+                raw_content
+                    .chars()
+                    .skip(char_count.saturating_sub(400))
+                    .collect()
+            } else {
+                String::new()
+            };
+            let stub = if tail_preview.is_empty() {
                 format!(
-                    "[spilled blob sha256:{sha} bytes:{}] {preview}",
+                    "[spilled blob uri:session://blob/{sha} bytes:{}] {head_preview}",
                     raw_content.len()
-                ),
-                Some(sha),
-            )
+                )
+            } else {
+                format!(
+                    "[spilled blob uri:session://blob/{sha} bytes:{} — call vfs_read on URI for full content]\n{head_preview}\n[... omitted {} chars ...]\n{tail_preview}",
+                    raw_content.len(),
+                    char_count.saturating_sub(1600)
+                )
+            };
+            (stub, Some(sha))
         } else {
             (raw_content, None)
         };
@@ -293,8 +385,22 @@ impl SessionStore {
     }
 
     /// Pure projection walking parent links from `leaf_id` (or `head_id`) back to root,
-    /// returning chronological chat messages for that branch.
+    /// returning chronological chat messages with full blob hydration (for audit/export).
     pub fn derive_messages(&self, leaf_id: Option<&str>) -> Result<Vec<ChatMessage>> {
+        self.derive_messages_inner(leaf_id, true)
+    }
+
+    /// Context-budgeted projection for LLM prompts: preserves spilled head+tail stubs with
+    /// `session://blob/<sha256>` recovery URIs instead of re-hydrating multi-MB blobs inline.
+    pub fn derive_model_messages(&self, leaf_id: Option<&str>) -> Result<Vec<ChatMessage>> {
+        self.derive_messages_inner(leaf_id, false)
+    }
+
+    fn derive_messages_inner(
+        &self,
+        leaf_id: Option<&str>,
+        hydrate_blobs: bool,
+    ) -> Result<Vec<ChatMessage>> {
         let Some(start) = leaf_id.or(self.head_id.as_deref()) else {
             return Ok(Vec::new());
         };
@@ -313,7 +419,11 @@ impl SessionStore {
             };
             let entry = &self.entries[idx];
             if entry.kind == "message" || entry.kind == "compaction_summary" {
-                let full = self.resolve_content(entry)?;
+                let content = if hydrate_blobs {
+                    self.resolve_content(entry)?
+                } else {
+                    entry.content.clone()
+                };
                 let tool_calls: Vec<ToolCallRequest> = entry
                     .metadata
                     .get("tool_calls")
@@ -329,13 +439,25 @@ impl SessionStore {
                     .get("tool_name")
                     .and_then(serde_json::Value::as_str)
                     .map(ToString::to_string);
+                let reasoning_content = entry
+                    .metadata
+                    .get("reasoning_content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
+                let thinking_signature = entry
+                    .metadata
+                    .get("thinking_signature")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
                 chain.push(ChatMessage {
                     role: entry.role.clone(),
-                    content: full,
+                    content,
                     entry_id: Some(entry.id.clone()),
                     tool_calls,
                     tool_call_id,
                     tool_name,
+                    reasoning_content,
+                    thinking_signature,
                 });
             }
             cur = entry.parent_id.clone();

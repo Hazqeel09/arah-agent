@@ -12,6 +12,7 @@ pub struct ContextBuildResult {
     pub messages: Vec<ChatMessage>,
     pub estimated_tokens: usize,
     pub compacted: bool,
+    pub masked_observations: usize,
     pub preserved_tape_uids: Vec<String>,
 }
 
@@ -62,16 +63,37 @@ impl ContextManager {
     }
 
     /// Assembles model input messages without mutating `stable_prefix`.
-    /// When estimated tokens exceed `token_budget * compaction_trigger_ratio`, older
-    /// history is summarized into a compaction message while NEVER dropping:
-    /// 1. `stable_prefix`
-    /// 2. `immutable_directives`
-    /// 3. Any message referencing an active non-Markov dropped UID in `live_drop_uids`
+    /// Phase 1 (Observation Masking — JetBrains Research *The Complexity Trap* / DeepSeek-Harness
+    /// `ToolResultPruner`): deterministically masks older bulky `role == "tool"` observations
+    /// outside the recent window while NEVER touching messages referencing `live_drop_uids`.
+    /// Phase 2 (Non-Destructive Compaction): if still above threshold (or `force_compact`),
+    /// condenses older history while preserving `stable_prefix`, `immutable_directives`,
+    /// `live_drop_uids`, and `assistant(tool_calls) -> tool` pairing boundaries.
     pub fn build_context(
         &self,
         history: &[ChatMessage],
         harness_digest: Option<&str>,
         live_drop_uids: &BTreeSet<String>,
+    ) -> ContextBuildResult {
+        self.build_context_with_options(history, harness_digest, live_drop_uids, false)
+    }
+
+    /// Forces Tape-safe compaction immediately (used for HTTP 413 / context-overflow retry).
+    pub fn build_context_forced_compact(
+        &self,
+        history: &[ChatMessage],
+        harness_digest: Option<&str>,
+        live_drop_uids: &BTreeSet<String>,
+    ) -> ContextBuildResult {
+        self.build_context_with_options(history, harness_digest, live_drop_uids, true)
+    }
+
+    fn build_context_with_options(
+        &self,
+        history: &[ChatMessage],
+        harness_digest: Option<&str>,
+        live_drop_uids: &BTreeSet<String>,
+        force_compact: bool,
     ) -> ContextBuildResult {
         let mut prefix_msgs = vec![ChatMessage::simple("system", self.stable_prefix.clone())];
         if !self.immutable_directives.is_empty() {
@@ -87,33 +109,72 @@ impl ContextManager {
             prefix_msgs.push(ChatMessage::simple("user", digest.to_string()));
         }
 
+        // Phase 1: Deterministic Observation Masking on older bulky tool results
+        let mut masked_observations = 0usize;
+        let recent_start = history.len().saturating_sub(self.keep_recent_messages);
+        let working_history: Vec<ChatMessage> = history
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let touches_live_uid = live_drop_uids.iter().any(|u| m.content.contains(u));
+                if idx < recent_start
+                    && m.role == "tool"
+                    && !touches_live_uid
+                    && m.content.chars().count() > 1200
+                {
+                    masked_observations += 1;
+                    let total_chars = m.content.chars().count();
+                    let head: String = m.content.chars().take(360).collect();
+                    let tail: String = m
+                        .content
+                        .chars()
+                        .skip(total_chars.saturating_sub(180))
+                        .collect();
+                    let mut masked = m.clone();
+                    masked.content = format!(
+                        "[Observation masked ({} -> ~540 chars; saved {} chars)]\n{head}\n[...]\n{tail}",
+                        total_chars,
+                        total_chars.saturating_sub(540)
+                    );
+                    masked
+                } else {
+                    m.clone()
+                }
+            })
+            .collect();
+
         let total_tokens: usize = prefix_msgs
             .iter()
-            .chain(history.iter())
+            .chain(working_history.iter())
             .map(|m| Self::estimate_tokens(&m.content) + 4)
             .sum();
         let trigger = ((self.token_budget as f64) * self.compaction_trigger_ratio) as usize;
 
-        if total_tokens <= trigger || history.len() <= self.keep_recent_messages {
+        if (!force_compact && total_tokens <= trigger)
+            || working_history.len() <= self.keep_recent_messages
+        {
             let mut messages = prefix_msgs;
-            messages.extend(history.iter().cloned());
+            messages.extend(working_history);
             return ContextBuildResult {
                 messages,
                 estimated_tokens: total_tokens,
                 compacted: false,
+                masked_observations,
                 preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
             };
         }
 
         // Never split `recent` on a `role == "tool"` message — doing so would orphan tool
         // responses from their preceding `assistant(tool_calls)` message and trigger HTTP 400
-        // on OpenAI/DeepSeek/OpenRouter APIs!
-        let mut split_idx = history.len().saturating_sub(self.keep_recent_messages);
-        while split_idx > 0 && history[split_idx].role == "tool" {
+        // on OpenAI/DeepSeek/OpenRouter/Anthropic APIs!
+        let mut split_idx = working_history
+            .len()
+            .saturating_sub(self.keep_recent_messages);
+        while split_idx > 0 && working_history[split_idx].role == "tool" {
             split_idx -= 1;
         }
-        let older = &history[..split_idx];
-        let recent = &history[split_idx..];
+        let older = &working_history[..split_idx];
+        let recent = &working_history[split_idx..];
 
         let mut preserved_uid_msgs = Vec::new();
         let mut summary_bullets = Vec::new();
@@ -170,6 +231,7 @@ impl ContextManager {
             messages,
             estimated_tokens: final_tokens,
             compacted: true,
+            masked_observations,
             preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
         }
     }

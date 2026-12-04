@@ -1385,3 +1385,471 @@ async fn iter1_live_demotic_theorems_fragility_predictors_batch_oracles_and_tape
 
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn iter2_live_sse_streaming_reasoning_content_3_breakpoint_anthropic_and_413_overflow_recovery()
+ {
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("sse_target.txt"), "sse_payload_verified").unwrap();
+
+    // 1. Live SSE streaming OpenAI/DeepSeek server verifying `reasoning_content` replay + HTTP 413 compact-and-retry!
+    let sse_turns = Arc::new(AtomicUsize::new(0));
+    let sse_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(turns): State<Arc<AtomicUsize>>, Json(body): Json<serde_json::Value>| async move {
+                    let n = turns.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Return HTTP 413 context_length_exceeded to prove one-shot compact-and-retry!
+                        return Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": "context_length_exceeded: prompt is too long"})
+                                    .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    if n == 1 {
+                        // Real text/event-stream SSE with reasoning_content + streamed tool_call + usage
+                        let sse_body = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Plan: inspect sse_target.txt\"}}]}\r\n\r\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sse_1\",\"function\":{\"name\":\"vfs_read\",\"arguments\":\"{\\\"uri\\\":\\\"file://\"}}]}}]}\r\n\r\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"sse_target.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":25,\"prompt_cache_hit_tokens\":80}}\r\n\r\n",
+                            "data: [DONE]\r\n\r\n"
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse_body))
+                            .unwrap();
+                    }
+
+                    // Turn 2: STRICTLY verify DeepSeek `reasoning_content` was replayed on the assistant tool_calls turn!
+                    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                    let has_reasoning = msgs.iter().any(|m| {
+                        m["role"] == json!("assistant")
+                            && m["reasoning_content"] == json!("Plan: inspect sse_target.txt")
+                            && m["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+                    });
+                    if !has_reasoning {
+                        return Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": "missing replayed reasoning_content on assistant tool turn", "messages": msgs}).to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let sse_final = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"SSE verified: \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"sse_payload_verified\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":15,\"prompt_cache_hit_tokens\":110}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse_final))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&sse_turns));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, sse_router).await;
+    });
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            "provider.name=deepseek".into(),
+            format!("provider.api_base=http://{addr}/v1"),
+            "provider.model=deepseek-reasoner".into(),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+    let streamed_text = Arc::new(std::sync::Mutex::new(String::new()));
+    let st_c = Arc::clone(&streamed_text);
+    let provider = Arc::new(
+        arah_core::OpenAICompatibleProvider::new_with_key(
+            app.config.provider.clone(),
+            Some("sk-ds-test".into()),
+        )
+        .unwrap(),
+    );
+    let out = app
+        .run_prompt_streaming(
+            "Inspect file://sse_target.txt",
+            None,
+            Some(provider),
+            Some(Arc::new(move |ev| {
+                if let arah_core::StreamEvent::TextDelta(t) = ev {
+                    st_c.lock().unwrap().push_str(&t);
+                }
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.overflow_recoveries, 1);
+    assert!(out.final_response.contains("sse_payload_verified"));
+    assert_eq!(out.usage.input_tokens, 270);
+    assert_eq!(out.usage.cache_read_tokens, 190);
+    assert!(
+        streamed_text
+            .lock()
+            .unwrap()
+            .contains("sse_payload_verified")
+    );
+    srv.abort();
+
+    // 2. Live Anthropic 3-breakpoint caching + signed `thinking` round-trip verification!
+    let ant_turns = Arc::new(AtomicUsize::new(0));
+    let ant_router = Router::new()
+        .route(
+            "/v1/messages",
+            post(
+                |State(turns): State<Arc<AtomicUsize>>,
+                 _headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    // Breakpoint 1: system[0]
+                    assert_eq!(body["system"][0]["cache_control"]["type"], json!("ephemeral"));
+                    // Breakpoint 2: tools.last()
+                    let tools = body["tools"].as_array().unwrap();
+                    assert_eq!(
+                        tools.last().unwrap()["cache_control"]["type"],
+                        json!("ephemeral")
+                    );
+                    // Breakpoint 3: rolling last user content block
+                    let msgs = body["messages"].as_array().unwrap();
+                    let last_user = msgs.iter().rev().find(|m| m["role"] == json!("user")).unwrap();
+                    let last_block = last_user["content"].as_array().unwrap().last().unwrap();
+                    assert_eq!(last_block["cache_control"]["type"], json!("ephemeral"));
+
+                    let n = turns.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "stop_reason": "tool_use",
+                                "usage": {"input_tokens": 200, "output_tokens": 40, "cache_creation_input_tokens": 180, "cache_read_input_tokens": 0},
+                                "content": [
+                                    {"type": "thinking", "thinking": "Checking file via VFS", "signature": "sig_abc_123"},
+                                    {"type": "tool_use", "id": "toolu_ant_1", "name": "vfs_read", "input": {"uri": "file://sse_target.txt"}}
+                                ]
+                            })),
+                        );
+                    }
+                    // Turn 2: confirm signed `thinking` block was preserved!
+                    let has_signed_thinking = msgs.iter().any(|m| {
+                        m["role"] == json!("assistant")
+                            && m["content"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|b| {
+                                    b["type"] == json!("thinking")
+                                        && b["signature"] == json!("sig_abc_123")
+                                })
+                            })
+                    });
+                    assert!(has_signed_thinking, "signed thinking block must be preserved across tool turns");
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 60, "output_tokens": 20, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 200},
+                            "content": [{"type": "text", "text": "Anthropic 3-breakpoint & thinking ok."}]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&ant_turns));
+
+    let ant_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ant_addr = ant_listener.local_addr().unwrap();
+    let ant_srv = tokio::spawn(async move {
+        let _ = axum::serve(ant_listener, ant_router).await;
+    });
+
+    let mut ant_cfg = app.config.provider.clone();
+    ant_cfg.name = "anthropic".into();
+    ant_cfg.api_base = format!("http://{ant_addr}/v1");
+    ant_cfg.model = "claude-sonnet-4-20250514".into();
+    let ant_provider = Arc::new(
+        arah_core::AnthropicProvider::new_with_key(ant_cfg, Some("sk-ant-3bp".into())).unwrap(),
+    );
+    let ant_out = app
+        .run_prompt("Check file again", None, Some(ant_provider))
+        .await
+        .unwrap();
+    assert!(ant_out.final_response.contains("3-breakpoint"));
+    assert_eq!(ant_out.usage.cache_write_tokens, 180);
+    assert_eq!(ant_out.usage.cache_read_tokens, 200);
+
+    app.shutdown().await.unwrap();
+    ant_srv.abort();
+}
+
+#[tokio::test]
+async fn iter2_native_workspace_tools_ghostty_cli_and_gate_ttl_expiry() {
+    let tmp = TempDir::new().unwrap();
+    let empty_xdg = tmp.path().join("xdg_empty");
+    fs::create_dir_all(&empty_xdg).unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec!["remote.port=0".into()],
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(tmp.path(), opts).await.unwrap());
+
+    // 1. Native atomic `write_file` + `glob_find` + `grep_search` + `batch_read`
+    let wf1 = app
+        .call_tool(
+            "write_file",
+            json!({"path": "src/alpha.py", "content": "def compute():\n    return 42\n"}),
+        )
+        .await;
+    assert!(wf1.ok, "write_file failed: {:?}", wf1.error);
+    let wf2 = app
+        .call_tool(
+            "write_file",
+            json!({"path": "src/beta.py", "content": "VALUE = 42\n"}),
+        )
+        .await;
+    assert!(wf2.ok);
+
+    let glob = app
+        .call_tool("glob_find", json!({"pattern": "src/*.py"}))
+        .await;
+    assert!(glob.ok);
+    assert_eq!(glob.output["count"], json!(2));
+
+    let grep = app
+        .call_tool("grep_search", json!({"pattern": "42", "extension": "py"}))
+        .await;
+    assert!(grep.ok);
+    assert_eq!(grep.output["count"], json!(2));
+    assert!(
+        grep.output["matches"][0]["anchor"]
+            .as_str()
+            .unwrap()
+            .starts_with('[')
+    );
+
+    let batch = app
+        .call_tool(
+            "batch_read",
+            json!({"requests": [{"path": "src/alpha.py"}, {"path": "src/beta.py"}]}),
+        )
+        .await;
+    assert!(batch.ok);
+    assert_eq!(batch.output["files"].as_array().unwrap().len(), 2);
+
+    // 2. Command-backed `continual_refine` rejects failing cmd and commits passing cmd
+    let bad_ref = app
+        .call_tool(
+            "continual_refine",
+            json!({"key": "k_bad", "value": "v", "verifier_command": "exit 1"}),
+        )
+        .await;
+    assert!(!bad_ref.ok);
+    let ok_ref = app
+        .call_tool(
+            "continual_refine",
+            json!({"key": "k_ok", "value": "run tests first", "kind": "skill", "scope": "global", "verifier_command": "echo PASS"}),
+        )
+        .await;
+    assert!(ok_ref.ok, "continual_refine failed: {:?}", ok_ref.error);
+    assert_eq!(ok_ref.output["revision"]["kind"], json!("skill"));
+
+    // 3. E2EE v2 DecisionGate TTL expiry
+    let daemon = app.start_remote_daemon().await.unwrap();
+    let tok = daemon.state.issue_pairing_token(Some(60)).await;
+    let mut c = RemoteClient::connect(&daemon.ws_url(), &tok).await.unwrap();
+    let _ = c
+        .rpc(
+            "open_gate",
+            json!({"run_id": "ttl_run", "gate_id": "g_ttl", "prompt": "Fast?", "ttl_ms": 20}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+    let decided = c
+        .rpc(
+            "decide_gate",
+            json!({"gate_id": "g_ttl", "decision": "approve", "decider": "late_user"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided["won"], json!(false));
+    assert_eq!(decided["winner"], json!("expired"));
+    c.close().await;
+    daemon.stop().await;
+    app.shutdown().await.unwrap();
+
+    // 4. Ghostty `+list-actions` and `+list-themes`
+    let acts = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["+list-actions", "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(acts.status.success());
+    assert!(String::from_utf8_lossy(&acts.stdout).contains("reload_config"));
+
+    let themes = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["+list-themes", "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(themes.status.success());
+    let th_out = String::from_utf8_lossy(&themes.stdout);
+    assert!(th_out.contains("solarized-dark") && th_out.contains("high-contrast"));
+}
+
+#[tokio::test]
+async fn iter2_live_arah_ucb1_bisect_demotic_certify_theorem_voi_and_tamper_rejection() {
+    let arah_py = live_arah_python();
+    let dm_py = live_demotic_python();
+    assert!(arah_py.is_file() && dm_py.is_file());
+
+    let tmp = TempDir::new().unwrap();
+    let opts = LoadOptions {
+        profile: Some("arah-demotic".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            format!("arah.python_executable={}", arah_py.display()),
+            format!("demotic.python_executable={}", dm_py.display()),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+
+    // 1. Live Arah UCB1 bandit selection
+    let ucb = app
+        .call_tool(
+            "arah_ucb1_select",
+            json!({
+                "observations": [
+                    {"family": "ridge_fit", "reward": 0.9},
+                    {"family": "scale_region", "reward": 0.1}
+                ]
+            }),
+        )
+        .await;
+    assert!(ucb.ok, "arah_ucb1_select failed: {:?}", ucb.error);
+    assert_eq!(ucb.output["rounds"], json!(2));
+    assert!(ucb.output["selected"].as_str().is_some());
+
+    // 2. Live Arah anytime-valid e-process regression bisection!
+    let good_panel: Vec<f64> = vec![0.85; 25];
+    let bad_panel: Vec<f64> = vec![0.05; 25];
+    let bisect = app
+        .call_tool(
+            "arah_bisect_regression",
+            json!({
+                "commit_chain": ["c0", "c1", "c2", "c3", "c4"],
+                "scores_by_commit": {
+                    "c0": good_panel,
+                    "c1": good_panel,
+                    "c2": bad_panel,
+                    "c3": bad_panel,
+                    "c4": bad_panel
+                }
+            }),
+        )
+        .await;
+    assert!(
+        bisect.ok,
+        "arah_bisect_regression failed: {:?}",
+        bisect.error
+    );
+    let bisect_str = bisect.output.to_string();
+    assert!(
+        bisect_str.contains("c2"),
+        "expected culprit commit c2 in bisect result: {bisect_str}"
+    );
+
+    // 3. Live Demotic `demotic_certify_theorem` (dropped onto TapeStore!)
+    let cert = app
+        .call_tool(
+            "demotic_certify_theorem",
+            json!({
+                "certifier": "certify_consensus_scoring",
+                "kwargs": {"member_probabilities": [0.85, 0.80, 0.78]}
+            }),
+        )
+        .await;
+    assert!(cert.ok, "demotic_certify_theorem failed: {:?}", cert.error);
+    assert!(
+        cert.output["tape_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("tape://")
+    );
+
+    // 4. Live Demotic VoI/USD next-action budget planner
+    let plan = app
+        .call_tool(
+            "demotic_plan_next_action",
+            json!({
+                "candidates": [
+                    {"candidate_id": "binder_a", "mean_utility": 0.75, "std_utility": 0.25},
+                    {"candidate_id": "binder_b", "mean_utility": 0.72, "std_utility": 0.05}
+                ],
+                "actions": [
+                    {"action_id": "act_boltz_a", "action_kind": "in_silico", "candidate_id": "binder_a", "cost_usd": 5.0, "turnaround_hours": 0.5, "measurement_noise_std": 0.04},
+                    {"action_id": "act_wet_b", "action_kind": "wet_lab", "candidate_id": "binder_b", "cost_usd": 500.0, "turnaround_hours": 48.0, "measurement_noise_std": 0.02}
+                ],
+                "budget_usd": 200.0
+            }),
+        )
+        .await;
+    assert!(plan.ok, "demotic_plan_next_action failed: {:?}", plan.error);
+    assert_eq!(plan.output["current_best_candidate"], json!("binder_a"));
+
+    // 5. Cryptographic anti-tampering proof: mismatched control receipt / tampered payload fails Arah Verifier!
+    let tampered = app
+        .call_tool(
+            "arah_verifier_render_report",
+            json!({
+                "claim_id": "tamper_test_01",
+                "statement": "Claim with forged digest",
+                "artifact_payload": {"passed": false, "verdict": "failed", "score": 0.12},
+                "field_path": "verdict",
+                "config_digest": "deadbeef",
+                "controls_present": ["matched_random"],
+                "required_controls": ["matched_random"],
+                "template": "Verified claim tamper_test_01: {{record:tamper_test_01.verdict}}"
+            }),
+        )
+        .await;
+    // ReportGuard MUST refuse overstatement ("Verified") when control receipts failed!
+    assert!(
+        !tampered.ok,
+        "Arah ReportGuard must fail closed when asserting 'Verified' on a failed artifact, got: {:?}",
+        tampered.output
+    );
+
+    app.shutdown().await.unwrap();
+}

@@ -1,23 +1,29 @@
 //! Autonomous inner `AgentLoop`:
 //! - Steering & follow-up queues
-//! - Mid-stream TTSR interruption/retry
-//! - Anti-defeatism goal continuation (blocks option-menu stalls during active goals)
+//! - **TRUE mid-stream TTSR interruption** via `complete_streaming` + cooperative `AbortSignal`
+//! - **Context-overflow one-shot compact-and-retry** (HTTP 413 / cross-provider overflow)
+//! - **Cross-turn `ToolCallLoopGuard`** breaking identical repeated tool-call spin loops
+//! - **DeepSeek/Claude `reasoning_content` + `thinking_signature` preservation** across tool turns
+//! - Anti-defeatism goal continuation & post-compaction `auto_refine_after_compaction` distillation
 //! - Optional `operations_only_chat` amino-acid redaction preventing hosted safety false aborts
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use arah_config::Config;
-use arah_tape::TapeStore;
-use arah_types::{ArahError, Result, ToolExecutionResult};
+use arah_tape::{TapeStore, arah_canonical_dumps};
+use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 use crate::context_mgr::ContextManager;
-use crate::continual::ContinualHarness;
+use crate::continual::{ContinualHarness, EntryKind, EntryScope};
 use crate::pipeline::ToolExecutionPipeline;
-use crate::providers::LlmProvider;
+use crate::providers::{
+    LlmProvider, StreamEvent, StreamSink, TokenUsage, is_context_overflow_error,
+};
 use crate::session::SessionStore;
 use crate::ttsr::{TtsrEngine, TtsrMatch, TtsrSeverity};
 
@@ -37,6 +43,12 @@ pub struct LoopTurnOutcome {
     pub ttsr_triggers: Vec<TtsrMatch>,
     pub anti_defeatism_nudges: usize,
     pub compacted: bool,
+    #[serde(default)]
+    pub overflow_recoveries: usize,
+    #[serde(default)]
+    pub loop_guard_breaks: usize,
+    #[serde(default)]
+    pub usage: TokenUsage,
 }
 
 /// Redacts long raw amino-acid sequences when `security.operations_only_chat = true`.
@@ -44,6 +56,45 @@ pub fn redact_operations_only(text: &str) -> String {
     LONG_AA_SEQ_RE
         .replace_all(text, "[REDACTED_PROTEIN_SEQ_HANDLE]")
         .into_owned()
+}
+
+/// Cross-turn repeated-tool-call loop detector (from `oh-my-pi/packages/ai/src/utils/tool-call-loop-guard.ts`).
+#[derive(Debug, Default)]
+struct ToolCallLoopGuard {
+    last_sig: Option<String>,
+    consecutive_repeats: usize,
+}
+
+impl ToolCallLoopGuard {
+    fn signature(calls: &[ToolCallRequest]) -> String {
+        calls
+            .iter()
+            .map(|c| {
+                let canon =
+                    arah_canonical_dumps(&c.arguments).unwrap_or_else(|_| c.arguments.to_string());
+                format!("{}({canon})", c.name)
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Records the current turn's tool calls and returns `true` when the exact same call
+    /// signature has repeated >= `threshold` consecutive turns.
+    fn record_and_check(&mut self, calls: &[ToolCallRequest], threshold: usize) -> bool {
+        if calls.is_empty() {
+            self.last_sig = None;
+            self.consecutive_repeats = 0;
+            return false;
+        }
+        let sig = Self::signature(calls);
+        if self.last_sig.as_deref() == Some(sig.as_str()) {
+            self.consecutive_repeats += 1;
+        } else {
+            self.last_sig = Some(sig);
+            self.consecutive_repeats = 1;
+        }
+        self.consecutive_repeats >= threshold
+    }
 }
 
 pub struct AgentLoop {
@@ -57,6 +108,7 @@ pub struct AgentLoop {
     continual: Option<Arc<RwLock<ContinualHarness>>>,
     steering_queue: VecDeque<String>,
     followup_queue: VecDeque<String>,
+    stream_sink: Option<StreamSink>,
 }
 
 impl AgentLoop {
@@ -82,7 +134,14 @@ impl AgentLoop {
             continual,
             steering_queue: VecDeque::new(),
             followup_queue: VecDeque::new(),
+            stream_sink: None,
         }
+    }
+
+    /// Attaches an optional downstream UI stream callback for live token & thinking rendering.
+    pub fn with_stream_sink(mut self, sink: StreamSink) -> Self {
+        self.stream_sink = Some(sink);
+        self
     }
 
     pub fn push_steering(&mut self, msg: impl Into<String>) {
@@ -125,7 +184,12 @@ impl AgentLoop {
         let mut all_ttsr = Vec::new();
         let mut anti_defeatism_nudges = 0;
         let mut any_compacted = false;
+        let mut overflow_recoveries = 0;
+        let mut loop_guard_breaks = 0;
+        let mut auto_refined_once = false;
+        let mut total_usage = TokenUsage::default();
         let mut final_response = String::new();
+        let mut loop_guard = ToolCallLoopGuard::default();
         let max_turns = self.config.loop_cfg.max_turns.max(1);
 
         for turn in 1..=max_turns {
@@ -144,39 +208,156 @@ impl AgentLoop {
                 )?;
             }
 
+            // Use budgeted model projection (`derive_model_messages`) so spilled multi-MB blobs
+            // stay as compact head+tail stubs with `session://blob/<sha256>` recovery URIs!
             let history = {
                 let s = self
                     .session
                     .read()
                     .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                s.derive_messages(None)?
+                s.derive_model_messages(None)?
             };
             let live_drops = self
                 .tape
                 .read()
                 .map(|t| t.live_drop_uids())
                 .unwrap_or_default();
-            let digest = self.continual.as_ref().and_then(|c| {
-                c.read()
-                    .ok()
-                    .and_then(|g| g.render_digest(&prompt_clean, 6))
-            });
+            let digest = if self.config.loop_cfg.enable_continual_refine {
+                self.continual.as_ref().and_then(|c| {
+                    c.read()
+                        .ok()
+                        .and_then(|g| g.render_digest(&prompt_clean, 6))
+                })
+            } else {
+                None
+            };
 
-            let ctx_res = self
-                .context_mgr
-                .build_context(&history, digest.as_deref(), &live_drops);
+            let mut ctx_res =
+                self.context_mgr
+                    .build_context(&history, digest.as_deref(), &live_drops);
             if ctx_res.compacted {
                 any_compacted = true;
+                // Wire `loop.auto_refine_after_compaction` cleanly: distill verified live tape/goal anchor once
+                if self.config.loop_cfg.enable_continual_refine
+                    && self.config.loop_cfg.auto_refine_after_compaction
+                    && !auto_refined_once
+                    && let Some(cont) = &self.continual
+                {
+                    auto_refined_once = true;
+                    let note = format!(
+                        "auto-distilled after compaction (preserved {} tape UID(s))",
+                        ctx_res.preserved_tape_uids.len()
+                    );
+                    if let Ok(mut g) = cont.write() {
+                        let summary_val = format!(
+                            "Active context compacted at turn {turn}; preserve tape UIDs {:?} and verify claims before concluding.",
+                            ctx_res.preserved_tape_uids
+                        );
+                        let _ = g.refine_typed(
+                            "session.compaction_anchor",
+                            summary_val,
+                            EntryKind::Memory,
+                            EntryScope::Local,
+                            true,
+                            note,
+                        );
+                    }
+                }
             }
 
             let snapshot = self.pipeline.snapshot();
-            let resp = self
-                .provider
-                .complete(&ctx_res.messages, &snapshot.specs())
-                .await?;
+            let specs = snapshot.specs();
 
-            // Mid-stream TTSR scan over assistant content + tool call arguments
-            if self.config.loop_cfg.enable_ttsr {
+            // True mid-stream TTSR interceptor + cooperative AbortSignal!
+            let mut overflow_retried = false;
+            let (resp, stream_ttsr_hits) = loop {
+                let (abort_tx, abort_rx) = watch::channel(false);
+                let stream_buf = Arc::new(Mutex::new(String::new()));
+                let stream_hits: Arc<Mutex<Vec<TtsrMatch>>> = Arc::new(Mutex::new(Vec::new()));
+
+                let sink: Option<StreamSink> = if self.config.loop_cfg.enable_ttsr
+                    || self.stream_sink.is_some()
+                {
+                    let ttsr_c = Arc::clone(&self.ttsr);
+                    let enable_ttsr = self.config.loop_cfg.enable_ttsr;
+                    let buf_c = Arc::clone(&stream_buf);
+                    let hits_c = Arc::clone(&stream_hits);
+                    let ui_sink = self.stream_sink.clone();
+                    let tx_c = abort_tx.clone();
+                    Some(Arc::new(move |ev: StreamEvent| {
+                        if let Some(ui) = &ui_sink {
+                            ui(ev.clone());
+                        }
+                        if !enable_ttsr {
+                            return;
+                        }
+                        let piece = match &ev {
+                            StreamEvent::TextDelta(t) | StreamEvent::ThinkingDelta(t) => t.as_str(),
+                            StreamEvent::ToolCallDelta { args_delta, .. } => args_delta.as_str(),
+                        };
+                        if piece.is_empty() {
+                            return;
+                        }
+                        if let Ok(mut b) = buf_c.lock() {
+                            b.push_str(piece);
+                            if let Ok(mut engine) = ttsr_c.write() {
+                                let matched = engine.scan(&b);
+                                if !matched.is_empty() {
+                                    let interrupt = matched
+                                        .iter()
+                                        .any(|m| m.severity == TtsrSeverity::Interrupt);
+                                    if let Ok(mut h) = hits_c.lock() {
+                                        h.extend(matched);
+                                    }
+                                    if interrupt {
+                                        let _ = tx_c.send(true);
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
+                match self
+                    .provider
+                    .complete_streaming(&ctx_res.messages, &specs, sink, Some(abort_rx))
+                    .await
+                {
+                    Ok(r) => {
+                        let hits = stream_hits.lock().map(|g| g.clone()).unwrap_or_default();
+                        break (r, hits);
+                    }
+                    Err(err) => {
+                        let hits = stream_hits.lock().map(|g| g.clone()).unwrap_or_default();
+                        if !hits.is_empty() {
+                            // Aborted mid-stream specifically by a TTSR Interrupt rule!
+                            break (crate::providers::ModelResponse::text_only(""), hits);
+                        }
+                        if !overflow_retried && is_context_overflow_error(&err.to_string()) {
+                            overflow_retried = true;
+                            overflow_recoveries += 1;
+                            any_compacted = true;
+                            ctx_res = self.context_mgr.build_context_forced_compact(
+                                &history,
+                                digest.as_deref(),
+                                &live_drops,
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+
+            total_usage.accumulate(&resp.usage);
+
+            // Combine mid-stream TTSR hits + post-response scan over finalized tool calls
+            let mut hits = stream_ttsr_hits;
+            if self.config.loop_cfg.enable_ttsr
+                && (!resp.content.is_empty() || !resp.tool_calls.is_empty())
+            {
                 let mut scan_blob = resp.content.clone();
                 for tc in &resp.tool_calls {
                     scan_blob.push('\n');
@@ -184,27 +365,33 @@ impl AgentLoop {
                     scan_blob.push(' ');
                     scan_blob.push_str(&tc.arguments.to_string());
                 }
-                let hits = self
+                let post_hits = self
                     .ttsr
                     .write()
                     .map(|mut t| t.scan(&scan_blob))
                     .unwrap_or_default();
-                if !hits.is_empty() {
-                    let has_interrupt = hits.iter().any(|h| h.severity == TtsrSeverity::Interrupt);
-                    let reminder_block: String = hits
-                        .iter()
-                        .map(|h| format!("[TTSR:{}] {}", h.rule_id, h.reminder))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    all_ttsr.extend(hits);
-                    let mut s = self
-                        .session
-                        .write()
-                        .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                    s.append("message", "system", reminder_block, None, BTreeMap::new())?;
-                    if has_interrupt && turn < max_turns {
-                        continue;
+                for h in post_hits {
+                    if !hits.iter().any(|e| e.rule_id == h.rule_id) {
+                        hits.push(h);
                     }
+                }
+            }
+
+            if !hits.is_empty() {
+                let has_interrupt = hits.iter().any(|h| h.severity == TtsrSeverity::Interrupt);
+                let reminder_block: String = hits
+                    .iter()
+                    .map(|h| format!("[TTSR:{}] {}", h.rule_id, h.reminder))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                all_ttsr.extend(hits);
+                let mut s = self
+                    .session
+                    .write()
+                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                s.append("message", "system", reminder_block, None, BTreeMap::new())?;
+                if has_interrupt && turn < max_turns {
+                    continue;
                 }
             }
 
@@ -243,15 +430,42 @@ impl AgentLoop {
                 .take(self.config.loop_cfg.max_tool_calls_per_turn)
                 .collect();
 
-            // Always persist the assistant message when content OR tool_calls is non-empty so
-            // subsequent role="tool" messages match their preceding assistant.tool_calls on
-            // OpenAI / DeepSeek / OpenRouter / Gemini / Ollama APIs.
+            // Cross-turn ToolCallLoopGuard: break identical repeated tool loops cleanly!
+            if loop_guard.record_and_check(&limited_calls, 3) && turn < max_turns {
+                loop_guard_breaks += 1;
+                let mut s = self
+                    .session
+                    .write()
+                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                s.append(
+                    "message",
+                    "user",
+                    "[LOOP GUARD] You have repeated the exact same tool call 3 consecutive times. Change strategy, inspect diagnostics, or conclude with verified findings.",
+                    None,
+                    BTreeMap::new(),
+                )?;
+                continue;
+            }
+
+            // Persist assistant message including tool_calls + DeepSeek/Claude reasoning metadata
             if !content_to_store.is_empty() || !limited_calls.is_empty() {
                 let mut meta = BTreeMap::new();
                 if !limited_calls.is_empty() {
                     meta.insert(
                         "tool_calls".to_string(),
                         serde_json::to_value(&limited_calls)?,
+                    );
+                }
+                if let Some(rc) = &resp.reasoning_content {
+                    meta.insert(
+                        "reasoning_content".to_string(),
+                        serde_json::Value::String(rc.clone()),
+                    );
+                }
+                if let Some(sig) = &resp.thinking_signature {
+                    meta.insert(
+                        "thinking_signature".to_string(),
+                        serde_json::Value::String(sig.clone()),
                     );
                 }
                 let mut s = self
@@ -297,6 +511,9 @@ impl AgentLoop {
                         ttsr_triggers: all_ttsr,
                         anti_defeatism_nudges,
                         compacted: any_compacted,
+                        overflow_recoveries,
+                        loop_guard_breaks,
+                        usage: total_usage,
                     });
                 }
                 continue;
@@ -318,6 +535,9 @@ impl AgentLoop {
                 ttsr_triggers: all_ttsr,
                 anti_defeatism_nudges,
                 compacted: any_compacted,
+                overflow_recoveries,
+                loop_guard_breaks,
+                usage: total_usage,
             });
         }
 
@@ -328,6 +548,9 @@ impl AgentLoop {
             ttsr_triggers: all_ttsr,
             anti_defeatism_nudges,
             compacted: any_compacted,
+            overflow_recoveries,
+            loop_guard_breaks,
+            usage: total_usage,
         })
     }
 }

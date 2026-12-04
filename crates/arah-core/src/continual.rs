@@ -8,16 +8,39 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use arah_types::{ArahError, Result};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    #[default]
+    Prompt,
+    Memory,
+    Skill,
+    Subagent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryScope {
+    #[default]
+    Local,
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessRevision {
     pub revision_id: String,
     pub key: String,
+    #[serde(default)]
+    pub kind: EntryKind,
+    #[serde(default)]
+    pub scope: EntryScope,
     pub before: Option<String>,
     pub after: Option<String>,
     pub verifier_note: String,
@@ -71,6 +94,25 @@ impl ContinualHarness {
         verifier_passed: bool,
         verifier_note: impl Into<String>,
     ) -> Result<HarnessRevision> {
+        self.refine_typed(
+            key,
+            new_value,
+            EntryKind::Prompt,
+            EntryScope::Local,
+            verifier_passed,
+            verifier_note,
+        )
+    }
+
+    pub fn refine_typed(
+        &mut self,
+        key: impl Into<String>,
+        new_value: impl Into<String>,
+        kind: EntryKind,
+        scope: EntryScope,
+        verifier_passed: bool,
+        verifier_note: impl Into<String>,
+    ) -> Result<HarnessRevision> {
         if !verifier_passed {
             return Err(ArahError::Security(format!(
                 "continual /refine rejected: verifier did not pass ({})",
@@ -83,6 +125,8 @@ impl ContinualHarness {
         let rev = HarnessRevision {
             revision_id: format!("rev_{}", Uuid::new_v4().simple()),
             key: key.clone(),
+            kind,
+            scope,
             before,
             after: Some(after.clone()),
             verifier_note: verifier_note.into(),
@@ -92,6 +136,36 @@ impl ContinualHarness {
         self.entries.insert(key, after);
         self.revisions.push(rev.clone());
         Ok(rev)
+    }
+
+    /// Command-backed verifier gate: executes `verifier_cmd` inside `workspace` via `sh -c`
+    /// and ONLY commits the refinement if the command exits with status 0!
+    pub fn refine_with_command(
+        &mut self,
+        key: impl Into<String>,
+        new_value: impl Into<String>,
+        kind: EntryKind,
+        scope: EntryScope,
+        verifier_cmd: &str,
+        workspace: &Path,
+    ) -> Result<(HarnessRevision, String)> {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(verifier_cmd)
+            .current_dir(workspace)
+            .output()
+            .map_err(|e| ArahError::Runtime(format!("verifier command failed to launch: {e}")))?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let note = format!(
+            "cmd `{verifier_cmd}` exit={}",
+            out.status.code().unwrap_or(-1)
+        );
+        let rev = self.refine_typed(key, new_value, kind, scope, out.status.success(), note)?;
+        Ok((rev, combined))
     }
 
     /// Atomically rolls back a previously committed revision by ID.
@@ -108,6 +182,8 @@ impl ContinualHarness {
         let rollback_rev = HarnessRevision {
             revision_id: format!("rb_{}", Uuid::new_v4().simple()),
             key: orig.key.clone(),
+            kind: orig.kind,
+            scope: orig.scope,
             before: current,
             after: orig.before.clone(),
             verifier_note: format!("rollback of {}", orig.revision_id),

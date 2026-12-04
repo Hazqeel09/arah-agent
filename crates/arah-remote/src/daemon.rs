@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -30,6 +30,7 @@ use crate::e2ee::{
     ClientHello, E2EE_PROTOCOL_VERSION, E2eeChannel, E2eeRole, EncryptedEnvelope, EphemeralKeypair,
     ServerHello, decode_pub_b64,
 };
+use crate::events::{ConnectedPeerInfo, DEFAULT_EVENT_RING_CAPACITY, EventCursor, EventStreamRing};
 use crate::web_ui::WEB_CONSOLE_HTML;
 
 /// Application-provided RPC dispatcher invoked AFTER E2EE authentication succeeds.
@@ -92,19 +93,88 @@ pub struct DaemonState {
     pub config: RemoteConfig,
     pub profile: String,
     pub rpc: Arc<dyn RpcHandler>,
+    pub events: Arc<EventStreamRing>,
     shutting_down: AtomicBool,
     tokens: Mutex<HashMap<String, TokenRecord>>,
+    peers: Mutex<HashMap<String, ConnectedPeerInfo>>,
+    last_activity: Mutex<Instant>,
 }
 
 impl DaemonState {
     pub fn new(config: RemoteConfig, profile: impl Into<String>, rpc: Arc<dyn RpcHandler>) -> Self {
+        let generation = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs());
         Self {
             config,
             profile: profile.into(),
             rpc,
+            events: Arc::new(EventStreamRing::new(
+                generation,
+                DEFAULT_EVENT_RING_CAPACITY,
+            )),
             shutting_down: AtomicBool::new(false),
             tokens: Mutex::new(HashMap::new()),
+            peers: Mutex::new(HashMap::new()),
+            last_activity: Mutex::new(Instant::now()),
         }
+    }
+
+    pub async fn touch_activity(&self) {
+        *self.last_activity.lock().await = Instant::now();
+    }
+
+    /// Evaluates whether the daemon has exceeded `remote.idle_hibernation_minutes` with zero active peers.
+    pub async fn idle_hibernation_ready(&self) -> bool {
+        if self.config.idle_hibernation_minutes == 0 {
+            return false;
+        }
+        let peer_count = self.peers.lock().await.len();
+        if peer_count > 0 {
+            return false;
+        }
+        let elapsed = self.last_activity.lock().await.elapsed();
+        elapsed >= Duration::from_secs(self.config.idle_hibernation_minutes.saturating_mul(60))
+    }
+
+    pub async fn connected_peers(&self) -> Vec<ConnectedPeerInfo> {
+        self.peers.lock().await.values().cloned().collect()
+    }
+
+    async fn register_peer(&self, session_id: &str, remote: SocketAddr) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.peers.lock().await.insert(
+            session_id.to_string(),
+            ConnectedPeerInfo {
+                session_id: session_id.to_string(),
+                remote_addr: remote.to_string(),
+                connected_ms: now,
+                last_activity_ms: now,
+            },
+        );
+        self.touch_activity().await;
+        self.events.publish(
+            "peer.connected",
+            json!({"session_id": session_id, "remote": remote.to_string()}),
+        );
+    }
+
+    async fn touch_peer(&self, session_id: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if let Some(p) = self.peers.lock().await.get_mut(session_id) {
+            p.last_activity_ms = now;
+        }
+        self.touch_activity().await;
+    }
+
+    async fn unregister_peer(&self, session_id: &str) {
+        self.peers.lock().await.remove(session_id);
+        self.events
+            .publish("peer.disconnected", json!({"session_id": session_id}));
     }
 
     pub async fn issue_pairing_token(&self, ttl_s: Option<u64>) -> String {
@@ -283,6 +353,7 @@ async fn handle_health(
         )
             .into_response();
     }
+    let connected_peers = state.connected_peers().await.len();
     (
         StatusCode::OK,
         Json(json!({
@@ -291,6 +362,9 @@ async fn handle_health(
             "require_e2ee": state.config.require_e2ee,
             "protocol": E2EE_PROTOCOL_VERSION,
             "shutting_down": state.is_shutting_down(),
+            "connected_peers": connected_peers,
+            "event_generation": state.events.generation(),
+            "idle_hibernation_minutes": state.config.idle_hibernation_minutes,
         })),
     )
         .into_response()
@@ -304,10 +378,10 @@ async fn handle_ws_upgrade(
     if let Err(code) = check_admission(&state, remote) {
         return code.into_response();
     }
-    ws.on_upgrade(move |socket| serve_ws_session(socket, state))
+    ws.on_upgrade(move |socket| serve_ws_session(socket, state, remote))
 }
 
-async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>) {
+async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>, remote: SocketAddr) {
     let (mut sender, mut receiver) = socket.split();
 
     // First frame MUST be ClientHello when require_e2ee = true!
@@ -395,7 +469,7 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>) {
     let server_hello = ServerHello {
         protocol: E2EE_PROTOCOL_VERSION.to_string(),
         server_pub_b64,
-        session_id,
+        session_id: session_id.clone(),
     };
     if sender
         .send(Message::Text(
@@ -409,17 +483,25 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>) {
         return;
     }
 
-    // Encrypted RPC loop
+    state.register_peer(&session_id, remote).await;
+
+    // Encrypted RPC loop with activity-based liveness, ping/pong handling, and built-in
+    // `poll_events` / `list_peers` / `issue_peer_ticket` daemon control RPCs
     while let Some(Ok(msg)) = receiver.next().await {
         if state.is_shutting_down() {
             let _ = sender.close().await;
             break;
         }
-        let Message::Text(raw_txt) = msg else {
-            if matches!(msg, Message::Close(_)) {
-                break;
+        state.touch_peer(&session_id).await;
+        let raw_txt = match msg {
+            Message::Text(t) => t,
+            Message::Ping(payload) => {
+                let _ = sender.send(Message::Pong(payload)).await;
+                continue;
             }
-            continue;
+            Message::Pong(_) => continue,
+            Message::Close(_) => break,
+            _ => continue,
         };
 
         let env: EncryptedEnvelope = match serde_json::from_str(&raw_txt) {
@@ -447,7 +529,41 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>) {
             .unwrap_or_default();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let resp_payload = match state.rpc.handle_rpc(method, params).await {
+        let rpc_res = match method {
+            "poll_events" => {
+                let since: Option<EventCursor> = params
+                    .get("cursor")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(100);
+                let batch = state.events.replay_since(since.as_ref(), limit);
+                serde_json::to_value(batch).map_err(ArahError::from)
+            }
+            "list_peers" => {
+                let peers = state.connected_peers().await;
+                serde_json::to_value(peers).map_err(ArahError::from)
+            }
+            "issue_peer_ticket" => {
+                let ttl_s = params.get("ttl_s").and_then(Value::as_u64);
+                let ticket = state.issue_peer_ticket(ttl_s).await;
+                Ok(json!({"ticket": ticket}))
+            }
+            _ => {
+                let out = state.rpc.handle_rpc(method, params).await;
+                if out.is_ok() && !matches!(method, "ping" | "status") {
+                    state.events.publish(
+                        "rpc.completed",
+                        json!({"method": method, "peer": session_id}),
+                    );
+                }
+                out
+            }
+        };
+
+        let resp_payload = match rpc_res {
             Ok(result) => json!({"id": req_id, "ok": true, "result": result}),
             Err(err) => json!({"id": req_id, "ok": false, "error": err.to_string()}),
         };
@@ -462,4 +578,6 @@ async fn serve_ws_session(socket: WebSocket, state: Arc<DaemonState>) {
             break;
         }
     }
+
+    state.unregister_peer(&session_id).await;
 }
