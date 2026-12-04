@@ -74,15 +74,24 @@ impl LlmProvider for MockProvider {
 pub struct OpenAICompatibleProvider {
     client: reqwest::Client,
     config: ProviderConfig,
+    explicit_api_key: Option<String>,
 }
 
 impl OpenAICompatibleProvider {
     pub fn new(config: ProviderConfig) -> Result<Self> {
+        Self::new_with_key(config, None)
+    }
+
+    pub fn new_with_key(config: ProviderConfig, explicit_api_key: Option<String>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs_f64(config.timeout_s.max(5.0)))
             .build()
             .map_err(|e| ArahError::Runtime(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            explicit_api_key,
+        })
     }
 }
 
@@ -93,7 +102,11 @@ impl LlmProvider for OpenAICompatibleProvider {
         messages: &[ChatMessage],
         tools: &[ToolSpec],
     ) -> Result<ModelResponse> {
-        let api_key = std::env::var(&self.config.api_key_env).unwrap_or_default();
+        let api_key = self
+            .explicit_api_key
+            .clone()
+            .or_else(|| std::env::var(&self.config.api_key_env).ok())
+            .unwrap_or_default();
         if self.config.api_base.trim().is_empty() {
             return Err(ArahError::Config(
                 "provider.api_base must be set for OpenAICompatibleProvider".into(),

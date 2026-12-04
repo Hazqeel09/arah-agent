@@ -447,8 +447,8 @@ pub fn default_python_executable() -> PathBuf {
     PathBuf::from("python3")
 }
 
-/// Auto-detects a sibling virtual environment Python interpreter (e.g., `../arah/.venv/bin/python`
-/// or `../openrose/.venv/bin/python` / `../demotic/.venv/bin/python`).
+/// Auto-detects a sibling virtual environment Python interpreter (e.g., `../arah/.venv/bin/python`,
+/// `../openrose/.venv/bin/python`, `$ARAH_PYTHON`/`$DEMOTIC_PYTHON`, or `~/Documents/<repo>/.venv/bin/python`).
 pub fn detect_sibling_venv_python(
     workspace: &Path,
     explicit_override: &str,
@@ -460,6 +460,17 @@ pub fn detect_sibling_venv_python(
             return Some(p);
         }
     }
+    for repo in candidate_repo_names {
+        let env_key = format!("{}_PYTHON", repo.to_ascii_uppercase());
+        if let Ok(val) = std::env::var(&env_key)
+            && !val.trim().is_empty()
+        {
+            let p = PathBuf::from(val.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
     let mut roots = vec![workspace.to_path_buf()];
     if let Some(parent) = workspace.parent() {
         roots.push(parent.to_path_buf());
@@ -468,6 +479,21 @@ pub fn detect_sibling_venv_python(
         roots.push(cwd.clone());
         if let Some(parent) = cwd.parent() {
             roots.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let h = PathBuf::from(home);
+        for sub in ["Documents", "projects", "src", "code", "work", ""] {
+            let dir = if sub.is_empty() {
+                h.clone()
+            } else {
+                h.join(sub)
+            };
+            if dir.is_dir() && !roots.contains(&dir) {
+                roots.push(dir);
+            }
         }
     }
     for root in roots {

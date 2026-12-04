@@ -1,7 +1,9 @@
-//! `arah-cli`: Shared CLI parser, Ghostty `+action` handlers, and multi-binary launcher.
+//! `arah-cli`: Shared CLI parser, Ghostty `+action` handlers, interactive session, and multi-binary launcher.
 
 pub mod app;
+pub mod chat;
 
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use arah_tape::{OrderedValue, TapeGraphIR, TermDocument, verify_tape_graph};
 use arah_tui::NonBlockingRenderer;
 
 pub use app::ArahAgentApp;
+pub use chat::{build_live_provider, run_interactive_chat, run_login_wizard};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,7 +49,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Inspect loaded plugins, declared chains, active fibers, services, and tools.
+    /// Start an interactive agent terminal session (default when no subcommand is passed).
+    Chat,
+    /// Configure LLM provider & API key in ~/.config/arah-agent/.
+    Login,
+    /// Inspect loaded plugins, declared chains, active fibers, services, and tools (JSON).
     Inspect,
     /// Run a single prompt turn through the AgentLoop.
     Run {
@@ -204,32 +211,44 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
         include_user_global: true,
     };
 
-    match cli.command.unwrap_or(Commands::Inspect) {
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => {
+            if io::stdin().is_terminal() {
+                Commands::Chat
+            } else {
+                Commands::Inspect
+            }
+        }
+    };
+
+    match command {
+        Commands::Chat => {
+            let app = Arc::new(ArahAgentApp::boot(&ws, load_opts).await?);
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = io::stdout();
+            run_interactive_chat(Arc::clone(&app), &mut reader, &mut stdout).await?;
+            app.shutdown().await?;
+        }
+        Commands::Login => {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = io::stdout();
+            let _ = run_login_wizard(&mut reader, &mut stdout)?;
+        }
         Commands::Inspect => {
             let app = ArahAgentApp::boot(&ws, load_opts).await?;
-            let report = app.inspect().await;
-            let tools: Vec<String> = app
-                .services
-                .pipeline
-                .list_specs()
-                .into_iter()
-                .map(|t| t.name)
-                .collect();
-            let payload = json!({
-                "profile": app.config.profile.name,
-                "workspace": app.workspace.display().to_string(),
-                "loaded_plugins": report.loaded_plugins.iter().map(|p| &p.id).collect::<Vec<_>>(),
-                "chains": report.chains,
-                "tools": tools,
-                "vfs_schemes": app.services.vfs.list_schemes(),
-                "monotonic_guards": app.services.pipeline.guard_ids(),
-            });
+            let payload = app.inspect_summary().await;
             println!("{}", serde_json::to_string_pretty(&payload)?);
             app.shutdown().await?;
         }
         Commands::Run { prompt, goal } => {
             let app = ArahAgentApp::boot(&ws, load_opts).await?;
-            let out = app.run_prompt(&prompt, goal.as_deref(), None).await?;
+            let provider = build_live_provider(&app.config.provider)?;
+            let out = app
+                .run_prompt(&prompt, goal.as_deref(), Some(provider))
+                .await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             app.shutdown().await?;
         }

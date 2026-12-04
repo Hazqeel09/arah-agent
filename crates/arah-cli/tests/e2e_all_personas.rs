@@ -529,7 +529,9 @@ async fn persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries()
 
     app.shutdown().await.unwrap();
 
-    // 3. Execute all 5 compiled native CLI binaries directly!
+    // 3. Execute all 5 compiled native CLI binaries directly (hermetic XDG_CONFIG_HOME)!
+    let empty_xdg = tmp.path().join("xdg_empty");
+    fs::create_dir_all(&empty_xdg).unwrap();
     let bins = [
         ("arah-agent", env!("CARGO_BIN_EXE_arah-agent"), "core"),
         (
@@ -555,6 +557,7 @@ async fn persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries()
     ];
     for (name, exe, expected_profile) in bins {
         let val = Command::new(exe)
+            .env("XDG_CONFIG_HOME", &empty_xdg)
             .args(["+validate-config", "--workspace"])
             .arg(tmp.path())
             .output()
@@ -566,6 +569,7 @@ async fn persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries()
             String::from_utf8_lossy(&val.stderr)
         );
         let show = Command::new(exe)
+            .env("XDG_CONFIG_HOME", &empty_xdg)
             .args(["+show-config", "--workspace"])
             .arg(tmp.path())
             .output()
@@ -577,4 +581,90 @@ async fn persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries()
             "{name} expected profile '{expected_profile}', got:\n{stdout}"
         );
     }
+
+    // 4. Regression test: `~/.config/arah-agent/config.toml` setting `[profile] name = "arah-demotic"`
+    //    MUST load ALL 4 plugins (`core`, `arah`, `demotic`, `synergy`) + monotonic guards on bare `arah-agent`,
+    //    while `arah-agent-bare` stays strictly `core`!
+    let user_xdg = tmp.path().join("xdg_science");
+    fs::create_dir_all(user_xdg.join("arah-agent")).unwrap();
+    fs::write(
+        user_xdg.join("arah-agent").join("config.toml"),
+        "[profile]\nname = \"arah-demotic\"\n",
+    )
+    .unwrap();
+    let insp = Command::new(env!("CARGO_BIN_EXE_arah-agent"))
+        .env("XDG_CONFIG_HOME", &user_xdg)
+        .args(["inspect", "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let insp_json: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(insp_json["profile"], json!("arah-demotic"));
+    let lp = insp_json["loaded_plugins"].as_array().unwrap();
+    assert!(
+        lp.contains(&json!("core"))
+            && lp.contains(&json!("arah"))
+            && lp.contains(&json!("demotic"))
+            && lp.contains(&json!("synergy"))
+    );
+    let guards = insp_json["monotonic_guards"].as_array().unwrap();
+    assert!(
+        guards.contains(&json!("arah.require_director"))
+            && guards.contains(&json!("demotic.preflight_gate"))
+    );
+
+    let bare_insp = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &user_xdg)
+        .args(["inspect", "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(bare_insp.status.success());
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare_insp.stdout).unwrap();
+    assert_eq!(bare_json["profile"], json!("core"));
+    assert_eq!(bare_json["loaded_plugins"], json!(["core", "lab_tool"]));
+
+    // 5. Interactive `arah-agent chat` session test via piped commands (/help, /tools, /tool, /quit)
+    let mut chat_child = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["chat", "--workspace"])
+        .arg(tmp.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = chat_child.stdin.as_mut().unwrap();
+        writeln!(stdin, "/help").unwrap();
+        writeln!(stdin, "/tools").unwrap();
+        writeln!(stdin, "/tool watchdog_status").unwrap();
+        writeln!(stdin, "hello without login").unwrap();
+        writeln!(stdin, "/quit").unwrap();
+    }
+    let chat_out = chat_child.wait_with_output().unwrap();
+    assert!(
+        chat_out.status.success(),
+        "chat stderr: {}",
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    let chat_txt = String::from_utf8_lossy(&chat_out.stdout);
+    assert!(
+        chat_txt.contains("/login"),
+        "expected /login help in:\n{chat_txt}"
+    );
+    assert!(
+        chat_txt.contains("watchdog_status"),
+        "expected watchdog_status tool output in:\n{chat_txt}"
+    );
+    assert!(
+        chat_txt.contains("No LLM provider configured yet"),
+        "expected clear login hint in:\n{chat_txt}"
+    );
 }

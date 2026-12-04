@@ -80,19 +80,25 @@ Install ships five native entrypoints — pick the exact scope you want:
 
 ## Getting Started
 
-Validate configuration and inspect active tools, guards, and plugins:
+Launch an interactive session from your project directory:
 
 ```sh
-arah-agent +validate-config
-arah-agent +explain-config
-arah-agent inspect
+cd /path/to/project
+arah-agent
 ```
 
-Run tools or prompts directly:
+Inside the interactive prompt:
+- Run `/login` once to connect DeepSeek, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible endpoint (API keys are saved in `~/.config/arah-agent/credentials.env` with `0600` permissions).
+- Type natural-language tasks, or run slash commands directly: `/inspect`, `/tools`, `/tool <name> [json]`, `/vfs <uri>`, `/goal <text>`, `/profile <name>`, `/daemon`, `/quit`.
+
+Useful one-shot CLI commands:
 
 ```sh
-arah-agent-bare tool watchdog_status
-arah-agent-arah tool arah_mcp_list
+arah-agent login                        # Guided provider & API key setup
+arah-agent inspect                      # Inspect profile, plugins, tools, guards & detected venvs
+arah-agent +validate-config             # Validate merged configuration
+arah-agent +explain-config              # Show provenance of every config key
+arah-agent-arah tool arah_mcp_list      # Invoke any registered tool directly
 arah-agent-demotic tool demotic_list_tools
 arah-agent run -p "Audit the workspace and summarize findings"
 ```

@@ -842,8 +842,75 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
     diags
 }
 
+/// Returns the user global config path (`$XDG_CONFIG_HOME/arah-agent/config.toml` or
+/// `$HOME/.config/arah-agent/config.toml`), matching `scripts/install.sh`.
+pub fn user_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("arah-agent").join("config.toml"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("arah-agent")
+                .join("config.toml")
+        })
+}
+
+fn peek_profile_name_in_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let tbl = raw.parse::<toml::Table>().ok()?;
+    tbl.get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn resolve_effective_profile(opts: &LoadOptions) -> String {
+    // Highest precedence: explicit `--profile` or specialized binary (`arah-agent-bare`, etc.)
+    if let Some(explicit) = &opts.profile {
+        return normalize_profile_name(explicit);
+    }
+    let mut chosen: Option<String> = None;
+    if opts.include_user_global
+        && let Some(p) = user_config_path()
+        && p.is_file()
+        && let Some(name) = peek_profile_name_in_file(&p)
+    {
+        chosen = Some(name);
+    }
+    if let Some(ws) = &opts.workspace {
+        let p = ws.join(".arah-agent").join("config.toml");
+        if p.is_file()
+            && let Some(name) = peek_profile_name_in_file(&p)
+        {
+            chosen = Some(name);
+        }
+    }
+    for p in &opts.config_paths {
+        if p.is_file()
+            && let Some(name) = peek_profile_name_in_file(p)
+        {
+            chosen = Some(name);
+        }
+    }
+    for item in &opts.cli_overrides {
+        if let Some((k, v)) = item.split_once('=')
+            && k.trim() == "profile.name"
+        {
+            chosen = Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    normalize_profile_name(chosen.as_deref().unwrap_or("core"))
+}
+
 pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
-    let eff_profile = normalize_profile_name(opts.profile.as_deref().unwrap_or("core"));
+    let eff_profile = resolve_effective_profile(opts);
     let state = opts
         .condition_state
         .clone()
@@ -878,33 +945,28 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
             &mut provenance,
             &mut diagnostics,
         );
-    } else if let Some(req) = &opts.profile {
+    } else {
         diagnostics.push(Diagnostic::new(
             DiagnosticSeverity::Error,
             "profile.name",
-            format!("unknown profile '{req}' (expected core, arah, demotic, arah-demotic)"),
-            "<cli>",
+            format!("unknown profile '{eff_profile}' (expected core, arah, demotic, arah-demotic)"),
+            "<profile>",
         ));
     }
 
-    // Layer 3: User global config
+    // Layer 3: User global config (`$XDG_CONFIG_HOME/arah-agent/config.toml` or `~/.config/...`)
     if opts.include_user_global
-        && let Ok(home) = std::env::var("HOME")
+        && let Some(p) = user_config_path()
+        && p.is_file()
     {
-        let p = PathBuf::from(home)
-            .join(".config")
-            .join("arah-agent")
-            .join("config.toml");
-        if p.is_file() {
-            apply_file_layer(
-                root_map,
-                &p,
-                &p.display().to_string(),
-                &state,
-                &mut provenance,
-                &mut diagnostics,
-            );
-        }
+        apply_file_layer(
+            root_map,
+            &p,
+            &p.display().to_string(),
+            &state,
+            &mut provenance,
+            &mut diagnostics,
+        );
     }
 
     // Layer 4: Workspace config
@@ -941,6 +1003,19 @@ pub fn load_config(opts: &LoadOptions) -> ConfigLoadResult {
                 p.display().to_string(),
             ));
         }
+    }
+
+    // Layer 6: Re-assert explicit CLI/binary profile name if opts.profile was explicitly passed
+    // so user global `profile.name` never overrides `arah-agent-bare` or `--profile core`.
+    if opts.profile.is_some() {
+        apply_dotted_key(
+            root_map,
+            "profile.name",
+            serde_json::Value::String(eff_profile.clone()),
+            "<profile>",
+            &mut provenance,
+            &mut diagnostics,
+        );
     }
 
     // Layer 7: CLI overrides (--set section.key=value)
@@ -1141,5 +1216,47 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains("synergy"))
         );
+    }
+
+    #[test]
+    fn profile_name_in_config_file_loads_full_builtin_profile_and_explicit_profile_wins() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("proj");
+        std::fs::create_dir_all(ws.join(".arah-agent")).unwrap();
+        std::fs::write(
+            ws.join(".arah-agent").join("config.toml"),
+            "[profile]\nname = \"arah-demotic\"\n",
+        )
+        .unwrap();
+
+        let auto_res = load_config(&LoadOptions {
+            profile: None,
+            workspace: Some(ws.clone()),
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(auto_res.ok(), "diags: {:?}", auto_res.diagnostics);
+        assert_eq!(auto_res.config.profile.name, "arah-demotic");
+        assert_eq!(
+            auto_res.config.profile.plugins,
+            vec!["core", "arah", "demotic", "synergy"]
+        );
+        assert!(
+            auto_res
+                .config
+                .security
+                .require_director_for_model_selection
+        );
+        assert!(auto_res.config.demotic.require_preflight_audit);
+
+        let bare_res = load_config(&LoadOptions {
+            profile: Some("core".into()),
+            workspace: Some(ws),
+            include_user_global: false,
+            ..Default::default()
+        });
+        assert!(bare_res.ok(), "diags: {:?}", bare_res.diagnostics);
+        assert_eq!(bare_res.config.profile.name, "core");
+        assert_eq!(bare_res.config.profile.plugins, vec!["core"]);
     }
 }

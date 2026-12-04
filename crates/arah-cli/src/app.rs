@@ -130,6 +130,51 @@ impl ArahAgentApp {
         self.loader.lock().await.loaded_plugins()
     }
 
+    pub async fn inspect_summary(&self) -> Value {
+        let report = self.inspect().await;
+        let tools: Vec<String> = self
+            .services
+            .pipeline
+            .list_specs()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        let arah_python = {
+            let guard = self.loader.lock().await;
+            guard
+                .root()
+                .require::<arah_plugins::ArahServiceHandle>("arah.service", false)
+                .ok()
+                .map(|h| h.python_executable.display().to_string())
+        };
+        let demotic_python = {
+            let guard = self.loader.lock().await;
+            guard
+                .root()
+                .require::<arah_plugins::DemoticServiceHandle>("demotic.service", false)
+                .ok()
+                .map(|h| h.python_executable.display().to_string())
+        };
+        json!({
+            "profile": self.config.profile.name,
+            "workspace": self.workspace.display().to_string(),
+            "provider": {
+                "name": self.config.provider.name,
+                "model": self.config.provider.model,
+                "api_base": self.config.provider.api_base,
+            },
+            "loaded_plugins": report.loaded_plugins.iter().map(|p| &p.id).collect::<Vec<_>>(),
+            "chains": report.chains,
+            "tools": tools,
+            "vfs_schemes": self.services.vfs.list_schemes(),
+            "monotonic_guards": self.services.pipeline.guard_ids(),
+            "detected_venvs": {
+                "arah": arah_python,
+                "demotic": demotic_python,
+            },
+        })
+    }
+
     pub async fn call_tool(&self, name: &str, arguments: Value) -> ToolExecutionResult {
         let snap = self.services.pipeline.snapshot();
         self.services
