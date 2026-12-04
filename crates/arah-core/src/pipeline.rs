@@ -240,6 +240,7 @@ impl ToolExecutionPipeline {
         snapshot: &ToolStepSnapshot,
         mut req: ToolCallRequest,
     ) -> ToolExecutionResult {
+        let t0 = std::time::Instant::now();
         // 1. Evaluate append-only monotonic guards in exact registration order.
         for g in &snapshot.guards {
             match (g.guard)(&req).await {
@@ -253,6 +254,7 @@ impl ToolExecutionPipeline {
                         error: Some(reason),
                         blocked_by: Some(g.id.clone()),
                         conclude_turn: false,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
                     };
                 }
                 Err(err) => {
@@ -264,6 +266,7 @@ impl ToolExecutionPipeline {
                         error: Some(format!("guard '{}' errored: {err}", g.id)),
                         blocked_by: Some(g.id.clone()),
                         conclude_turn: false,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
                     };
                 }
             }
@@ -281,6 +284,7 @@ impl ToolExecutionPipeline {
                 error: None,
                 blocked_by: None,
                 conclude_turn: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
             };
         }
 
@@ -306,6 +310,7 @@ impl ToolExecutionPipeline {
                         error: Some(reason),
                         blocked_by: Some("event:tool.before".to_string()),
                         conclude_turn: false,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
                     };
                 }
                 Err(err) => {
@@ -317,6 +322,7 @@ impl ToolExecutionPipeline {
                         error: Some(err.to_string()),
                         blocked_by: Some("event:tool.before".to_string()),
                         conclude_turn: false,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
                     };
                 }
             }
@@ -332,6 +338,7 @@ impl ToolExecutionPipeline {
                 error: Some(format!("unknown tool '{}'", req.name)),
                 blocked_by: None,
                 conclude_turn: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
             };
         };
 
@@ -344,6 +351,7 @@ impl ToolExecutionPipeline {
                 error: None,
                 blocked_by: None,
                 conclude_turn: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
             },
             Err(err) => ToolExecutionResult {
                 call_id: req.call_id.clone(),
@@ -353,6 +361,7 @@ impl ToolExecutionPipeline {
                 error: Some(err.to_string()),
                 blocked_by: None,
                 conclude_turn: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
             },
         };
 
@@ -372,6 +381,7 @@ impl ToolExecutionPipeline {
             }
         }
 
+        outcome.elapsed_ms = t0.elapsed().as_millis() as u64;
         outcome
     }
 }

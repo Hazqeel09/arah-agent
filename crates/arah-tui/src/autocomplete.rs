@@ -1,5 +1,10 @@
-//! Live ranked fuzzy slash-command and argument autocomplete engine
-//! modeled on `oh-my-pi` and `prime-agent` composer popups.
+//! Live ranked fuzzy slash-command, argument, and `@file` autocomplete engine
+//! modeled on `oh-my-pi` and `prime-agent` composer popups:
+//! - Exact > prefix > word-boundary > substring > subsequence multi-token ranking (sorted BEFORE truncation!)
+//! - Token-range replacement so trailing arguments (e.g. JSON args) are never wiped
+//! - Exact-match / scheme-prefix loop prevention (`/tool <exact>`, `/vfs file://`)
+//! - Right-border scrollbar thumb (`█`/`│`), `PageUp`/`PageDown`/`Home`/`End` navigation
+//! - Live dim inline ghost argument hints (`ghost_arg_hint`)
 
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +21,11 @@ pub struct SlashCommandEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionCandidate {
-    pub insert_text: String, // e.g. "/login" or "/tool arah_mcp_list "
-    pub label: String,       // primary left column
-    pub detail: String,      // subtle tag/args
-    pub description: String, // right/wrapped description
+    /// Text inserted into the replacement range (`[replace_start_char..cursor_char]`).
+    pub insert_text: String,
+    pub label: String,
+    pub detail: String,
+    pub description: String,
     pub category: String,
     pub execute_immediately: bool,
     pub score: i32,
@@ -27,9 +33,33 @@ pub struct CompletionCandidate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionTrigger {
-    SlashCommand { query: String },
-    SlashArg { command: String, query: String },
-    FileMention { start_char: usize, query: String },
+    SlashCommand {
+        query: String,
+        token_start_char: usize,
+    },
+    SlashArg {
+        command: String,
+        query: String,
+        token_start_char: usize,
+    },
+    FileMention {
+        start_char: usize,
+        query: String,
+    },
+}
+
+impl CompletionTrigger {
+    pub fn replace_start_char(&self) -> usize {
+        match self {
+            Self::SlashCommand {
+                token_start_char, ..
+            }
+            | Self::SlashArg {
+                token_start_char, ..
+            } => *token_start_char,
+            Self::FileMention { start_char, .. } => *start_char,
+        }
+    }
 }
 
 /// Complete built-in slash command catalog exposed immediately when typing `/`.
@@ -37,7 +67,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
     vec![
         SlashCommandEntry {
             name: "login".into(),
-            args_hint: "[status|logout]".into(),
+            args_hint: "[provider|status|logout]".into(),
             category: "Auth".into(),
             description:
                 "Connect provider (OpenRouter OAuth PKCE, Browser+Key, Local Ollama, Device Flow)"
@@ -99,7 +129,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             name: "tools".into(),
             args_hint: "[filter]".into(),
             category: "Tools".into(),
-            description: "Browse all registered tools across loaded plugins".into(),
+            description: "Search and pick any registered tool interactively".into(),
             takes_required_arg: false,
         },
         SlashCommandEntry {
@@ -121,15 +151,15 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             name: "sessions".into(),
             args_hint: "".into(),
             category: "Session".into(),
-            description: "List workspace JSONL sessions (O(1) 256-byte header scan)".into(),
+            description: "Browse and switch workspace JSONL sessions interactively".into(),
             takes_required_arg: false,
         },
         SlashCommandEntry {
             name: "branch".into(),
-            args_hint: "<entry_id>".into(),
+            args_hint: "[entry_id]".into(),
             category: "Session".into(),
             description: "Non-destructively branch active session head to an earlier entry".into(),
-            takes_required_arg: true,
+            takes_required_arg: false,
         },
         SlashCommandEntry {
             name: "compact".into(),
@@ -204,6 +234,26 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
     ]
 }
 
+/// Returns a subtle dim inline argument hint (like `oh-my-pi`'s composer hint) when
+/// the user has typed `/cmd ` with no argument yet (e.g. `/tool ` -> `<name> [json_args]`).
+pub fn ghost_arg_hint(text: &str, commands: &[SlashCommandEntry]) -> Option<String> {
+    if text.contains('\n') {
+        return None;
+    }
+    let after_slash = text.strip_prefix('/')?;
+    if let Some((cmd, rest)) = after_slash.split_once(' ') {
+        if rest.trim().is_empty() {
+            let cmd_l = cmd.to_ascii_lowercase();
+            let entry = commands.iter().find(|c| c.name == cmd_l)?;
+            if !entry.args_hint.is_empty() {
+                return Some(entry.args_hint.clone());
+            }
+        }
+        return None;
+    }
+    None
+}
+
 /// Ranked fuzzy subsequence score (higher is better; `None` means no match).
 /// Combines `oh-my-pi` tiering (exact > prefix > word-boundary > substring > subsequence)
 /// with `prime-agent` multi-token AND matching.
@@ -246,7 +296,6 @@ fn single_token_fuzzy_score(hay: &str, needle: &str) -> Option<i32> {
         return Some(4_000 + boundary_bonus - (pos as i32 * 8).min(600));
     }
 
-    // Ordered subsequence scan
     let hay_chars: Vec<char> = hay.chars().collect();
     let needle_chars: Vec<char> = needle.chars().collect();
     let mut hi = 0usize;
@@ -282,10 +331,9 @@ fn single_token_fuzzy_score(hay: &str, needle: &str) -> Option<i32> {
 }
 
 /// Detects whether the current composer text up to cursor triggers `/` command,
-/// `/cmd <arg>`, or `@file` autocomplete.
+/// `/cmd <arg>`, or `@file` autocomplete (including inside `(@file)` or `[@file]`).
 pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<CompletionTrigger> {
     let prefix: String = text.chars().take(cursor_char).collect();
-    // Multiline prompts after line 1 only trigger `@file`, never slash commands.
     let is_first_line = !prefix.contains('\n');
 
     if is_first_line && let Some(after_slash) = prefix.strip_prefix('/') {
@@ -297,30 +345,48 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                     "tool" | "vfs" | "theme" | "profile" | "login"
                 )
             {
-                // Only complete the first argument token (before a second space for `/tool name {...}`)
-                let arg_query = rest.trim_start();
+                let leading_ws = rest.chars().take_while(|c| c.is_whitespace()).count();
+                let arg_query = &rest[rest
+                    .char_indices()
+                    .nth(leading_ws)
+                    .map(|(b, _)| b)
+                    .unwrap_or(rest.len())..];
+                let token_start_char = 1 + cmd.chars().count() + 1 + leading_ws;
+
+                // For `/vfs file://path` once `://` is already present, close scheme completion so
+                // pressing Enter submits instead of looping!
+                if cmd_clean == "vfs" && arg_query.contains("://") {
+                    return None;
+                }
                 if cmd_clean == "tool" && arg_query.contains(char::is_whitespace) {
+                    return None;
+                }
+                if cmd_clean == "login" && arg_query.contains(char::is_whitespace) {
                     return None;
                 }
                 return Some(CompletionTrigger::SlashArg {
                     command: cmd_clean,
                     query: arg_query.to_string(),
+                    token_start_char,
                 });
             }
             return None;
         }
         return Some(CompletionTrigger::SlashCommand {
             query: after_slash.to_string(),
+            token_start_char: 0,
         });
     }
 
-    // Check for `@path` token ending at cursor
+    // Check for `@path` token ending at cursor (allows whitespace, `(`, `[`, `,` before `@`)
     let chars: Vec<char> = prefix.chars().collect();
     let mut i = chars.len();
     while i > 0 {
         let c = chars[i - 1];
         if c == '@' {
-            let prev_ok = i == 1 || chars[i - 2].is_whitespace();
+            let prev_ok = i == 1
+                || chars[i - 2].is_whitespace()
+                || matches!(chars[i - 2], '(' | '[' | '{' | ',' | ':');
             if prev_ok {
                 let query: String = chars[i..].iter().collect();
                 return Some(CompletionTrigger::FileMention {
@@ -406,8 +472,55 @@ impl AutocompletePopup {
         self.ensure_selected_visible();
     }
 
+    pub fn page_up(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = self.selected.saturating_sub(self.max_visible);
+        self.ensure_selected_visible();
+    }
+
+    pub fn page_down(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + self.max_visible).min(self.items.len() - 1);
+        self.ensure_selected_visible();
+    }
+
+    pub fn move_home(&mut self) {
+        self.selected = 0;
+        self.ensure_selected_visible();
+    }
+
+    pub fn move_end(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = self.items.len() - 1;
+            self.ensure_selected_visible();
+        }
+    }
+
     pub fn selected_item(&self) -> Option<&CompletionCandidate> {
         self.items.get(self.selected)
+    }
+
+    /// Returns `true` when the user has already typed the exact selected candidate
+    /// (prevents double-Enter traps on `/tool arah_director_rank`!).
+    pub fn exact_query_matches_selected(&self) -> bool {
+        let Some(sel) = self.selected_item() else {
+            return false;
+        };
+        match &self.trigger {
+            Some(CompletionTrigger::SlashArg { query, .. }) => {
+                !query.is_empty() && query.eq_ignore_ascii_case(&sel.label)
+            }
+            Some(CompletionTrigger::SlashCommand { query, .. }) => {
+                !query.is_empty()
+                    && format!("/{query}").eq_ignore_ascii_case(&sel.label)
+                    && sel.execute_immediately
+            }
+            _ => false,
+        }
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -419,12 +532,13 @@ impl AutocompletePopup {
     }
 
     /// Recomputes candidates from slash commands + dynamic tool/VFS/theme/file providers.
+    /// Always sorts ALL ranked matches BEFORE capping so exact matches are never dropped!
     pub fn update(
         &mut self,
         full_text: &str,
         cursor_char: usize,
         commands: &[SlashCommandEntry],
-        tools: &[(String, String, String)], // (name, plugin, description)
+        tools: &[(String, String, String)],
         vfs_schemes: &[String],
         file_candidates: &[String],
     ) {
@@ -439,7 +553,7 @@ impl AutocompletePopup {
         };
 
         let mut ranked: Vec<CompletionCandidate> = match &trigger {
-            CompletionTrigger::SlashCommand { query } => {
+            CompletionTrigger::SlashCommand { query, .. } => {
                 let mut out = Vec::new();
                 for cmd in commands {
                     let name_score = fuzzy_score(&cmd.name, query);
@@ -466,14 +580,14 @@ impl AutocompletePopup {
                 }
                 out
             }
-            CompletionTrigger::SlashArg { command, query } => match command.as_str() {
+            CompletionTrigger::SlashArg { command, query, .. } => match command.as_str() {
                 "tool" => tools
                     .iter()
                     .filter_map(|(name, plugin, desc)| {
                         let s = fuzzy_score(name, query)
                             .or_else(|| fuzzy_score(desc, query).map(|v| v / 4))?;
                         Some(CompletionCandidate {
-                            insert_text: format!("/tool {name} "),
+                            insert_text: format!("{name} "),
                             label: name.clone(),
                             detail: format!("[{plugin}]"),
                             description: desc.clone(),
@@ -497,7 +611,7 @@ impl AutocompletePopup {
                             _ => "Plugin-provided VFS scheme",
                         };
                         Some(CompletionCandidate {
-                            insert_text: format!("/vfs {uri}"),
+                            insert_text: uri.clone(),
                             label: uri,
                             detail: "vfs".into(),
                             description: desc.into(),
@@ -512,7 +626,7 @@ impl AutocompletePopup {
                     .filter_map(|th| {
                         let s = fuzzy_score(&th.name, query)?;
                         Some(CompletionCandidate {
-                            insert_text: format!("/theme {}", th.name),
+                            insert_text: th.name.clone(),
                             label: th.name.clone(),
                             detail: th.mode.clone(),
                             description: format!("Switch terminal theme to '{}'", th.name),
@@ -538,7 +652,7 @@ impl AutocompletePopup {
                 .filter_map(|(name, desc)| {
                     let s = fuzzy_score(name, query)?;
                     Some(CompletionCandidate {
-                        insert_text: format!("/profile {name}"),
+                        insert_text: name.into(),
                         label: name.into(),
                         detail: "profile".into(),
                         description: desc.into(),
@@ -552,19 +666,34 @@ impl AutocompletePopup {
                     (
                         "status",
                         "Inspect saved credentials & active provider health",
+                        true,
                     ),
-                    ("logout", "Remove saved credential for a provider"),
+                    (
+                        "logout",
+                        "Remove a saved provider credential interactively",
+                        true,
+                    ),
+                    (
+                        "openrouter",
+                        "Connect or switch to OpenRouter (OAuth PKCE)",
+                        true,
+                    ),
+                    ("deepseek", "Connect or switch to DeepSeek", true),
+                    ("anthropic", "Connect or switch to Anthropic Claude", true),
+                    ("openai", "Connect or switch to OpenAI", true),
+                    ("gemini", "Connect or switch to Google Gemini", true),
+                    ("ollama", "Connect or switch to local Ollama", true),
                 ]
                 .into_iter()
-                .filter_map(|(sub, desc)| {
+                .filter_map(|(sub, desc, exec)| {
                     let s = fuzzy_score(sub, query)?;
                     Some(CompletionCandidate {
-                        insert_text: format!("/login {sub}"),
+                        insert_text: sub.into(),
                         label: sub.into(),
                         detail: "auth".into(),
                         description: desc.into(),
                         category: "Auth".into(),
-                        execute_immediately: true,
+                        execute_immediately: exec,
                         score: s,
                     })
                 })
@@ -574,29 +703,36 @@ impl AutocompletePopup {
             CompletionTrigger::FileMention { query, .. } => file_candidates
                 .iter()
                 .filter_map(|path| {
-                    let s = fuzzy_score(path, query)?;
+                    // Bonus when query matches filename itself (like `prime-agent` ranking)
+                    let fname = path.rsplit('/').next().unwrap_or(path);
+                    let fname_score = fuzzy_score(fname, query).map(|s| s + 2_000);
+                    let path_score = fuzzy_score(path, query);
+                    let depth_penalty = (path.matches('/').count() as i32) * 15;
+                    let best = fname_score.into_iter().chain(path_score).max()?;
                     Some(CompletionCandidate {
                         insert_text: format!("@{path} "),
                         label: format!("@{path}"),
                         detail: "file".into(),
-                        description: "Workspace file reference".into(),
+                        description: "Attach workspace file context".into(),
                         category: "File".into(),
                         execute_immediately: false,
-                        score: s,
+                        score: best - depth_penalty,
                     })
                 })
-                .take(40)
                 .collect(),
         };
 
-        // Preserve catalog order on equal scores when query is empty; otherwise highest score wins.
         let is_empty_query = match &trigger {
-            CompletionTrigger::SlashCommand { query }
+            CompletionTrigger::SlashCommand { query, .. }
             | CompletionTrigger::SlashArg { query, .. }
             | CompletionTrigger::FileMention { query, .. } => query.trim().is_empty(),
         };
         if !is_empty_query {
             ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+        }
+        // Truncate AFTER sorting so exact matches in large repos are NEVER discarded!
+        if matches!(trigger, CompletionTrigger::FileMention { .. }) {
+            ranked.truncate(40);
         }
 
         let prev_label = self.selected_item().map(|i| i.label.clone());
@@ -613,8 +749,8 @@ impl AutocompletePopup {
         self.ensure_selected_visible();
     }
 
-    /// Renders the live popup panel as terminal lines (width-clamped, zero overflow,
-    /// neutral selection band, subtle category & description alignment).
+    /// Renders the live popup panel cleanly width-clamped down to 16 columns, with
+    /// right-border scrollbar thumb (`█` / `│`) when scrollable.
     pub fn render_lines(&self, width: usize, theme: &ResolvedTheme) -> Vec<String> {
         if !self.is_open() || width < 16 {
             return Vec::new();
@@ -629,20 +765,25 @@ impl AutocompletePopup {
                 "vfs" => "VFS Schemes",
                 "theme" => "Themes",
                 "profile" => "Profiles",
+                "login" => "Sign-In Options",
                 _ => "Options",
             },
-            Some(CompletionTrigger::FileMention { .. }) => "Workspace Files",
+            Some(CompletionTrigger::FileMention { .. }) => "Workspace Files (@attach)",
             None => "Options",
         };
         let counter = format!("{}/{}", self.selected + 1, self.items.len());
-        let hint = if inner_w >= 46 {
-            "↑↓ navigate · Tab complete · Enter run · Esc close"
+        let enter_verb = if self.selected_item().is_some_and(|i| i.execute_immediately) {
+            "Enter run"
         } else {
-            "↑↓ · Tab · Enter"
+            "Enter complete"
+        };
+        let hint = if inner_w >= 50 {
+            format!("↑↓ navigate · Tab complete · {enter_verb} · Esc close")
+        } else {
+            "↑↓ · Tab · Enter".to_string()
         };
 
         let mut lines = Vec::with_capacity(visible_count + 2);
-        // Clean hairline top divider with inline section label & count
         let left_meta = format!(" {header_title} ({counter}) ");
         let right_meta = format!(" {hint} ");
         let lw = display_width(&left_meta);
@@ -650,12 +791,13 @@ impl AutocompletePopup {
         let top_rule = if lw + rw + 2 <= inner_w {
             let fill = "─".repeat(inner_w - lw - rw);
             format!(
-                "{}{}{}{}",
+                "{}{}{}{}{}",
                 theme.paint(&theme.border_sgr, "╭"),
                 theme.paint(&theme.muted_sgr, &left_meta),
                 theme.paint(&theme.border_sgr, &fill),
                 theme.paint(&theme.dim_sgr, &right_meta),
-            ) + &theme.paint(&theme.border_sgr, "╮")
+                theme.paint(&theme.border_sgr, "╮"),
+            )
         } else {
             let truncated = truncate_to_width(&left_meta, inner_w);
             let pad = "─".repeat(inner_w.saturating_sub(display_width(&truncated)));
@@ -669,7 +811,8 @@ impl AutocompletePopup {
         };
         lines.push(top_rule);
 
-        // Compute compact label column width
+        // Safe column cap so `3 + max_label_col <= inner_w` even on 16-col terminals!
+        let max_possible_label = inner_w.saturating_sub(3).max(4);
         let max_label_col = self.items[self.scroll_offset..end]
             .iter()
             .map(|c| {
@@ -680,8 +823,17 @@ impl AutocompletePopup {
                 w
             })
             .max()
-            .unwrap_or(10)
-            .clamp(10, (inner_w / 2).max(12));
+            .unwrap_or(8)
+            .min((inner_w / 2).max(10))
+            .min(max_possible_label);
+
+        let scrollable = self.items.len() > visible_count;
+        let thumb_pos = if scrollable && visible_count > 0 {
+            let max_off = self.items.len().saturating_sub(visible_count).max(1);
+            (self.scroll_offset * (visible_count.saturating_sub(1))) / max_off
+        } else {
+            0
+        };
 
         for (offset, item) in self.items[self.scroll_offset..end].iter().enumerate() {
             let abs_idx = self.scroll_offset + offset;
@@ -695,7 +847,7 @@ impl AutocompletePopup {
             let left_trimmed = truncate_to_width(&raw_left, max_label_col);
             let left_pad = max_label_col.saturating_sub(display_width(&left_trimmed));
 
-            let desc_budget = inner_w.saturating_sub(4 + max_label_col + 2);
+            let desc_budget = inner_w.saturating_sub(3 + max_label_col + 2);
             let desc_trimmed = if desc_budget >= 8 {
                 truncate_to_width(&item.description, desc_budget)
             } else {
@@ -741,15 +893,20 @@ impl AutocompletePopup {
                 )
             };
 
+            let right_border = if scrollable && offset == thumb_pos {
+                theme.paint(&theme.accent_sgr, "█")
+            } else {
+                theme.paint(&theme.border_sgr, "│")
+            };
+
             lines.push(format!(
                 "{}{}{}",
                 theme.paint(&theme.border_sgr, "│"),
                 row_body,
-                theme.paint(&theme.border_sgr, "│")
+                right_border
             ));
         }
 
-        // Bottom closing hairline
         lines.push(theme.paint(&theme.border_sgr, &format!("╰{}╯", "─".repeat(inner_w))));
         lines
     }

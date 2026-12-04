@@ -22,7 +22,7 @@ use crate::context_mgr::ContextManager;
 use crate::continual::{ContinualHarness, EntryKind, EntryScope};
 use crate::pipeline::ToolExecutionPipeline;
 use crate::providers::{
-    LlmProvider, StreamEvent, StreamSink, TokenUsage, is_context_overflow_error,
+    AbortSignal, LlmProvider, StreamEvent, StreamSink, TokenUsage, is_context_overflow_error,
 };
 use crate::session::SessionStore;
 use crate::ttsr::{TtsrEngine, TtsrMatch, TtsrSeverity};
@@ -109,6 +109,7 @@ pub struct AgentLoop {
     steering_queue: VecDeque<String>,
     followup_queue: VecDeque<String>,
     stream_sink: Option<StreamSink>,
+    external_abort: Option<AbortSignal>,
 }
 
 impl AgentLoop {
@@ -135,13 +136,25 @@ impl AgentLoop {
             steering_queue: VecDeque::new(),
             followup_queue: VecDeque::new(),
             stream_sink: None,
+            external_abort: None,
         }
     }
 
-    /// Attaches an optional downstream UI stream callback for live token & thinking rendering.
+    /// Attaches an optional downstream UI stream callback for live token, thinking & tool lifecycle rendering.
     pub fn with_stream_sink(mut self, sink: StreamSink) -> Self {
         self.stream_sink = Some(sink);
         self
+    }
+
+    /// Attaches an external cooperative cancellation signal (`Esc`/`Ctrl+C`) that cleanly
+    /// aborts in-flight HTTP/SSE streams & tool execution and repairs dangling tool calls.
+    pub fn with_abort_signal(mut self, sig: AbortSignal) -> Self {
+        self.external_abort = Some(sig);
+        self
+    }
+
+    fn is_externally_aborted(&self) -> bool {
+        self.external_abort.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     pub fn push_steering(&mut self, msg: impl Into<String>) {
@@ -193,6 +206,15 @@ impl AgentLoop {
         let max_turns = self.config.loop_cfg.max_turns.max(1);
 
         for turn in 1..=max_turns {
+            if self.is_externally_aborted() {
+                if let Ok(mut s) = self.session.write() {
+                    let _ = s.repair_dangling_tool_calls();
+                }
+                return Err(ArahError::Runtime("turn cancelled by user".into()));
+            }
+            if let Some(ui) = &self.stream_sink {
+                ui(StreamEvent::TurnStart { turn });
+            }
             // Drain mid-turn steering messages
             while let Some(steer) = self.steering_queue.pop_front() {
                 let mut s = self
@@ -271,7 +293,22 @@ impl AgentLoop {
             // True mid-stream TTSR interceptor + cooperative AbortSignal!
             let mut overflow_retried = false;
             let (resp, stream_ttsr_hits) = loop {
-                let (abort_tx, abort_rx) = watch::channel(false);
+                let (abort_tx, abort_rx) = watch::channel(self.is_externally_aborted());
+                // Forward external UI cancel signal into this turn's provider abort channel!
+                let ext_bridge = self.external_abort.clone().map(|mut ext_rx| {
+                    let tx_fwd = abort_tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            if *ext_rx.borrow() {
+                                let _ = tx_fwd.send(true);
+                                break;
+                            }
+                            if ext_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                });
                 let stream_buf = Arc::new(Mutex::new(String::new()));
                 let stream_hits: Arc<Mutex<Vec<TtsrMatch>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -294,6 +331,9 @@ impl AgentLoop {
                         let piece = match &ev {
                             StreamEvent::TextDelta(t) | StreamEvent::ThinkingDelta(t) => t.as_str(),
                             StreamEvent::ToolCallDelta { args_delta, .. } => args_delta.as_str(),
+                            StreamEvent::TurnStart { .. }
+                            | StreamEvent::ToolStart { .. }
+                            | StreamEvent::ToolEnd { .. } => "",
                         };
                         if piece.is_empty() {
                             return;
@@ -320,16 +360,25 @@ impl AgentLoop {
                     None
                 };
 
-                match self
+                let stream_res = self
                     .provider
                     .complete_streaming(&ctx_res.messages, &specs, sink, Some(abort_rx))
-                    .await
-                {
+                    .await;
+                if let Some(h) = ext_bridge {
+                    h.abort();
+                }
+                match stream_res {
                     Ok(r) => {
                         let hits = stream_hits.lock().map(|g| g.clone()).unwrap_or_default();
                         break (r, hits);
                     }
                     Err(err) => {
+                        if self.is_externally_aborted() {
+                            if let Ok(mut s) = self.session.write() {
+                                let _ = s.repair_dangling_tool_calls();
+                            }
+                            return Err(ArahError::Runtime("turn cancelled by user".into()));
+                        }
                         let hits = stream_hits.lock().map(|g| g.clone()).unwrap_or_default();
                         if !hits.is_empty() {
                             // Aborted mid-stream specifically by a TTSR Interrupt rule!
@@ -479,7 +528,37 @@ impl AgentLoop {
             }
 
             if !limited_calls.is_empty() {
-                let batch_results = self.pipeline.execute_batch(&snapshot, limited_calls).await;
+                if let Some(ui) = &self.stream_sink {
+                    for c in &limited_calls {
+                        ui(StreamEvent::ToolStart {
+                            name: c.name.clone(),
+                        });
+                    }
+                }
+                let batch_results = if let Some(mut ext_rx) = self.external_abort.clone() {
+                    let exec_fut = self.pipeline.execute_batch(&snapshot, limited_calls);
+                    tokio::select! {
+                        res = exec_fut => res,
+                        _ = async {
+                            loop {
+                                if *ext_rx.borrow() {
+                                    break;
+                                }
+                                if ext_rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => {
+                            // Repair unclosed tool_calls immediately so the next turn never gets HTTP 400!
+                            if let Ok(mut s) = self.session.write() {
+                                let _ = s.repair_dangling_tool_calls();
+                            }
+                            return Err(ArahError::Runtime("turn cancelled during tool execution".into()));
+                        }
+                    }
+                } else {
+                    self.pipeline.execute_batch(&snapshot, limited_calls).await
+                };
                 let mut conclude = false;
                 {
                     let mut s = self
@@ -487,6 +566,17 @@ impl AgentLoop {
                         .write()
                         .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                     for tr in &batch_results {
+                        if let Some(ui) = &self.stream_sink {
+                            ui(StreamEvent::ToolEnd {
+                                name: tr.name.clone(),
+                                ok: tr.ok,
+                                blocked_by: tr.blocked_by.clone(),
+                                elapsed_ms: tr.elapsed_ms,
+                                summary: tr.error.clone().unwrap_or_else(|| {
+                                    if tr.ok { "ok".into() } else { "error".into() }
+                                }),
+                            });
+                        }
                         if tr.conclude_turn {
                             conclude = true;
                         }

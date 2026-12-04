@@ -1,7 +1,7 @@
 //! Semantic TUI theme catalog (`dark`, `light`, `solarized-dark`, `high-contrast`),
-//! Ghostty/xterm color capability detection (`NO_COLOR`, `COLORTERM`, 256-color quantization),
-//! and sanitized terminal OSC emitters (OSC 8 hyperlinks, OSC 9;4 progress bar,
-//! OSC 7 CWD reporting, OSC 52 clipboard, OSC 7501 Ghostty/Orca program status).
+//! Ghostty/xterm color capability detection (`NO_COLOR`, `CLICOLOR_FORCE`, `COLORTERM`, 256-color quantization),
+//! ANSI-aware visible width & truncation, and sanitized terminal OSC emitters
+//! (OSC 7 CWD, OSC 8 hyperlinks, OSC 9;4 progress, OSC 52 clipboard, OSC 7501 program status).
 
 use base64_lite::encode_base64;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub enum ColorCapability {
 }
 
 impl ColorCapability {
-    /// Detects terminal color capability honoring `NO_COLOR`, `CLICOLOR_FORCE`,
+    /// Detects terminal color capability honoring `NO_COLOR`, `CLICOLOR_FORCE`/`FORCE_COLOR`,
     /// `COLORTERM`, `TERM_PROGRAM`, and `TERM`.
     pub fn detect() -> Self {
         if let Ok(nc) = std::env::var("NO_COLOR")
@@ -24,6 +24,11 @@ impl ColorCapability {
         {
             return Self::None;
         }
+        let force_color = std::env::var("CLICOLOR_FORCE")
+            .ok()
+            .or_else(|| std::env::var("FORCE_COLOR").ok())
+            .is_some_and(|v| !v.is_empty() && v != "0");
+
         if let Ok(ct) = std::env::var("COLORTERM") {
             let lower = ct.to_ascii_lowercase();
             if lower.contains("truecolor") || lower.contains("24bit") {
@@ -34,7 +39,7 @@ impl ColorCapability {
             let lower = tp.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "ghostty" | "wezterm" | "iterm.app" | "vscode" | "kitty" | "alacritty"
+                "ghostty" | "wezterm" | "iterm.app" | "vscode" | "kitty" | "alacritty" | "rio"
             ) {
                 return Self::TrueColor;
             }
@@ -47,7 +52,7 @@ impl ColorCapability {
         }
         if let Ok(term) = std::env::var("TERM") {
             let lower = term.to_ascii_lowercase();
-            if lower == "dumb" {
+            if lower == "dumb" && !force_color {
                 return Self::None;
             }
             if lower.contains("direct") || lower.contains("ghostty") || lower.contains("kitty") {
@@ -56,15 +61,19 @@ impl ColorCapability {
             if lower.contains("256color") {
                 return Self::Ansi256;
             }
+            return Self::Ansi256;
         }
-        Self::TrueColor
+        if force_color {
+            Self::TrueColor
+        } else {
+            Self::Ansi256
+        }
     }
 }
 
 /// Quantizes an RGB triple to the closest xterm-256 color index (16..=255),
 /// matching `prime-agent` non-truecolor fallback behavior.
 pub fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
-    // Check 6x6x6 cube vs 24-step grayscale ramp and pick minimum squared Euclidean distance.
     let cube_idx = |c: u8| -> u8 { ((u16::from(c) * 5 + 127) / 255) as u8 };
     let cube_val = |idx: u8| -> u8 { if idx == 0 { 0 } else { 55 + idx * 40 } };
     let cr = cube_idx(r);
@@ -120,7 +129,6 @@ pub struct ResolvedTheme {
     pub ins_sgr: String,
     pub del_sgr: String,
     pub reset_sgr: String,
-    // Extended semantic UI tokens (neutral surfaces, borders, selection band, typography)
     pub fg_sgr: String,
     pub dim_sgr: String,
     pub border_sgr: String,
@@ -140,6 +148,10 @@ impl ResolvedTheme {
 
     pub fn resolve_detected(name: &str) -> Self {
         Self::resolve_for_capability(name, ColorCapability::detect())
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.reset_sgr.is_empty()
     }
 
     pub fn resolve_for_capability(name: &str, cap: ColorCapability) -> Self {
@@ -183,18 +195,19 @@ impl ResolvedTheme {
                 mode: "light".into(),
                 accent_sgr: fg_rgb(cap, 11, 99, 206),
                 ok_sgr: fg_rgb(cap, 20, 133, 79),
-                warn_sgr: fg_rgb(cap, 179, 107, 0),
-                error_sgr: fg_rgb(cap, 204, 34, 41),
-                muted_sgr: fg_rgb(cap, 96, 107, 123),
+                warn_sgr: fg_rgb(cap, 166, 98, 0),
+                error_sgr: fg_rgb(cap, 196, 30, 38),
+                muted_sgr: fg_rgb(cap, 82, 92, 108),
                 ins_sgr: fg_rgb(cap, 18, 128, 61),
                 del_sgr: fg_rgb(cap, 196, 38, 46),
                 reset_sgr: "\x1b[0m".into(),
                 fg_sgr: fg_rgb(cap, 24, 28, 36),
-                dim_sgr: fg_rgb(cap, 124, 134, 149),
-                border_sgr: fg_rgb(cap, 198, 206, 217),
+                // WCAG >= 4.5:1 on light surface (#f3f5f8)
+                dim_sgr: fg_rgb(cap, 94, 104, 120),
+                border_sgr: fg_rgb(cap, 190, 199, 212),
                 surface_bg_sgr: bg_rgb(cap, 243, 245, 248),
-                selection_bg_sgr: bg_rgb(cap, 226, 232, 242),
-                code_bg_sgr: bg_rgb(cap, 237, 240, 245),
+                selection_bg_sgr: bg_rgb(cap, 224, 232, 244),
+                code_bg_sgr: bg_rgb(cap, 236, 239, 245),
                 ins_bg_sgr: bg_rgb(cap, 224, 247, 232),
                 del_bg_sgr: bg_rgb(cap, 253, 230, 232),
                 bold_sgr: "\x1b[1m".into(),
@@ -244,7 +257,6 @@ impl ResolvedTheme {
                 bold_sgr: "\x1b[1m".into(),
                 italic_sgr: "\x1b[3m".into(),
             },
-            // Default refined slate-tinted dark palette (restrained accent, neutral hover band)
             _ => Self {
                 name: "dark".into(),
                 mode: "dark".into(),
@@ -279,8 +291,7 @@ impl ResolvedTheme {
         ]
     }
 
-    /// Safely wraps text with SGR color codes, re-applying SGR after every newline so
-    /// multi-line diff/output never leaks color state across terminal rows.
+    /// Safely wraps text with SGR color codes, re-applying SGR after every newline.
     pub fn paint(&self, sgr: &str, text: &str) -> String {
         if text.is_empty() || sgr.is_empty() {
             return text.to_string();
@@ -320,15 +331,32 @@ impl ResolvedTheme {
     }
 }
 
-/// Strips raw ASCII control bytes (ESC, BEL, C0, DEL) so untrusted strings can never inject
-/// terminal escape sequences inside OSC payloads or rendered rows.
+/// Strips raw ASCII C0/DEL and Unicode C1 (`U+0080..=U+009F`) control characters so
+/// untrusted strings can never inject terminal escape sequences inside OSC payloads or rows.
 pub fn sanitize_osc_param(raw: &str) -> String {
     raw.chars()
         .filter(|&c| {
             let code = c as u32;
-            code >= 0x20 && code != 0x7f
+            code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code)
         })
         .collect()
+}
+
+/// Like `sanitize_osc_param`, but expands `\t` into 4 spaces FIRST so code blocks and
+/// unified diffs preserve indentation cleanly without raw tab width drift!
+pub fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c == '\t' {
+            out.push_str("    ");
+            continue;
+        }
+        let code = c as u32;
+        if code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Truncates a plain (non-ANSI) string cleanly to `max_cols` display columns using
@@ -337,16 +365,13 @@ pub fn truncate_to_width(text: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
-    let clean = sanitize_osc_param(text);
-    let mut out = String::new();
-    let mut used = 0usize;
-    let total_width: usize = clean
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
+    let clean = sanitize_display_text(text);
+    let total_width = display_width(&clean);
     if total_width <= max_cols {
         return clean;
     }
+    let mut out = String::new();
+    let mut used = 0usize;
     let budget = max_cols.saturating_sub(1);
     for ch in clean.chars() {
         let w = UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -362,11 +387,139 @@ pub fn truncate_to_width(text: &str, max_cols: usize) -> String {
     out
 }
 
+/// Keeps the **trailing** end of a single-line input field visible when it exceeds `max_cols`
+/// (horizontal left-scroll `…tail`), so users always see what they are actively typing!
+pub fn scroll_tail_to_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let clean = sanitize_display_text(text);
+    if display_width(&clean) <= max_cols {
+        return clean;
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in clean.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        rev_chars.push(ch);
+        used += w;
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(rev_chars.len() + 3);
+    out.push('…');
+    for ch in rev_chars {
+        out.push(ch);
+    }
+    out
+}
+
 /// Computes display width of a plain string using `unicode-width`.
 pub fn display_width(text: &str) -> usize {
     text.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
         .sum()
+}
+
+/// Computes visible terminal column width of a string that MAY contain ANSI CSI (`\x1b[...m`)
+/// and OSC (`\x1b]...ST` / `\x07`) escape sequences.
+pub fn visible_width(ansi: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = ansi.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for sc in chars.by_ref() {
+                        if ('@'..='~').contains(&sc) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    chars.next();
+                    while let Some(sc) = chars.next() {
+                        if sc == '\x07' {
+                            break;
+                        }
+                        if sc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = chars.next();
+                }
+            }
+            continue;
+        }
+        width += UnicodeWidthChar::width(c).unwrap_or(0);
+    }
+    width
+}
+
+/// Truncates an ANSI-styled single row cleanly to at most `max_cols` visible columns,
+/// preserving escape sequences emitted before the cutoff and always closing with `\x1b[0m`
+/// + OSC 8 reset when truncated. Prevents unexpected physical line wraps in `InlineDock`!
+pub fn truncate_ansi_to_width(ansi: &str, max_cols: usize) -> String {
+    if visible_width(ansi) <= max_cols {
+        return ansi.to_string();
+    }
+    let mut out = String::with_capacity(ansi.len());
+    let mut used = 0usize;
+    let mut had_escape = false;
+    let mut chars = ansi.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            had_escape = true;
+            out.push(c);
+            match chars.peek() {
+                Some(&'[') => {
+                    out.push(chars.next().unwrap());
+                    for sc in chars.by_ref() {
+                        out.push(sc);
+                        if ('@'..='~').contains(&sc) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    out.push(chars.next().unwrap());
+                    while let Some(sc) = chars.next() {
+                        out.push(sc);
+                        if sc == '\x07' {
+                            break;
+                        }
+                        if sc == '\x1b' && chars.peek() == Some(&'\\') {
+                            out.push(chars.next().unwrap());
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(sc) = chars.next() {
+                        out.push(sc);
+                    }
+                }
+            }
+            continue;
+        }
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > max_cols {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if had_escape {
+        out.push_str("\x1b]8;;\x1b\\\x1b[0m");
+    }
+    out
 }
 
 /// OSC 8 clickable terminal hyperlink (sanitized against escape injection).
@@ -388,10 +541,17 @@ pub fn osc9_4_progress(state: u8, percent: u8) -> String {
     }
 }
 
-/// OSC 7 working-directory reporting for terminal tab/title integration.
+/// OSC 7 working-directory reporting with RFC 3986 percent-encoding of spaces/`#`/`?`/`%`.
 pub fn osc7_cwd(path: &str) -> String {
     let clean = sanitize_osc_param(path);
-    format!("\x1b]7;file://{clean}\x1b\\")
+    let mut encoded = String::with_capacity(clean.len() + 16);
+    for b in clean.bytes() {
+        match b {
+            b' ' | b'#' | b'?' | b'%' => encoded.push_str(&format!("%{b:02X}")),
+            _ => encoded.push(b as char),
+        }
+    }
+    format!("\x1b]7;file://{encoded}\x1b\\")
 }
 
 /// OSC 52 clipboard write (expects caller-provided base64 payload, sanitized).
@@ -403,6 +563,7 @@ pub fn osc52_clipboard(base64_payload: &str) -> String {
 /// Ghostty / Orca OSC 7501 Program Status protocol for CLI coding agents:
 /// `state`: `"idle" | "working" | "done" | "blocked" | "error" | "clear"`.
 /// `kind` (optional when blocked): `"permission" | "question" | "auth"`.
+/// Strips `:` / `=` delimiters and caps payload per Orca protocol spec.
 pub fn osc7501_program_status(
     state: &str,
     kind: Option<&str>,
@@ -410,20 +571,30 @@ pub fn osc7501_program_status(
     app: &str,
     msg: Option<&str>,
 ) -> String {
-    let st = sanitize_osc_param(state);
+    let clean_field = |s: &str, cap: usize| -> String {
+        sanitize_osc_param(s)
+            .chars()
+            .filter(|&c| c != ':' && c != '=' && c != ';')
+            .take(cap)
+            .collect()
+    };
+    let st = clean_field(state, 16);
     let mut parts = vec![format!("state={st}")];
     if let Some(k) = kind {
-        parts.push(format!("kind={}", sanitize_osc_param(k)));
+        let ck = clean_field(k, 16);
+        if !ck.is_empty() {
+            parts.push(format!("kind={ck}"));
+        }
     }
     if let Some(p) = progress {
         parts.push(format!("progress={}", p.min(100)));
     }
-    let clean_app = sanitize_osc_param(app);
+    let clean_app = clean_field(app, 32);
     if !clean_app.is_empty() {
         parts.push(format!("app={clean_app}"));
     }
     if let Some(m) = msg {
-        let clean_msg = sanitize_osc_param(m);
+        let clean_msg: String = sanitize_osc_param(m).chars().take(160).collect();
         if !clean_msg.is_empty() {
             parts.push(format!("msg={}", encode_base64(clean_msg.as_bytes())));
         }

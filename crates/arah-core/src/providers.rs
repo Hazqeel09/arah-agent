@@ -74,7 +74,7 @@ impl TokenUsage {
     }
 }
 
-/// Real-time streaming delta event emitted during `complete_streaming`.
+/// Real-time streaming delta & tool lifecycle events emitted during `complete_streaming` and `AgentLoop`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
@@ -83,6 +83,19 @@ pub enum StreamEvent {
         index: usize,
         name: Option<String>,
         args_delta: String,
+    },
+    TurnStart {
+        turn: usize,
+    },
+    ToolStart {
+        name: String,
+    },
+    ToolEnd {
+        name: String,
+        ok: bool,
+        blocked_by: Option<String>,
+        elapsed_ms: u64,
+        summary: String,
     },
 }
 

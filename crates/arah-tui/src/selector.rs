@@ -1,5 +1,5 @@
-//! Interactive in-place terminal selector (arrow keys + live fuzzy search + badges + preview)
-//! and masked secret / text prompt widgets for `/login`, `/model`, `/theme`, `/profile`.
+//! Interactive in-place terminal selector (arrow keys + PageUp/PageDown + live fuzzy search +
+//! horizontal tail scroll + badges + live preview + resize awareness) and masked secret / text prompts.
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -9,14 +9,14 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crate::autocomplete::fuzzy_score;
 use crate::editor::sanitize_paste_text;
 use crate::terminal::{DockFrame, InlineDock, terminal_size_clamped};
-use crate::theme::{ResolvedTheme, display_width, truncate_to_width};
+use crate::theme::{ResolvedTheme, display_width, scroll_tail_to_width, truncate_to_width};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectItem {
     pub id: String,
     pub label: String,
-    pub badge: String, // e.g. "OAuth PKCE" | "Browser + Key" | "✓ ready" | "Local"
-    pub description: String, // secondary detail
+    pub badge: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +108,22 @@ impl SelectorState {
         self.ensure_visible();
     }
 
+    pub fn page_up(&mut self) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        self.selected = self.selected.saturating_sub(self.max_visible);
+        self.ensure_visible();
+    }
+
+    pub fn page_down(&mut self) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + self.max_visible).min(self.filtered_indices.len() - 1);
+        self.ensure_visible();
+    }
+
     fn ensure_visible(&mut self) {
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
@@ -122,15 +138,15 @@ impl SelectorState {
             .and_then(|&idx| self.items.get(idx))
     }
 
+    /// Width-safe selector rendering (zero overflow even on 20-col terminals!).
     pub fn render_frame(&self, width: usize, theme: &ResolvedTheme) -> DockFrame {
-        let w = width.max(24);
+        let w = width.max(16);
         let inner_w = w.saturating_sub(2);
         let mut lines = Vec::new();
 
-        // Top hairline with title
         let title_str = format!(
             " {} ",
-            truncate_to_width(&self.title, inner_w.saturating_sub(4))
+            truncate_to_width(&self.title, inner_w.saturating_sub(2))
         );
         let fill_w = inner_w.saturating_sub(display_width(&title_str));
         lines.push(format!(
@@ -144,7 +160,7 @@ impl SelectorState {
             theme.paint(&theme.border_sgr, "╮")
         ));
 
-        if !self.subtitle.is_empty() {
+        if !self.subtitle.is_empty() && inner_w >= 16 {
             let sub = truncate_to_width(&self.subtitle, inner_w.saturating_sub(2));
             let pad = inner_w.saturating_sub(2 + display_width(&sub));
             lines.push(format!(
@@ -160,11 +176,12 @@ impl SelectorState {
         if self.searchable {
             let search_prefix = " Filter: ";
             let prompt_w = display_width(search_prefix);
-            let avail = inner_w.saturating_sub(prompt_w + 1);
+            let avail = inner_w.saturating_sub(prompt_w + 1).max(1);
+            // Horizontal left-scroll (`scroll_tail_to_width`) keeps active typing visible!
             let shown = if self.filter.is_empty() {
                 truncate_to_width("type to filter...", avail)
             } else {
-                truncate_to_width(&self.filter, avail)
+                scroll_tail_to_width(&self.filter, avail)
             };
             let pad = inner_w.saturating_sub(prompt_w + display_width(&shown));
             let row_idx = lines.len();
@@ -206,24 +223,42 @@ impl SelectorState {
         } else {
             let visible = self.filtered_indices.len().min(self.max_visible);
             let end = (self.scroll_offset + visible).min(self.filtered_indices.len());
+            let show_badges = inner_w >= 36;
+            let max_badge = if show_badges {
+                self.filtered_indices[self.scroll_offset..end]
+                    .iter()
+                    .map(|&i| {
+                        if self.items[i].badge.is_empty() {
+                            0
+                        } else {
+                            display_width(&self.items[i].badge) + 2
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .min((inner_w / 3).min(20))
+            } else {
+                0
+            };
+
+            let label_cap = inner_w
+                .saturating_sub(3 + if max_badge > 0 { 1 + max_badge } else { 0 })
+                .max(4);
             let max_label = self.filtered_indices[self.scroll_offset..end]
                 .iter()
                 .map(|&i| display_width(&self.items[i].label))
                 .max()
-                .unwrap_or(10)
-                .clamp(10, (inner_w / 3).max(12));
-            let max_badge = self.filtered_indices[self.scroll_offset..end]
-                .iter()
-                .map(|&i| {
-                    if self.items[i].badge.is_empty() {
-                        0
-                    } else {
-                        display_width(&self.items[i].badge) + 2
-                    }
-                })
-                .max()
-                .unwrap_or(0)
-                .min(18);
+                .unwrap_or(8)
+                .min((inner_w / 2).max(12))
+                .min(label_cap);
+
+            let scrollable = self.filtered_indices.len() > visible;
+            let thumb_pos = if scrollable && visible > 0 {
+                let max_off = self.filtered_indices.len().saturating_sub(visible).max(1);
+                (self.scroll_offset * (visible.saturating_sub(1))) / max_off
+            } else {
+                0
+            };
 
             for (off, &item_idx) in self.filtered_indices[self.scroll_offset..end]
                 .iter()
@@ -236,13 +271,13 @@ impl SelectorState {
                 let lbl = truncate_to_width(&item.label, max_label);
                 let lbl_pad = max_label.saturating_sub(display_width(&lbl));
 
-                let badge_raw = if item.badge.is_empty() {
-                    String::new()
-                } else {
+                let badge_raw = if max_badge > 0 && !item.badge.is_empty() {
                     format!(
                         "[{}]",
                         truncate_to_width(&item.badge, max_badge.saturating_sub(2))
                     )
+                } else {
+                    String::new()
                 };
                 let badge_pad = max_badge.saturating_sub(display_width(&badge_raw));
 
@@ -273,7 +308,10 @@ impl SelectorState {
                     || item.badge.contains("ready")
                 {
                     &theme.ok_sgr
-                } else if item.badge.contains("Local") || item.badge.contains("Device") {
+                } else if item.badge.contains("Local")
+                    || item.badge.contains("Device")
+                    || item.badge.contains("PKCE")
+                {
                     &theme.accent_sgr
                 } else {
                     &theme.muted_sgr
@@ -315,11 +353,17 @@ impl SelectorState {
                 }
                 row.push_str(&format!("{bg}{}{}", " ".repeat(right_pad), theme.reset_sgr));
 
+                let right_border = if scrollable && off == thumb_pos {
+                    theme.paint(&theme.accent_sgr, "█")
+                } else {
+                    theme.paint(&theme.border_sgr, "│")
+                };
+
                 lines.push(format!(
                     "{}{}{}",
                     theme.paint(&theme.border_sgr, "│"),
                     row,
-                    theme.paint(&theme.border_sgr, "│")
+                    right_border
                 ));
             }
         }
@@ -347,8 +391,8 @@ impl SelectorState {
     }
 }
 
-/// Runs an interactive raw-mode inline selector inside `dock`, optionally firing
-/// `on_preview` whenever the highlighted item changes (e.g. live theme switching!).
+/// Runs an interactive raw-mode inline selector inside `dock`, firing `on_preview`
+/// on arrow navigation, typing, backspace, clear, AND paste!
 pub fn run_inline_selector<W, F>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -361,7 +405,8 @@ where
     F: FnMut(&SelectItem, &mut ResolvedTheme),
 {
     loop {
-        let (w, _) = terminal_size_clamped();
+        let (w, rows) = terminal_size_clamped();
+        state.max_visible = rows.saturating_sub(6).clamp(3, 12);
         let frame = state.render_frame(w, theme);
         dock.paint(writer, &frame)?;
 
@@ -400,6 +445,24 @@ where
                             cb(item, theme);
                         }
                     }
+                    (KeyCode::PageUp, _) => {
+                        state.page_up();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::PageDown, _) => {
+                        state.page_down();
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
+                    (KeyCode::Char('u'), KeyModifiers::CONTROL) if state.searchable => {
+                        state.set_filter("");
+                        if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                            cb(item, theme);
+                        }
+                    }
                     (KeyCode::Backspace, _) if state.searchable => {
                         let mut q = state.filter.clone();
                         q.pop();
@@ -424,19 +487,29 @@ where
                 }
             }
             Event::Paste(p) if state.searchable => {
-                let clean = sanitize_paste_text(&p).replace('\n', " ");
+                let clean = sanitize_paste_text(&p)
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let mut q = state.filter.clone();
                 q.push_str(&clean);
                 state.set_filter(&q);
+                if let (Some(cb), Some(item)) = (on_preview.as_mut(), state.current()) {
+                    cb(item, theme);
+                }
             }
-            Event::Resize(_, _) => {}
+            Event::Resize(new_w, _) => {
+                dock.handle_resize(new_w as usize);
+            }
             _ => {}
         }
     }
 }
 
-/// Interactive masked secret input box (`••••••••`) supporting bracketed paste,
-/// `Ctrl+R` toggle last-4 preview, and `Esc` cancel.
+/// Interactive masked secret input box (`••••••••`) supporting bracketed paste (ignoring
+/// leading blank clipboard lines), `Ctrl+R` reveal last-4, empty-Enter feedback, and `Esc` cancel.
 pub fn run_secret_prompt<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -447,12 +520,13 @@ pub fn run_secret_prompt<W: Write>(
 ) -> io::Result<Option<String>> {
     let mut value = String::new();
     let mut reveal_tail = false;
+    let mut err_note: Option<&'static str> = None;
 
     loop {
         let (w, _) = terminal_size_clamped();
-        let inner_w = w.saturating_sub(2).max(20);
+        let inner_w = w.saturating_sub(2).max(14);
         let mut lines = Vec::new();
-        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(4)));
+        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(2)));
         let fill = inner_w.saturating_sub(display_width(&t));
         lines.push(format!(
             "{}{}{}{}",
@@ -461,26 +535,32 @@ pub fn run_secret_prompt<W: Write>(
             theme.paint(&theme.border_sgr, &"─".repeat(fill)),
             theme.paint(&theme.border_sgr, "╮")
         ));
-        if !hint.is_empty() {
-            let h = truncate_to_width(hint, inner_w.saturating_sub(2));
+        let sub_text = err_note.unwrap_or(hint);
+        if !sub_text.is_empty() {
+            let h = truncate_to_width(sub_text, inner_w.saturating_sub(2));
             let hpad = inner_w.saturating_sub(2 + display_width(&h));
+            let hsgr = if err_note.is_some() {
+                &theme.warn_sgr
+            } else {
+                &theme.muted_sgr
+            };
             lines.push(format!(
                 "{} {}{} {}",
                 theme.paint(&theme.border_sgr, "│"),
-                theme.paint(&theme.muted_sgr, &h),
+                theme.paint(hsgr, &h),
                 " ".repeat(hpad),
                 theme.paint(&theme.border_sgr, "│")
             ));
         }
         let prefix = " Key: ";
         let prefix_w = display_width(prefix);
-        let max_disp = inner_w.saturating_sub(prefix_w + 1);
+        let max_disp = inner_w.saturating_sub(prefix_w + 1).max(1);
         let masked = mask_secret_preview(&value, reveal_tail, max_disp);
         let row_idx = lines.len();
         let shown = if value.is_empty() {
             truncate_to_width("paste or type secret key...", max_disp)
         } else {
-            masked.clone()
+            masked
         };
         let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
         let sgr = if value.is_empty() {
@@ -496,7 +576,7 @@ pub fn run_secret_prompt<W: Write>(
             " ".repeat(pad),
             theme.paint(&theme.border_sgr, "│")
         ));
-        let footer = " Enter save · Ctrl+R reveal tail · Esc cancel ";
+        let footer = " Enter verify & save · Ctrl+R reveal tail · Esc cancel ";
         let fh = truncate_to_width(footer, inner_w.saturating_sub(2));
         let ffill = inner_w.saturating_sub(display_width(&fh));
         lines.push(format!(
@@ -535,6 +615,8 @@ pub fn run_secret_prompt<W: Write>(
                     (KeyCode::Enter, _) => {
                         let trimmed = value.trim().to_string();
                         if trimmed.is_empty() && !allow_empty {
+                            err_note =
+                                Some("Please paste or type an API key (or press Esc to cancel).");
                             continue;
                         }
                         dock.clear(writer)?;
@@ -545,14 +627,17 @@ pub fn run_secret_prompt<W: Write>(
                     }
                     (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
                         value.clear();
+                        err_note = None;
                     }
                     (KeyCode::Backspace, _) => {
                         value.pop();
+                        err_note = None;
                     }
                     (KeyCode::Char(c), m)
                         if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
                     {
                         value.push(c);
+                        err_note = None;
                     }
                     _ => {}
                 }
@@ -560,19 +645,22 @@ pub fn run_secret_prompt<W: Write>(
             Event::Paste(p) => {
                 let clean = sanitize_paste_text(&p)
                     .lines()
-                    .next()
+                    .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
                     .trim()
                     .to_string();
                 value.push_str(&clean);
+                err_note = None;
             }
-            Event::Resize(_, _) => {}
+            Event::Resize(new_w, _) => {
+                dock.handle_resize(new_w as usize);
+            }
             _ => {}
         }
     }
 }
 
-/// Interactive single-line text input box with default prefill & `Esc` cancel.
+/// Interactive single-line text input box with horizontal left-scroll, default prefill & `Esc` cancel.
 pub fn run_text_prompt<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
@@ -584,9 +672,9 @@ pub fn run_text_prompt<W: Write>(
     let mut value = initial.to_string();
     loop {
         let (w, _) = terminal_size_clamped();
-        let inner_w = w.saturating_sub(2).max(20);
+        let inner_w = w.saturating_sub(2).max(14);
         let mut lines = Vec::new();
-        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(4)));
+        let t = format!(" {} ", truncate_to_width(title, inner_w.saturating_sub(2)));
         let fill = inner_w.saturating_sub(display_width(&t));
         lines.push(format!(
             "{}{}{}{}",
@@ -608,8 +696,8 @@ pub fn run_text_prompt<W: Write>(
         }
         let prefix = " > ";
         let prefix_w = display_width(prefix);
-        let max_disp = inner_w.saturating_sub(prefix_w + 1);
-        let shown = truncate_to_width(&value, max_disp);
+        let max_disp = inner_w.saturating_sub(prefix_w + 1).max(1);
+        let shown = scroll_tail_to_width(&value, max_disp);
         let pad = inner_w.saturating_sub(prefix_w + display_width(&shown));
         let row_idx = lines.len();
         lines.push(format!(
@@ -670,13 +758,15 @@ pub fn run_text_prompt<W: Write>(
             Event::Paste(p) => {
                 let clean = sanitize_paste_text(&p)
                     .lines()
-                    .next()
+                    .find(|l| !l.trim().is_empty())
                     .unwrap_or("")
                     .trim()
                     .to_string();
                 value.push_str(&clean);
             }
-            Event::Resize(_, _) => {}
+            Event::Resize(new_w, _) => {
+                dock.handle_resize(new_w as usize);
+            }
             _ => {}
         }
     }

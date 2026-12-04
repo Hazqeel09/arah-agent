@@ -1,8 +1,12 @@
 //! Interactive terminal agent session (`arah-agent` / `arah-agent chat`) with:
 //! - Full raw-mode inline-viewport TUI (`run_interactive_tui`) when attached to a TTY:
-//!   live `/` slash-command & argument autocomplete, `@file` fuzzy completion, multiline composer,
-//!   interactive arrow-key `/login`, `/model`, `/theme` (live preview!), `/profile`, streaming Markdown,
-//!   tool-execution cards, unified diff view, `Esc`/`Ctrl+C` mid-stream cancellation, and RAII terminal restore.
+//!   - Live `/` slash-command & argument autocomplete (token-range replacement, ghost hints, PageUp/Down)
+//!   - Real `@file` workspace mention attachment (reads & injects workspace file contents safely!)
+//!   - Live progressive streaming commit + live tool execution cards with real millisecond timings
+//!   - Cooperative `AbortSignal` cancellation (`Esc`/`Ctrl+C`) that never leaves dangling `tool_calls`
+//!   - Interactive selectors for `/login`, `/login logout`, `/model`, `/theme` (live preview),
+//!     `/profile`, `/sessions` (hot-swap!), `/branch`, `/tools`, and `/proof`
+//!   - Legacy unbracketed burst-paste coalescing + `Event::Resize` reflow tracking + RAII restore
 //! - Clean deterministic line-buffered fallback (`run_interactive_chat` / `run_login_wizard`) for
 //!   piped non-TTY stdin/stdout and automated tests.
 
@@ -17,6 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use arah_config::{LoadOptions, ProviderConfig, load_config, normalize_profile_name};
 use arah_core::{
@@ -28,20 +33,20 @@ use arah_tape::ProofCarryingBundle;
 use arah_tui::{
     AutocompletePopup, BRAILLE_SPINNER, CompletionTrigger, ComposerState, DockFrame, InlineDock,
     NonBlockingRenderer, ResolvedTheme, SelectItem, SelectorState, TerminalGuard,
-    build_composer_dock_frame, builtin_slash_commands, normalize_crlf, osc7_cwd, osc8_hyperlink,
-    osc9_4_progress, osc7501_program_status, render_markdown, render_tool_card,
-    render_unified_diff, render_user_message, render_welcome_header, run_inline_selector,
-    terminal_size_clamped, truncate_to_width,
+    build_composer_dock_frame_bounded, builtin_slash_commands, ghost_arg_hint, normalize_crlf,
+    osc7_cwd, osc8_hyperlink, osc9_4_progress, osc7501_program_status, render_markdown,
+    render_tool_card, render_unified_diff, render_user_message, render_welcome_header,
+    run_inline_selector, terminal_size_clamped, truncate_to_width,
 };
 
 use crate::app::ArahAgentApp;
 use crate::auth::{
     credentials_path as auth_credentials_path, find_preset, persist_provider_config,
-    provider_auth_status_list, remove_credential, run_interactive_login,
-    run_interactive_model_picker, save_credential, update_user_config_toml,
+    provider_auth_status_list, provider_is_ready, remove_credential, run_interactive_login,
+    run_interactive_login_for, run_interactive_logout, run_interactive_model_picker,
+    save_credential, update_user_config_toml,
 };
 
-/// Loads saved API keys from `~/.config/arah-agent/credentials.env` (if present).
 pub fn load_saved_credentials() -> BTreeMap<String, String> {
     load_saved_credentials_map()
 }
@@ -75,7 +80,7 @@ fn persist_user_theme(theme_name: &str) -> Result<PathBuf> {
 }
 
 /// Collects relative workspace file paths for `@file` autocomplete (non-following `lstat`,
-/// skipping heavy/hidden build directories, capped cleanly at 1200 files).
+/// skipping build/cache directories, capped cleanly at `limit` files).
 pub fn scan_workspace_files_for_completion(root: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -108,6 +113,9 @@ pub fn scan_workspace_files_for_completion(root: &Path, limit: usize) -> Vec<Str
                     | "venv"
                     | "__pycache__"
                     | ".arah-agent"
+                    | "dist"
+                    | "build"
+                    | ".next"
             ) {
                 continue;
             }
@@ -124,6 +132,85 @@ pub fn scan_workspace_files_for_completion(root: &Path, limit: usize) -> Vec<Str
     out
 }
 
+/// Safely extracts `@relative/path` mentions from a prompt, verifies canonical containment
+/// inside `workspace`, skips binary files & traversal attempts, and injects bounded
+/// `<attached_file path="...">` context blocks (modeled on `oh-my-pi` & `prime-agent`).
+/// Returns `(augmented_prompt, attached_summaries)`.
+pub fn expand_at_file_mentions(workspace: &Path, prompt: &str) -> (String, Vec<(String, usize)>) {
+    const MAX_PER_FILE_BYTES: usize = 24 * 1024;
+    const MAX_TOTAL_BYTES: usize = 64 * 1024;
+
+    let Ok(canon_ws) = fs::canonicalize(workspace) else {
+        return (prompt.to_string(), Vec::new());
+    };
+    let mut seen = Vec::<String>::new();
+    let mut blocks = Vec::<String>::new();
+    let mut attached = Vec::<(String, usize)>::new();
+    let mut total_bytes = 0usize;
+
+    for raw_tok in prompt.split_whitespace() {
+        let trimmed =
+            raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        let Some(rel) = trimmed.strip_prefix('@') else {
+            continue;
+        };
+        let rel = rel.trim_end_matches(['.', ':', '?', '!']);
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || seen.contains(&rel.to_string())
+        {
+            continue;
+        }
+        let candidate = workspace.join(rel);
+        let Ok(canon) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_ws) || !canon.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&canon) else {
+            continue;
+        };
+        // Skip binary files (NUL byte in first 4 KiB)
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let line_count = text.lines().count();
+        let snippet = if text.len() > MAX_PER_FILE_BYTES {
+            let head_end = text.floor_char_boundary(MAX_PER_FILE_BYTES / 2);
+            let tail_start =
+                text.ceil_char_boundary(text.len().saturating_sub(MAX_PER_FILE_BYTES / 3));
+            format!(
+                "{}\n... [truncated {} bytes] ...\n{}",
+                &text[..head_end],
+                tail_start.saturating_sub(head_end),
+                &text[tail_start..]
+            )
+        } else {
+            text
+        };
+        if total_bytes + snippet.len() > MAX_TOTAL_BYTES {
+            continue;
+        }
+        total_bytes += snippet.len();
+        seen.push(rel.to_string());
+        attached.push((rel.to_string(), line_count));
+        blocks.push(format!(
+            "<attached_file path=\"{rel}\">\n{snippet}\n</attached_file>"
+        ));
+    }
+
+    if blocks.is_empty() {
+        (prompt.to_string(), attached)
+    } else {
+        (format!("{prompt}\n\n{}", blocks.join("\n\n")), attached)
+    }
+}
+
 /// Standalone interactive TTY `/login` (`arah-agent login` when attached to a terminal).
 pub async fn run_standalone_login_tui(current: &ProviderConfig, theme_name: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
@@ -137,18 +224,17 @@ pub async fn run_standalone_login_tui(current: &ProviderConfig, theme_name: &str
 
 /// Full raw-mode inline-viewport interactive TUI session (`arah-agent` / `arah-agent chat`).
 pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
+    let kitty_on = guard.kitty_enabled();
     let mut stdout = io::stdout();
     let mut dock = InlineDock::new();
     let mut theme = ResolvedTheme::resolve_detected(&app.config.tui.theme);
-    let mut active_provider_cfg = app.config.provider.clone();
     let mut active_goal: Option<String> = None;
     let mut active_daemon: Option<RunningDaemon> = None;
     let mut last_tokens_label = String::new();
     let mut toast: Option<(String, Instant)> = None;
     let mut last_ctrl_c: Option<Instant> = None;
 
-    // Emit Ghostty OSC 7 CWD & OSC 7501 idle status cleanly
     let _ = write!(
         stdout,
         "{}{}",
@@ -172,19 +258,16 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     let vfs_schemes = app.services.vfs.list_schemes();
     let guard_ids = app.services.pipeline.guard_ids();
     let slash_commands = builtin_slash_commands();
-    let workspace_files = scan_workspace_files_for_completion(&app.workspace, 1200);
-
-    let is_unconfigured = |cfg: &ProviderConfig| -> bool {
-        cfg.name == "mock" || (cfg.name != "anthropic" && cfg.api_base.trim().is_empty())
-    };
+    let mut workspace_files = scan_workspace_files_for_completion(&app.workspace, 1200);
+    let mut last_file_scan = Instant::now();
 
     let (init_w, _) = terminal_size_clamped();
-    let provider_ready = !is_unconfigured(&active_provider_cfg);
-    let provider_label = if provider_ready {
-        format!(
-            "{} · {}",
-            active_provider_cfg.name, active_provider_cfg.model
-        )
+    let init_prov = app.current_provider();
+    let prov_ready = provider_is_ready(&init_prov);
+    let provider_label = if prov_ready {
+        format!("{} · {}", init_prov.name, init_prov.model)
+    } else if init_prov.name != "mock" {
+        format!("{} · missing key (run /login)", init_prov.name)
     } else {
         "not connected (type /login)".to_string()
     };
@@ -197,7 +280,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         tool_specs.len(),
         guard_ids.len(),
         &provider_label,
-        provider_ready,
+        prov_ready,
         init_w,
     );
     dock.commit_above(&mut stdout, &header)?;
@@ -216,6 +299,11 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
 
     let mut composer = ComposerState::new();
     let mut popup = AutocompletePopup::new(8);
+    let newline_hint = if kitty_on {
+        "Shift+Enter newline"
+    } else {
+        "Alt+Enter / Ctrl+J newline"
+    };
 
     loop {
         if let Some((_, exp)) = &toast
@@ -224,19 +312,26 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             toast = None;
         }
 
-        let (width, _) = terminal_size_clamped();
+        let active_provider_cfg = app.current_provider();
+        let (width, term_rows) = terminal_size_clamped();
         let text_w = width.saturating_sub(4).max(1);
         let wrapped = composer.wrapped_lines(text_w);
         let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
+        popup.max_visible = term_rows.saturating_sub(9).clamp(3, 10);
         let popup_lines = popup.render_lines(width, &theme);
-
-        let prov_short = if is_unconfigured(&active_provider_cfg) {
-            "unconfigured · /login".to_string()
+        let ghost = if !popup.is_open() {
+            ghost_arg_hint(composer.text(), &slash_commands)
         } else {
+            None
+        };
+
+        let prov_short = if provider_is_ready(&active_provider_cfg) {
             format!(
                 "{} / {}",
                 active_provider_cfg.name, active_provider_cfg.model
             )
+        } else {
+            "unconfigured · /login".to_string()
         };
         let tape_drops = app
             .services
@@ -259,22 +354,24 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         let footer_right = if !last_tokens_label.is_empty() {
             format!("{last_tokens_label} · / commands")
         } else {
-            "/ commands · @ files · Shift+Enter newline".to_string()
+            format!("/ commands · @ files · {newline_hint}")
         };
-        let placeholder = if is_unconfigured(&active_provider_cfg) {
+        let placeholder = if !provider_is_ready(&active_provider_cfg) {
             "Type /login to connect a provider, or / to browse commands..."
         } else {
-            "Ask anything, type / for commands, or @ for workspace files..."
+            "Ask anything, type / for commands, or @ to attach workspace files..."
         };
 
-        let frame = build_composer_dock_frame(
+        let frame = build_composer_dock_frame_bounded(
             width,
+            term_rows,
             &theme,
             &wrapped,
             cv_row,
             cv_col,
             composer.is_empty(),
             placeholder,
+            ghost.as_deref(),
             &popup_lines,
             toast.as_ref().map(|(s, _)| s.as_str()),
             &footer_left,
@@ -285,117 +382,137 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         if !event::poll(Duration::from_millis(120))? {
             continue;
         }
-        let ev = event::read()?;
+        let first_ev = event::read()?;
+        // Coalesce legacy unbracketed multiline paste bursts (multiple instant key events queued)
+        let mut batch = vec![first_ev];
+        while batch.len() < 256 && event::poll(Duration::ZERO)? {
+            batch.push(event::read()?);
+        }
+
         let mut submitted_line: Option<String> = None;
 
-        match ev {
-            Event::Key(k) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
-                match (k.code, k.modifiers) {
-                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                        if popup.is_open() {
-                            popup.dismiss(composer.text());
-                        } else if !composer.is_empty() {
-                            composer.clear();
-                            popup.close();
-                            toast = Some((
-                                "Cleared draft · press Ctrl+C again to exit".into(),
-                                Instant::now() + Duration::from_secs(2),
-                            ));
-                            last_ctrl_c = Some(Instant::now());
-                        } else if last_ctrl_c.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                        {
-                            dock.clear(&mut stdout)?;
-                            break;
-                        } else {
-                            last_ctrl_c = Some(Instant::now());
-                            toast = Some((
-                                "Press Ctrl+C again within 2s to exit (or type /quit)".into(),
-                                Instant::now() + Duration::from_secs(2),
-                            ));
-                        }
+        // Detect unbracketed burst paste: >= 4 rapid char/enter keys with an embedded Enter
+        let is_burst_paste = batch.len() >= 4
+            && batch.iter().all(|e| {
+                matches!(
+                    e,
+                    Event::Key(k)
+                        if (k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat)
+                            && (matches!(k.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab))
+                            && !k.modifiers.contains(KeyModifiers::CONTROL)
+                            && !k.modifiers.contains(KeyModifiers::ALT)
+                )
+            })
+            && batch
+                .iter()
+                .any(|e| matches!(e, Event::Key(k) if k.code == KeyCode::Enter));
+
+        if is_burst_paste {
+            let mut pasted = String::new();
+            for e in batch {
+                if let Event::Key(k) = e {
+                    match k.code {
+                        KeyCode::Char(c) => pasted.push(c),
+                        KeyCode::Enter => pasted.push('\n'),
+                        KeyCode::Tab => pasted.push_str("    "),
+                        _ => {}
                     }
-                    (KeyCode::Char('d'), KeyModifiers::CONTROL) if composer.is_empty() => {
-                        dock.clear(&mut stdout)?;
-                        break;
-                    }
-                    (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
-                        dock.clear(&mut stdout)?;
-                        let _ = write!(stdout, "\x1b[2J\x1b[H");
-                        let _ = stdout.flush();
-                    }
-                    (KeyCode::Esc, _) => {
-                        if popup.is_open() {
-                            popup.dismiss(composer.text());
-                        }
-                    }
-                    (KeyCode::Up, KeyModifiers::NONE) => {
-                        if popup.is_open() {
-                            popup.move_up();
-                        } else {
-                            composer.move_up_or_history();
-                        }
-                    }
-                    (KeyCode::Down, KeyModifiers::NONE) => {
-                        if popup.is_open() {
-                            popup.move_down();
-                        } else {
-                            composer.move_down_or_history();
-                        }
-                    }
-                    (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                        if popup.is_open() {
-                            popup.move_up();
-                        } else {
-                            composer.history_prev();
-                        }
-                    }
-                    (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-                        if popup.is_open() {
-                            popup.move_down();
-                        } else {
-                            composer.history_next();
-                        }
-                    }
-                    (KeyCode::Tab, _) => {
-                        if popup.is_open()
-                            && let Some(cand) = popup.selected_item().cloned()
-                        {
-                            apply_completion(&mut composer, &popup.trigger, &cand.insert_text);
-                            popup.update(
-                                composer.text(),
-                                composer.cursor_char(),
-                                &slash_commands,
-                                &tool_tuples,
-                                &vfs_schemes,
-                                &workspace_files,
-                            );
-                        }
-                    }
-                    // Multiline newline bindings (Shift+Enter via Kitty, Alt+Enter, Ctrl+J)
-                    (KeyCode::Enter, m)
-                        if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
-                    {
-                        popup.close();
-                        composer.insert_newline();
-                    }
-                    (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
-                        popup.close();
-                        composer.insert_newline();
-                    }
-                    (KeyCode::Enter, KeyModifiers::NONE) => {
-                        if popup.is_open()
-                            && let Some(cand) = popup.selected_item().cloned()
-                        {
-                            let is_slash_trigger = matches!(
-                                popup.trigger,
-                                Some(CompletionTrigger::SlashCommand { .. })
-                                    | Some(CompletionTrigger::SlashArg { .. })
-                            );
-                            apply_completion(&mut composer, &popup.trigger, &cand.insert_text);
-                            if is_slash_trigger && cand.execute_immediately {
+                }
+            }
+            composer.handle_paste(&pasted);
+            popup.update(
+                composer.text(),
+                composer.cursor_char(),
+                &slash_commands,
+                &tool_tuples,
+                &vfs_schemes,
+                &workspace_files,
+            );
+            continue;
+        }
+
+        let mut should_exit = false;
+        for ev in batch {
+            match ev {
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
+                {
+                    match (k.code, k.modifiers) {
+                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                            if popup.is_open() {
+                                popup.dismiss(composer.text());
+                            } else if !composer.is_empty() {
+                                composer.clear();
                                 popup.close();
-                                submitted_line = Some(composer.submit());
+                                toast = Some((
+                                    "Cleared draft · press Ctrl+C again to exit".into(),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                                last_ctrl_c = Some(Instant::now());
+                            } else if last_ctrl_c
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                            {
+                                dock.clear(&mut stdout)?;
+                                should_exit = true;
+                                break;
                             } else {
+                                last_ctrl_c = Some(Instant::now());
+                                toast = Some((
+                                    "Press Ctrl+C again within 2s to exit (or type /quit)".into(),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                        }
+                        (KeyCode::Char('d'), KeyModifiers::CONTROL) if composer.is_empty() => {
+                            dock.clear(&mut stdout)?;
+                            should_exit = true;
+                            break;
+                        }
+                        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                            dock.clear(&mut stdout)?;
+                            let _ = write!(stdout, "\x1b[2J\x1b[H");
+                            let _ = stdout.flush();
+                        }
+                        (KeyCode::Esc, _) => {
+                            if popup.is_open() {
+                                popup.dismiss(composer.text());
+                            }
+                        }
+                        (KeyCode::PageUp, _) if popup.is_open() => popup.page_up(),
+                        (KeyCode::PageDown, _) if popup.is_open() => popup.page_down(),
+                        (KeyCode::Up, KeyModifiers::NONE) => {
+                            if popup.is_open() {
+                                popup.move_up();
+                            } else {
+                                composer.move_up_or_history();
+                            }
+                        }
+                        (KeyCode::Down, KeyModifiers::NONE) => {
+                            if popup.is_open() {
+                                popup.move_down();
+                            } else {
+                                composer.move_down_or_history();
+                            }
+                        }
+                        (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                            if popup.is_open() {
+                                popup.move_up();
+                            } else {
+                                composer.history_prev();
+                            }
+                        }
+                        (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                            if popup.is_open() {
+                                popup.move_down();
+                            } else {
+                                composer.history_next();
+                            }
+                        }
+                        (KeyCode::Tab, _) => {
+                            if popup.is_open()
+                                && let Some(cand) = popup.selected_item().cloned()
+                            {
+                                apply_completion(&mut composer, &popup.trigger, &cand.insert_text);
                                 popup.update(
                                     composer.text(),
                                     composer.cursor_char(),
@@ -405,127 +522,198 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     &workspace_files,
                                 );
                             }
-                        } else if composer.text().ends_with('\\') {
-                            composer.backspace();
-                            composer.insert_newline();
-                        } else if !composer.text().trim().is_empty() {
-                            popup.close();
-                            submitted_line = Some(composer.submit());
                         }
+                        (KeyCode::Enter, m)
+                            if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) =>
+                        {
+                            popup.close();
+                            composer.insert_newline();
+                        }
+                        (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                            popup.close();
+                            composer.insert_newline();
+                        }
+                        (KeyCode::Enter, KeyModifiers::NONE) => {
+                            if popup.is_open()
+                                && let Some(cand) = popup.selected_item().cloned()
+                            {
+                                // If the exact selected tool/command is already typed, run it in 1 Enter!
+                                if popup.exact_query_matches_selected() {
+                                    popup.close();
+                                    submitted_line = Some(composer.submit());
+                                } else {
+                                    let is_slash_trigger = matches!(
+                                        popup.trigger,
+                                        Some(CompletionTrigger::SlashCommand { .. })
+                                            | Some(CompletionTrigger::SlashArg { .. })
+                                    );
+                                    apply_completion(
+                                        &mut composer,
+                                        &popup.trigger,
+                                        &cand.insert_text,
+                                    );
+                                    if is_slash_trigger && cand.execute_immediately {
+                                        popup.close();
+                                        submitted_line = Some(composer.submit());
+                                    } else {
+                                        popup.update(
+                                            composer.text(),
+                                            composer.cursor_char(),
+                                            &slash_commands,
+                                            &tool_tuples,
+                                            &vfs_schemes,
+                                            &workspace_files,
+                                        );
+                                    }
+                                }
+                            } else if composer.has_backslash_before_cursor() {
+                                composer.backspace();
+                                composer.insert_newline();
+                            } else if !composer.text().trim().is_empty() {
+                                popup.close();
+                                submitted_line = Some(composer.submit());
+                            }
+                        }
+                        (KeyCode::Backspace, KeyModifiers::ALT)
+                        | (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                            composer.delete_word_backward();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Backspace, _) => {
+                            composer.backspace();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Delete, _) => {
+                            composer.delete_forward();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Left, KeyModifiers::ALT)
+                        | (KeyCode::Left, KeyModifiers::CONTROL)
+                        | (KeyCode::Char('b'), KeyModifiers::ALT) => {
+                            composer.move_word_left();
+                        }
+                        (KeyCode::Right, KeyModifiers::ALT)
+                        | (KeyCode::Right, KeyModifiers::CONTROL)
+                        | (KeyCode::Char('f'), KeyModifiers::ALT) => {
+                            composer.move_word_right();
+                        }
+                        (KeyCode::Left, _) => {
+                            composer.move_left();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Right, _) => {
+                            composer.move_right();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                            if popup.is_open() && k.code == KeyCode::Home {
+                                popup.move_home();
+                            } else {
+                                composer.move_line_start();
+                            }
+                        }
+                        (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                            if popup.is_open() && k.code == KeyCode::End {
+                                popup.move_end();
+                            } else {
+                                composer.move_line_end();
+                            }
+                        }
+                        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                            composer.kill_to_line_start();
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
+                            composer.kill_to_line_end();
+                        }
+                        (KeyCode::Char(c), m)
+                            if !m.contains(KeyModifiers::CONTROL)
+                                && !m.contains(KeyModifiers::ALT) =>
+                        {
+                            last_ctrl_c = None;
+                            // Refresh workspace file index lazily if stale when user types `@`
+                            if c == '@' && last_file_scan.elapsed() > Duration::from_secs(10) {
+                                workspace_files =
+                                    scan_workspace_files_for_completion(&app.workspace, 1200);
+                                last_file_scan = Instant::now();
+                            }
+                            composer.insert_char(c);
+                            popup.update(
+                                composer.text(),
+                                composer.cursor_char(),
+                                &slash_commands,
+                                &tool_tuples,
+                                &vfs_schemes,
+                                &workspace_files,
+                            );
+                        }
+                        _ => {}
                     }
-                    (KeyCode::Backspace, _) => {
-                        composer.backspace();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Delete, _) => {
-                        composer.delete_forward();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Left, KeyModifiers::ALT)
-                    | (KeyCode::Char('b'), KeyModifiers::ALT) => {
-                        composer.move_word_left();
-                    }
-                    (KeyCode::Right, KeyModifiers::ALT)
-                    | (KeyCode::Char('f'), KeyModifiers::ALT) => {
-                        composer.move_word_right();
-                    }
-                    (KeyCode::Left, _) => {
-                        composer.move_left();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Right, _) => {
-                        composer.move_right();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
-                        composer.move_line_start();
-                    }
-                    (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-                        composer.move_line_end();
-                    }
-                    (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                        composer.delete_word_backward();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                        composer.kill_to_line_start();
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
-                        composer.kill_to_line_end();
-                    }
-                    (KeyCode::Char(c), m)
-                        if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
-                    {
-                        last_ctrl_c = None;
-                        composer.insert_char(c);
-                        popup.update(
-                            composer.text(),
-                            composer.cursor_char(),
-                            &slash_commands,
-                            &tool_tuples,
-                            &vfs_schemes,
-                            &workspace_files,
-                        );
-                    }
-                    _ => {}
                 }
+                Event::Paste(raw) => {
+                    composer.handle_paste(&raw);
+                    popup.update(
+                        composer.text(),
+                        composer.cursor_char(),
+                        &slash_commands,
+                        &tool_tuples,
+                        &vfs_schemes,
+                        &workspace_files,
+                    );
+                }
+                Event::Resize(new_w, _) => {
+                    dock.handle_resize(new_w as usize);
+                }
+                _ => {}
             }
-            Event::Paste(raw) => {
-                composer.handle_paste(&raw);
-                popup.update(
-                    composer.text(),
-                    composer.cursor_char(),
-                    &slash_commands,
-                    &tool_tuples,
-                    &vfs_schemes,
-                    &workspace_files,
-                );
+            if submitted_line.is_some() {
+                break;
             }
-            Event::Resize(_, _) => {}
-            _ => {}
+        }
+        if should_exit {
+            break;
         }
 
         let Some(raw_submitted) = submitted_line else {
@@ -536,7 +724,6 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
-        // Handle interactive slash commands
         if line == "/quit" || line == "/exit" {
             dock.clear(&mut stdout)?;
             break;
@@ -563,15 +750,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
             help.push_str(&format!(
                 "\n  {}\n",
-                theme.dim("Keys: / live command palette · @ workspace files · Tab complete · Shift+Enter newline · Esc cancel")
+                theme.dim(&format!(
+                    "Keys: / command palette · @ attach workspace files · Tab complete · {newline_hint} · Esc cancel"
+                ))
             ));
             dock.commit_above(&mut stdout, &help)?;
             continue;
         }
         if line == "/login" || line.starts_with("/login ") {
             let sub = line.strip_prefix("/login").unwrap_or("").trim();
+            let cur = app.current_provider();
             if sub == "status" {
-                let statuses = provider_auth_status_list(&active_provider_cfg.name);
+                let statuses = provider_auth_status_list(&cur.name);
                 let mut block = format!("\n  {}\n", theme.bold("Provider Authentication Status"));
                 for st in statuses {
                     let active_mark = if st.active {
@@ -579,6 +769,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     } else {
                         " ".into()
                     };
+                    let badge_padded = format!("{:<16}", format!("[{}]", st.auth_badge));
                     let state_str = match st.source.as_str() {
                         "env" => theme.ok(&format!("env ({})", st.fingerprint.unwrap_or_default())),
                         "saved" => {
@@ -588,14 +779,16 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         _ => theme.dim("not configured"),
                     };
                     block.push_str(&format!(
-                        "  {active_mark} {:<18} {:<16} {}\n",
+                        "  {active_mark} {:<18} {} {}\n",
                         st.display_name,
-                        theme.muted(&format!("[{}]", st.auth_badge)),
+                        theme.muted(&badge_padded),
                         state_str
                     ));
                 }
                 dock.commit_above(&mut stdout, &block)?;
-            } else if let Some(rest) = sub.strip_prefix("logout") {
+            } else if sub == "logout" {
+                let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
+            } else if let Some(rest) = sub.strip_prefix("logout ") {
                 let target = rest.trim();
                 if let Some(p) = find_preset(target) {
                     if !p.default_env_key.is_empty() && remove_credential(p.default_env_key)? {
@@ -618,27 +811,21 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         )?;
                     }
                 } else {
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {}",
-                            theme.muted(
-                                "Usage: /login logout <openrouter|deepseek|anthropic|openai|gemini>"
-                            )
-                        ),
-                    )?;
+                    let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
                 }
             } else {
-                match run_interactive_login(
+                let target_opt = if sub.is_empty() { None } else { Some(sub) };
+                match run_interactive_login_for(
                     &mut stdout,
                     &mut dock,
                     &mut theme,
-                    &active_provider_cfg,
+                    &cur,
+                    target_opt,
                 )
                 .await
                 {
                     Ok(Some(new_cfg)) => {
-                        active_provider_cfg = new_cfg;
+                        app.set_active_provider(new_cfg);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -653,27 +840,22 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         }
         if line == "/model" || line.starts_with("/model ") {
             let direct = line.strip_prefix("/model").unwrap_or("").trim();
+            let mut cur = app.current_provider();
             if !direct.is_empty() {
-                active_provider_cfg.model = direct.to_string();
-                let _ = persist_provider_config(&active_provider_cfg);
+                cur.model = direct.to_string();
+                let _ = persist_provider_config(&cur);
+                app.set_active_provider(cur.clone());
                 dock.commit_above(
                     &mut stdout,
                     &format!(
                         "  {} Active model switched to {}",
                         theme.ok("✓"),
-                        theme.accent(&active_provider_cfg.model)
+                        theme.accent(&cur.model)
                     ),
                 )?;
             } else {
-                match run_interactive_model_picker(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &active_provider_cfg,
-                )
-                .await
-                {
-                    Ok(Some(updated)) => active_provider_cfg = updated,
+                match run_interactive_model_picker(&mut stdout, &mut dock, &mut theme, &cur).await {
+                    Ok(Some(updated)) => app.set_active_provider(updated),
                     Ok(None) => {}
                     Err(e) => dock.commit_above(
                         &mut stdout,
@@ -931,10 +1113,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 theme.muted(&link.summary)
                             ));
                         }
-                        if !rep.violations.is_empty() {
-                            for v in &rep.violations {
-                                out.push_str(&format!("    {} {v}\n", theme.error("!")));
-                            }
+                        for v in &rep.violations {
+                            out.push_str(&format!("    {} {v}\n", theme.error("!")));
                         }
                         dock.commit_above(&mut stdout, &out)?;
                     }
@@ -956,23 +1136,67 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             dock.commit_above(&mut stdout, &serde_json::to_string_pretty(&summary)?)?;
             continue;
         }
+        // Interactive `/sessions` picker -> hot-switches active session in place!
         if line == "/sessions" {
+            let cur_id = app
+                .session
+                .read()
+                .map(|s| s.session_id().to_string())
+                .unwrap_or_default();
             match SessionStore::list_sessions(app.sessions_dir()) {
                 Ok(list) => {
-                    let mut out = format!(
-                        "\n  {} ({} total)\n",
-                        theme.bold("Workspace Sessions"),
-                        list.len()
-                    );
-                    for s in list.iter().take(20) {
-                        out.push_str(&format!(
-                            "  {} {:<36} {}\n",
-                            theme.accent("·"),
-                            s.session_id,
-                            theme.muted(&s.title)
-                        ));
+                    let mut items = vec![SelectItem {
+                        id: "__new__".into(),
+                        label: "+ Start new session".into(),
+                        badge: "New".into(),
+                        description: "Create a fresh JSONL session in this workspace".into(),
+                    }];
+                    for s in list {
+                        items.push(SelectItem {
+                            id: s.session_id.clone(),
+                            label: s.session_id.clone(),
+                            badge: if s.session_id == cur_id {
+                                "✓ active".into()
+                            } else {
+                                "JSONL".into()
+                            },
+                            description: s.title,
+                        });
                     }
-                    dock.commit_above(&mut stdout, &out)?;
+                    let mut sel = SelectorState::new(
+                        "Workspace Sessions",
+                        "Select a session to switch live (O(1) header scan)",
+                        items,
+                        true,
+                    );
+                    sel.select_by_id(&cur_id);
+                    if let Some(picked) = run_inline_selector(
+                        &mut stdout,
+                        &mut dock,
+                        &mut theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )? {
+                        let target = if picked.id == "__new__" {
+                            None
+                        } else {
+                            Some(picked.id.as_str())
+                        };
+                        match app.switch_session(target) {
+                            Ok(new_id) => dock.commit_above(
+                                &mut stdout,
+                                &format!(
+                                    "  {} Active session switched to {}",
+                                    theme.ok("✓"),
+                                    theme.accent(&new_id)
+                                ),
+                            )?,
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Session switch error: {e}", theme.error("✗")),
+                            )?,
+                        }
+                    }
                 }
                 Err(e) => dock.commit_above(
                     &mut stdout,
@@ -981,33 +1205,73 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
             continue;
         }
+        // Interactive `/tools` picker (or filtered list) -> prefills `/tool <name> ` into composer!
         if line == "/tools" || line.starts_with("/tools ") {
-            let q = line
-                .strip_prefix("/tools")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let mut out = String::from("\n");
-            for t in app.services.pipeline.list_specs() {
-                if !q.is_empty()
-                    && !t.name.to_ascii_lowercase().contains(&q)
-                    && !t.owner_plugin.to_ascii_lowercase().contains(&q)
-                    && !t.description.to_ascii_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                out.push_str(&format!(
-                    "  {} {} {}\n",
-                    theme.paint(&theme.fg_sgr, &format!("{:<30}", t.name)),
-                    theme.paint(&theme.accent_sgr, &format!("[{:<7}]", t.owner_plugin)),
-                    theme.muted(&t.description)
-                ));
+            let q = line.strip_prefix("/tools").unwrap_or("").trim();
+            let items: Vec<SelectItem> = app
+                .services
+                .pipeline
+                .list_specs()
+                .into_iter()
+                .map(|t| SelectItem {
+                    id: t.name.clone(),
+                    label: t.name,
+                    badge: t.owner_plugin,
+                    description: t.description,
+                })
+                .collect();
+            let mut sel = SelectorState::new(
+                format!("Registered Tools ({})", items.len()),
+                "Type to filter · Enter prefills /tool <name> in composer",
+                items,
+                true,
+            );
+            if !q.is_empty() {
+                sel.set_filter(q);
             }
-            dock.commit_above(&mut stdout, &out)?;
+            if let Some(picked) = run_inline_selector(
+                &mut stdout,
+                &mut dock,
+                &mut theme,
+                &mut sel,
+                None::<fn(&SelectItem, &mut ResolvedTheme)>,
+            )? {
+                composer.set_text(format!("/tool {} ", picked.id));
+            }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/tool ") {
-            let trimmed = rest.trim();
+        if line == "/tool" || line.starts_with("/tool ") {
+            let trimmed = line.strip_prefix("/tool").unwrap_or("").trim();
+            if trimmed.is_empty() {
+                let items: Vec<SelectItem> = app
+                    .services
+                    .pipeline
+                    .list_specs()
+                    .into_iter()
+                    .map(|t| SelectItem {
+                        id: t.name.clone(),
+                        label: t.name,
+                        badge: t.owner_plugin,
+                        description: t.description,
+                    })
+                    .collect();
+                let mut sel = SelectorState::new(
+                    "Invoke Tool",
+                    "Pick a tool to prefill `/tool <name> ` in the composer",
+                    items,
+                    true,
+                );
+                if let Some(picked) = run_inline_selector(
+                    &mut stdout,
+                    &mut dock,
+                    &mut theme,
+                    &mut sel,
+                    None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                )? {
+                    composer.set_text(format!("/tool {} ", picked.id));
+                }
+                continue;
+            }
             let (name, args_raw) = match trimmed.split_once(char::is_whitespace) {
                 Some((n, a)) => (n.trim(), a.trim()),
                 None => (trimmed, "{}"),
@@ -1023,17 +1287,15 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         continue;
                     }
                 };
-            let t0 = Instant::now();
             let out = app.call_tool(name, parsed_args).await;
-            let elapsed = t0.elapsed().as_millis() as u64;
             let (w, _) = terminal_size_clamped();
             let card = render_tool_card(
                 &theme,
                 name,
                 out.ok,
                 out.blocked_by.as_deref(),
-                elapsed,
-                out.error.as_deref().unwrap_or("completed"),
+                out.elapsed_ms,
+                out.error.as_deref().unwrap_or("ok"),
                 w,
             );
             dock.commit_above(&mut stdout, &card)?;
@@ -1049,8 +1311,19 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/vfs ") {
-            let uri = rest.trim();
+        if line == "/vfs" || line.starts_with("/vfs ") {
+            let uri = line.strip_prefix("/vfs").unwrap_or("").trim();
+            if uri.is_empty() {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!(
+                        "  {} Usage: /vfs <uri> (schemes: {})",
+                        theme.muted("·"),
+                        vfs_schemes.join(", ")
+                    ),
+                )?;
+                continue;
+            }
             match app.services.vfs.read(uri).await {
                 Ok(content) => dock.commit_above(&mut stdout, &content)?,
                 Err(e) => dock.commit_above(
@@ -1060,26 +1333,77 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/branch ") {
-            let entry_id = rest.trim();
-            match app.session.write() {
-                Ok(mut s) => match s.branch_from(entry_id) {
-                    Ok(()) => dock.commit_above(
+        if line == "/branch" || line.starts_with("/branch ") {
+            let entry_arg = line.strip_prefix("/branch").unwrap_or("").trim();
+            let target_entry = if !entry_arg.is_empty() {
+                Some(entry_arg.to_string())
+            } else {
+                let entries: Vec<SelectItem> = app
+                    .session
+                    .read()
+                    .map(|s| {
+                        s.entries()
+                            .iter()
+                            .rev()
+                            .take(30)
+                            .map(|e| SelectItem {
+                                id: e.id.clone(),
+                                label: e.id.clone(),
+                                badge: e.role.clone(),
+                                description: truncate_to_width(
+                                    e.content.lines().next().unwrap_or(""),
+                                    60,
+                                ),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if entries.is_empty() {
+                    dock.commit_above(
                         &mut stdout,
                         &format!(
-                            "  {} Branched active session head to '{entry_id}'",
-                            theme.ok("✓")
+                            "  {} No session entries yet to branch from.",
+                            theme.muted("·")
                         ),
-                    )?,
-                    Err(e) => dock.commit_above(
+                    )?;
+                    None
+                } else {
+                    let mut sel = SelectorState::new(
+                        "Branch Session Head",
+                        "Pick an earlier entry to rewind/branch non-destructively",
+                        entries,
+                        true,
+                    );
+                    run_inline_selector(
                         &mut stdout,
-                        &format!("  {} Branch error: {e}", theme.error("✗")),
+                        &mut dock,
+                        &mut theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )?
+                    .map(|s| s.id)
+                }
+            };
+            if let Some(entry_id) = target_entry {
+                match app.session.write() {
+                    Ok(mut s) => match s.branch_from(&entry_id) {
+                        Ok(()) => dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Branched active session head to '{entry_id}'",
+                                theme.ok("✓")
+                            ),
+                        )?,
+                        Err(e) => dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} Branch error: {e}", theme.error("✗")),
+                        )?,
+                    },
+                    Err(_) => dock.commit_above(
+                        &mut stdout,
+                        &format!("  {} Session lock poisoned", theme.error("✗")),
                     )?,
-                },
-                Err(_) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Session lock poisoned", theme.error("✗")),
-                )?,
+                }
             }
             continue;
         }
@@ -1115,8 +1439,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             )?;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/refine ") {
-            let trimmed = rest.trim();
+        if line == "/refine" || line.starts_with("/refine ") {
+            let trimmed = line.strip_prefix("/refine").unwrap_or("").trim();
             if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
                 if let Ok(mut c) = app.services.continual.write() {
                     match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
@@ -1137,8 +1461,15 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("/rollback ") {
-            let rev_id = rest.trim();
+        if line == "/rollback" || line.starts_with("/rollback ") {
+            let rev_id = line.strip_prefix("/rollback").unwrap_or("").trim();
+            if rev_id.is_empty() {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!("  {}", theme.muted("Usage: /rollback <revision_id>")),
+                )?;
+                continue;
+            }
             if let Ok(mut c) = app.services.continual.write() {
                 match c.rollback(rev_id) {
                     Ok(rev) => {
@@ -1187,15 +1518,17 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 include_user_global: true,
                 ..Default::default()
             });
-            active_provider_cfg = reloaded.config.provider.clone();
+            app.set_active_provider(reloaded.config.provider.clone());
             theme = ResolvedTheme::resolve_detected(&reloaded.config.tui.theme);
+            workspace_files = scan_workspace_files_for_completion(&app.workspace, 1200);
+            last_file_scan = Instant::now();
             dock.commit_above(
                 &mut stdout,
                 &format!(
                     "  {} Reloaded config · provider={} / {} · theme={}",
                     theme.ok("✓"),
-                    active_provider_cfg.name,
-                    active_provider_cfg.model,
+                    reloaded.config.provider.name,
+                    reloaded.config.provider.model,
                     theme.name
                 ),
             )?;
@@ -1254,10 +1587,23 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
-        // Standard prompt turn!
+        // Standard prompt turn with REAL `@file` attachment + live progressive streaming + cooperative cancel!
         dock.commit_above(&mut stdout, &render_user_message(&theme, line))?;
 
-        if is_unconfigured(&active_provider_cfg) {
+        let (augmented_prompt, attached_files) = expand_at_file_mentions(&app.workspace, line);
+        for (path, lines_n) in &attached_files {
+            dock.commit_above(
+                &mut stdout,
+                &format!(
+                    "  {} {}",
+                    theme.accent("📎"),
+                    theme.muted(&format!("attached {path} ({lines_n} lines)"))
+                ),
+            )?;
+        }
+
+        let live_prov_cfg = app.current_provider();
+        if !provider_is_ready(&live_prov_cfg) {
             dock.commit_above(
                 &mut stdout,
                 &format!(
@@ -1269,7 +1615,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
-        let provider: Arc<dyn LlmProvider> = match build_live_provider(&active_provider_cfg) {
+        let provider: Arc<dyn LlmProvider> = match build_live_provider(&live_prov_cfg) {
             Ok(p) => p,
             Err(e) => {
                 dock.commit_above(
@@ -1295,16 +1641,17 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         let stream_sink: arah_core::StreamSink = Arc::new(move |ev: StreamEvent| {
             let _ = ev_tx.send(ev);
         });
+        let (abort_tx, abort_rx) = watch::channel(false);
         let app_turn = Arc::clone(&app);
-        let prompt_owned = line.to_string();
         let goal_owned = active_goal.clone();
         let handle = tokio::spawn(async move {
             app_turn
-                .run_prompt_streaming(
-                    &prompt_owned,
+                .run_prompt_streaming_abortable(
+                    &augmented_prompt,
                     goal_owned.as_deref(),
                     Some(provider),
                     Some(stream_sink),
+                    Some(abort_rx),
                 )
                 .await
         });
@@ -1312,48 +1659,113 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         let started = Instant::now();
         let mut spin_i = 0usize;
         let mut thinking_chars = 0usize;
-        let mut streamed_text = String::new();
+        let mut active_tool: Option<String> = None;
+        let mut live_line_buf = String::new();
+        let mut in_fence = false;
+        let mut committed_any_stream_lines = false;
+        let mut committed_tool_cards = 0usize;
         let mut cancelled = false;
 
         let turn_res = loop {
+            let (w, _) = terminal_size_clamped();
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
-                    StreamEvent::ThinkingDelta(t) => thinking_chars += t.chars().count(),
-                    StreamEvent::TextDelta(t) => streamed_text.push_str(&t),
+                    StreamEvent::TurnStart { .. } => {
+                        live_line_buf.clear();
+                        in_fence = false;
+                        active_tool = None;
+                    }
+                    StreamEvent::ThinkingDelta(t) => {
+                        thinking_chars += t.chars().count();
+                    }
+                    StreamEvent::TextDelta(t) => {
+                        live_line_buf.push_str(&t);
+                        // Smoothly commit completed lines above the dock in real time!
+                        while let Some(nl) = live_line_buf.find('\n') {
+                            let settled_line = live_line_buf[..nl].to_string();
+                            live_line_buf.drain(..=nl);
+                            if settled_line.trim_start().starts_with("```") {
+                                in_fence = !in_fence;
+                            }
+                            let rendered =
+                                if in_fence && !settled_line.trim_start().starts_with("```") {
+                                    format!(
+                                        "  {} {}",
+                                        theme.paint(&theme.border_sgr, "│"),
+                                        theme.paint(&theme.fg_sgr, &settled_line)
+                                    )
+                                } else {
+                                    render_markdown(&theme, &settled_line, w)
+                                        .trim_end_matches('\n')
+                                        .to_string()
+                                };
+                            dock.commit_above(&mut stdout, &rendered)?;
+                            committed_any_stream_lines = true;
+                        }
+                    }
+                    StreamEvent::ToolCallDelta { name: Some(n), .. } => {
+                        if !n.is_empty() {
+                            active_tool = Some(n);
+                        }
+                    }
                     StreamEvent::ToolCallDelta { .. } => {}
+                    StreamEvent::ToolStart { name } => {
+                        if !live_line_buf.trim().is_empty() {
+                            let rem = std::mem::take(&mut live_line_buf);
+                            dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
+                            committed_any_stream_lines = true;
+                        }
+                        active_tool = Some(name);
+                    }
+                    StreamEvent::ToolEnd {
+                        name,
+                        ok,
+                        blocked_by,
+                        elapsed_ms,
+                        summary,
+                    } => {
+                        active_tool = None;
+                        let card = render_tool_card(
+                            &theme,
+                            &name,
+                            ok,
+                            blocked_by.as_deref(),
+                            elapsed_ms,
+                            &summary,
+                            w,
+                        );
+                        dock.commit_above(&mut stdout, &card)?;
+                        committed_tool_cards += 1;
+                    }
                 }
             }
             if handle.is_finished() {
                 break handle.await;
             }
-            let (w, _) = terminal_size_clamped();
             let sp = BRAILLE_SPINNER[spin_i % BRAILLE_SPINNER.len()];
             spin_i += 1;
             let secs = started.elapsed().as_secs_f32();
             let mut status_lines = Vec::new();
-            let preview_tail = streamed_text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| truncate_to_width(l.trim(), w.saturating_sub(6)));
-            if let Some(tail) = preview_tail {
+            if !live_line_buf.trim().is_empty() {
+                let tail = truncate_to_width(live_line_buf.trim(), w.saturating_sub(4));
                 status_lines.push(format!("  {}", theme.paint(&theme.fg_sgr, &tail)));
             }
-            let detail = if thinking_chars > 0 && streamed_text.is_empty() {
+            let detail = if let Some(tname) = &active_tool {
+                format!("Running {tname} · {secs:.1}s")
+            } else if thinking_chars > 0 && !committed_any_stream_lines && live_line_buf.is_empty()
+            {
                 format!("Thinking ({thinking_chars} chars) · {secs:.1}s")
-            } else if !streamed_text.is_empty() {
-                format!(
-                    "Streaming ({} chars) · {secs:.1}s",
-                    streamed_text.chars().count()
-                )
             } else {
                 format!("Working · {secs:.1}s")
             };
+            let status_row = truncate_to_width(
+                &format!("{detail}  (Esc or Ctrl+C to cancel)"),
+                w.saturating_sub(6),
+            );
             status_lines.push(format!(
-                "  {} {}  {}",
+                "  {} {}",
                 theme.accent(sp),
-                theme.muted(&detail),
-                theme.dim("(Esc or Ctrl+C to cancel)")
+                theme.muted(&status_row)
             ));
             dock.paint(
                 &mut stdout,
@@ -1362,55 +1774,78 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     cursor: None,
                 },
             )?;
-            if event::poll(Duration::from_millis(80))?
-                && let Event::Key(k) = event::read()?
-                && k.kind == KeyEventKind::Press
-                && matches!(
-                    (k.code, k.modifiers),
-                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
-                )
-            {
-                handle.abort();
-                cancelled = true;
-                break handle.await;
+            if event::poll(Duration::from_millis(80))? {
+                match event::read()? {
+                    Event::Key(k)
+                        if k.kind == KeyEventKind::Press
+                            && matches!(
+                                (k.code, k.modifiers),
+                                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                            ) =>
+                    {
+                        // Cooperative cancel first (lets AgentLoop repair dangling tool calls cleanly!)
+                        let _ = abort_tx.send(true);
+                        cancelled = true;
+                        break handle.await;
+                    }
+                    Event::Resize(nw, _) => dock.handle_resize(nw as usize),
+                    _ => {}
+                }
             }
         };
 
+        // Drain any remaining buffered stream line
+        let (w, _) = terminal_size_clamped();
+        if !live_line_buf.trim().is_empty() && !cancelled {
+            let rem = std::mem::take(&mut live_line_buf);
+            dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
+            committed_any_stream_lines = true;
+        }
         dock.clear(&mut stdout)?;
-        let _ = write!(
-            stdout,
-            "{}{}",
-            osc9_4_progress(0, 0),
-            osc7501_program_status("idle", None, None, "arah-agent", None)
-        );
-        let _ = stdout.flush();
 
         if cancelled {
+            let _ = write!(
+                stdout,
+                "{}{}",
+                osc9_4_progress(0, 0),
+                osc7501_program_status("idle", None, None, "arah-agent", None)
+            );
+            let _ = stdout.flush();
             dock.commit_above(
                 &mut stdout,
-                &format!("  {} Generation cancelled.", theme.warn("!")),
+                &format!("  {} Generation cancelled cleanly.", theme.warn("!")),
             )?;
             continue;
         }
 
-        let (w, _) = terminal_size_clamped();
         match turn_res {
             Ok(Ok(out)) => {
+                let _ = write!(
+                    stdout,
+                    "{}{}",
+                    osc9_4_progress(0, 0),
+                    osc7501_program_status("done", None, None, "arah-agent", Some("Turn complete"))
+                );
+                let _ = stdout.flush();
+
+                // Show any tool cards/diffs that didn't already commit via live ToolEnd events
                 for tr in &out.tool_results {
-                    let summary = tr
-                        .error
-                        .as_deref()
-                        .unwrap_or(if tr.ok { "ok" } else { "error" });
-                    let card = render_tool_card(
-                        &theme,
-                        &tr.name,
-                        tr.ok,
-                        tr.blocked_by.as_deref(),
-                        0,
-                        summary,
-                        w,
-                    );
-                    dock.commit_above(&mut stdout, &card)?;
+                    if committed_tool_cards == 0 {
+                        let summary =
+                            tr.error
+                                .as_deref()
+                                .unwrap_or(if tr.ok { "ok" } else { "error" });
+                        let card = render_tool_card(
+                            &theme,
+                            &tr.name,
+                            tr.ok,
+                            tr.blocked_by.as_deref(),
+                            tr.elapsed_ms,
+                            summary,
+                            w,
+                        );
+                        dock.commit_above(&mut stdout, &card)?;
+                    }
                     if let Some(diff) = tr.output.get("diff").and_then(Value::as_str) {
                         let p = tr
                             .output
@@ -1420,7 +1855,8 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         dock.commit_above(&mut stdout, &render_unified_diff(&theme, p, diff, w))?;
                     }
                 }
-                if !out.final_response.trim().is_empty() {
+                // Only render full final_response if provider did not stream lines progressively
+                if !committed_any_stream_lines && !out.final_response.trim().is_empty() {
                     let rendered = render_markdown(&theme, &out.final_response, w);
                     dock.commit_above(&mut stdout, &rendered)?;
                 }
@@ -1447,12 +1883,21 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 }
             }
             Ok(Err(e)) => {
+                let _ = write!(
+                    stdout,
+                    "{}{}",
+                    osc9_4_progress(2, 0),
+                    osc7501_program_status("error", None, None, "arah-agent", Some("Turn failed"))
+                );
+                let _ = stdout.flush();
                 dock.commit_above(
                     &mut stdout,
                     &format!("  {} Turn error: {e}", theme.error("✗")),
                 )?;
             }
             Err(e) => {
+                let _ = write!(stdout, "{}", osc9_4_progress(0, 0));
+                let _ = stdout.flush();
                 dock.commit_above(
                     &mut stdout,
                     &format!("  {} Task error: {e}", theme.error("✗")),
@@ -1467,18 +1912,17 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     Ok(())
 }
 
+/// Replaces ONLY the active completion token range (`[trigger.replace_start_char()..cursor_char]`)
+/// so trailing JSON arguments or following text are NEVER wiped!
 fn apply_completion(
     composer: &mut ComposerState,
     trigger: &Option<CompletionTrigger>,
     insert_text: &str,
 ) {
-    match trigger {
-        Some(CompletionTrigger::FileMention { start_char, .. }) => {
-            composer.replace_before_cursor(*start_char, insert_text);
-        }
-        _ => {
-            composer.set_text(insert_text);
-        }
+    if let Some(tr) = trigger {
+        composer.replace_before_cursor(tr.replace_start_char(), insert_text);
+    } else {
+        composer.set_text(insert_text);
     }
 }
 
@@ -1512,9 +1956,18 @@ fn format_doctor_summary(theme: &ResolvedTheme, rep: &Value) -> String {
         .pointer("/provider/model")
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let creds = rep
+        .pointer("/provider/credentials_present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut out = format!(
-        "\n  {badge} · arah-agent v{ver} ({prof})\n  {} provider: {prov} / {model} · {tools} tools\n  {} Lean 4: {} · Arah venv: {} · Demotic venv: {}\n",
+        "\n  {badge} · arah-agent v{ver} ({prof})\n  {} provider: {prov} / {model} ({}) · {tools} tools\n  {} Lean 4: {} · Arah venv: {} · Demotic venv: {}\n",
         theme.muted("·"),
+        if creds {
+            theme.ok("key ready")
+        } else {
+            theme.warn("missing key")
+        },
         theme.muted("·"),
         if lean {
             theme.ok("ready")
@@ -1729,7 +2182,6 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<()> {
-    let mut active_provider_cfg = app.config.provider.clone();
     let mut active_goal: Option<String> = None;
     let mut active_daemon: Option<RunningDaemon> = None;
     let mut renderer = NonBlockingRenderer::new("arah-agent").with_settings(
@@ -1741,16 +2193,11 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
     let loaded = app.loaded_plugins().await;
     let tools = app.services.pipeline.list_specs();
     let guards = app.services.pipeline.guard_ids();
-    let is_unconfigured = |cfg: &ProviderConfig| -> bool {
-        cfg.name == "mock" || (cfg.name != "anthropic" && cfg.api_base.trim().is_empty())
-    };
-    let provider_banner = if is_unconfigured(&active_provider_cfg) {
+    let init_prov = app.current_provider();
+    let provider_banner = if !provider_is_ready(&init_prov) {
         "not configured (run /login)".to_string()
     } else {
-        format!(
-            "{} / {}",
-            active_provider_cfg.name, active_provider_cfg.model
-        )
+        format!("{} / {}", init_prov.name, init_prov.model)
     };
 
     writeln!(
@@ -1806,12 +2253,12 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         if line == "/login" {
             match run_login_wizard(reader, writer) {
                 Ok(new_cfg) => {
-                    active_provider_cfg = new_cfg;
                     writeln!(
                         writer,
                         "Active provider switched to {} / {}.",
-                        active_provider_cfg.name, active_provider_cfg.model
+                        new_cfg.name, new_cfg.model
                     )?;
+                    app.set_active_provider(new_cfg);
                 }
                 Err(e) => writeln!(writer, "Login error: {e}")?,
             }
@@ -2018,7 +2465,7 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                 include_user_global: true,
                 ..Default::default()
             });
-            active_provider_cfg = reloaded.config.provider.clone();
+            app.set_active_provider(reloaded.config.provider.clone());
             renderer = NonBlockingRenderer::new("arah-agent").with_settings(
                 &reloaded.config.tui.theme,
                 reloaded.config.tui.fps_cap,
@@ -2027,8 +2474,8 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             writeln!(
                 writer,
                 "Reloaded config: provider={} / {}, theme={}, fps_cap={}, diagnostics={}",
-                active_provider_cfg.name,
-                active_provider_cfg.model,
+                reloaded.config.provider.name,
+                reloaded.config.provider.model,
                 reloaded.config.tui.theme,
                 reloaded.config.tui.fps_cap,
                 reloaded.diagnostics.len()
@@ -2069,7 +2516,8 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
 
-        if is_unconfigured(&active_provider_cfg) {
+        let active_provider_cfg = app.current_provider();
+        if !provider_is_ready(&active_provider_cfg) {
             writeln!(
                 writer,
                 "No LLM provider configured yet. Run /login to connect DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama, or use /tool <name> to invoke tools directly."
@@ -2077,6 +2525,7 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
 
+        let (augmented, _) = expand_at_file_mentions(&app.workspace, line);
         let provider: Arc<dyn LlmProvider> = match build_live_provider(&active_provider_cfg) {
             Ok(p) => p,
             Err(e) => {
@@ -2107,7 +2556,12 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         };
 
         match app
-            .run_prompt_streaming(line, active_goal.as_deref(), Some(provider), stream_sink)
+            .run_prompt_streaming(
+                &augmented,
+                active_goal.as_deref(),
+                Some(provider),
+                stream_sink,
+            )
             .await
         {
             Ok(out) => {

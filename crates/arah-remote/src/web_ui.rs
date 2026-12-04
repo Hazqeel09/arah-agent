@@ -101,6 +101,9 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
   button:hover { border-color: var(--border-strong); background: var(--sel); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button.primary { border-color: var(--accent); color: var(--accent); }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
   kbd {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -368,6 +371,8 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       ['doctor', '{}', 'Full environment, Lean 4 & venv health check'],
       ['status', '{}', 'Daemon status, profile & uptime'],
       ['inspect', '{}', 'Loaded plugins, chains, tools & guards'],
+      ['list_guards', '{}', 'Locked monotonic security & scientific guards'],
+      ['list_gates', '{}', 'List active & decided SQLite decision gates'],
       ['list_tools', '{}', 'List all registered tools'],
       ['call_tool', '{"name":"watchdog_status","arguments":{}}', 'Invoke any tool directly'],
       ['vfs_read', '{"uri":"tape://list"}', 'Read internal VFS URI'],
@@ -378,12 +383,16 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       ['open_gate', '{"run_id":"r1","gate_id":"g1","prompt":"Proceed?","ttl_ms":60000}', 'Open TTL decision gate'],
       ['decide_gate', '{"gate_id":"g1","decision":"approve","decider":"remote"}', 'Atomic first-write-wins gate decision'],
       ['expire_gates', '{}', 'Expire timed-out decision gates'],
-      ['poll_events', '{"after_seq":0}', 'Cursor-replay bounded event stream'],
+      ['poll_events', '{"cursor":{"generation":0,"seq":0},"limit":100}', 'Cursor-replay bounded event stream'],
       ['list_peers', '{}', 'Show connected E2EE peers'],
-      ['issue_peer_ticket', '{"ttl_seconds":120}', 'Mint single-use pairing ticket'],
+      ['issue_peer_ticket', '{"ttl_s":120}', 'Mint single-use pairing ticket'],
       ['tape_verify', '{"graph":{}}', 'Verify TapeGraphIR structurally'],
       ['run_prompt', '{"prompt":"Summarize workspace status"}', 'Run prompt turn on daemon']
     ];
+
+    function shQuote(s) {
+      return "'" + String(s).replace(/'/g, "'\\''") + "'";
+    }
 
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
     const methodSel = document.getElementById('rpc-method');
@@ -394,7 +403,7 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       const m = methodSel.value;
       const p = paramsInput.value.trim() || '{}';
       const base = 'arah-agent connect --url ' + wsUrl + ' --token <PAIRING_TOKEN> --method ' + m;
-      document.getElementById('cli-cmd').textContent = p === '{}' ? base : base + " --params '" + p + "'";
+      document.getElementById('cli-cmd').textContent = p === '{}' ? base : base + ' --params ' + shQuote(p);
       for (const chip of chipsEl.querySelectorAll('.rpc-chip')) {
         chip.classList.toggle('active', chip.dataset.method === m);
       }
@@ -406,7 +415,7 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       const who = document.getElementById('gate-decider').value.trim() || 'mobile';
       const payload = JSON.stringify({ gate_id: gid, decision: dec, decider: who });
       document.getElementById('gate-cmd').textContent =
-        'arah-agent connect --url ' + wsUrl + ' --token <PAIRING_TOKEN> --method decide_gate --params \'' + payload + "'";
+        'arah-agent connect --url ' + wsUrl + ' --token <PAIRING_TOKEN> --method decide_gate --params ' + shQuote(payload);
     }
 
     RPCS.forEach(([name, defParams]) => {
@@ -455,16 +464,23 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
       });
     });
 
-    // Theme toggle honoring OS preference
+    // Theme toggle honoring OS preference + clear state label
+    const themeBtn = document.getElementById('theme-btn');
+    function syncThemeLabel() {
+      const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+      themeBtn.textContent = isLight ? 'Theme: Light' : 'Theme: Dark';
+    }
     const storedTheme = localStorage.getItem('arah_console_theme');
     const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
     if (storedTheme === 'light' || (!storedTheme && prefersLight)) {
       document.documentElement.setAttribute('data-theme', 'light');
     }
-    document.getElementById('theme-btn').addEventListener('click', () => {
+    syncThemeLabel();
+    themeBtn.addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
       if (cur === 'light') document.documentElement.setAttribute('data-theme', 'light');
       else document.documentElement.removeAttribute('data-theme');
+      syncThemeLabel();
       try { localStorage.setItem('arah_console_theme', cur); } catch (_) {}
     });
 
@@ -506,7 +522,9 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
     }
     function updatePaletteSelection() {
       Array.from(palItems.children).forEach((el, i) => {
-        el.setAttribute('aria-selected', String(i === palIdx));
+        const active = i === palIdx;
+        el.setAttribute('aria-selected', String(active));
+        if (active) el.scrollIntoView({ block: 'nearest' });
       });
     }
     function openPalette() {

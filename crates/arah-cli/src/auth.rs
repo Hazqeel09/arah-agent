@@ -1,10 +1,10 @@
 //! Modern CLI authentication & live model discovery engine:
-//! - True zero-copy-paste OpenRouter OAuth 2.0 PKCE S256 with ephemeral `127.0.0.1` callback & `/launch` redirect
-//! - Standard RFC 8628 OAuth 2.0 Device Authorization Grant (for enterprise/OIDC gateways)
-//! - Browser-assisted API-key setup (auto-opens dashboard + OSC 8 link + masked input + live 401/403 check)
-//! - Zero-key local Ollama/vLLM auto-discovery (`/api/tags` & `/v1/models`)
-//! - Live `/v1/models` discovery + interactive arrow-key provider & model pickers
-//! - Multi-provider credential status & atomic `0600` `credentials.env` management
+//! - True zero-copy-paste OpenRouter OAuth 2.0 PKCE S256 with ephemeral `127.0.0.1` callback,
+//!   CSRF `state` binding, `/launch` redirect, headless URL display & inline paste fallback
+//! - Generic RFC 7636 OAuth 2.0 PKCE (`oauth_pkce`) + RFC 8628 Device Authorization Grant (`oauth_device`)
+//! - Browser-assisted API-key setup (auto-opens dashboard + OSC 8 link + masked input + verify-BEFORE-save!)
+//! - Live OpenRouter `/auth/key` check, Gemini 400 `API_KEY_INVALID` check, Ollama `/api/tags` discovery
+//! - Atomic `0600` credential & `config.toml` persistence with newline-injection protection
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -34,7 +34,7 @@ use arah_core::load_saved_credentials_map;
 use arah_tui::{
     BRAILLE_SPINNER, DockFrame, InlineDock, ResolvedTheme, SelectItem, SelectorState,
     osc8_hyperlink, osc7501_program_status, run_inline_selector, run_secret_prompt,
-    run_text_prompt, terminal_size_clamped, truncate_to_width,
+    run_text_prompt, sanitize_paste_text, terminal_size_clamped, truncate_to_width,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub enum AuthMode {
     OpenRouterPkce,
     BrowserApiKey,
     LocalNoKey,
+    CustomPkceOAuth,
     DeviceCodeOAuth,
     CustomOpenAi,
 }
@@ -145,6 +146,18 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         curated_models: &["qwen2.5-coder:14b", "deepseek-r1:14b", "llama3.3:70b"],
     },
     ProviderPreset {
+        id: "oauth_pkce",
+        display_name: "OAuth 2.0 PKCE",
+        auth_mode: AuthMode::CustomPkceOAuth,
+        auth_badge: "RFC 7636",
+        default_api_base: "",
+        default_model: "",
+        default_env_key: "ARAH_AGENT_API_KEY",
+        dashboard_url: "",
+        description: "Standard RFC 7636 browser PKCE S256 for enterprise / team LLM gateways",
+        curated_models: &[],
+    },
+    ProviderPreset {
         id: "oauth_device",
         display_name: "OAuth Device Flow",
         auth_mode: AuthMode::DeviceCodeOAuth,
@@ -153,7 +166,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         default_model: "",
         default_env_key: "ARAH_AGENT_API_KEY",
         dashboard_url: "",
-        description: "Standard RFC 8628 device-code login for enterprise / OIDC gateways",
+        description: "Standard RFC 8628 device-code login for headless / SSH gateways",
         curated_models: &[],
     },
     ProviderPreset {
@@ -181,15 +194,33 @@ pub fn credentials_path() -> Option<PathBuf> {
     user_config_path().and_then(|p| p.parent().map(|d| d.join("credentials.env")))
 }
 
+/// Validates and atomically saves a credential to `~/.config/arah-agent/credentials.env` (`0600`).
+/// Rejects newlines/control chars to prevent `.env` key injection.
 pub fn save_credential(env_key: &str, secret: &str) -> Result<PathBuf> {
+    let clean_key = env_key.trim();
+    let clean_secret = secret.trim();
+    if clean_key.is_empty()
+        || !clean_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("invalid credential environment variable name '{env_key}'");
+    }
+    if clean_secret.is_empty()
+        || clean_secret
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | '\0') || (c as u32) < 0x20)
+    {
+        bail!("credential secret contains invalid newline or control characters");
+    }
     let path = credentials_path()
         .ok_or_else(|| anyhow::anyhow!("unable to determine user config directory"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut existing = load_saved_credentials_map();
-    existing.insert(env_key.to_string(), secret.to_string());
-    write_credentials_file(&path, &existing)?;
+    existing.insert(clean_key.to_string(), clean_secret.to_string());
+    write_credentials_file_atomic(&path, &existing)?;
     Ok(path)
 }
 
@@ -200,16 +231,17 @@ pub fn remove_credential(env_key: &str) -> Result<bool> {
     let mut existing = load_saved_credentials_map();
     let removed = existing.remove(env_key).is_some();
     if removed {
-        write_credentials_file(&path, &existing)?;
+        write_credentials_file_atomic(&path, &existing)?;
     }
     Ok(removed)
 }
 
-fn write_credentials_file(path: &PathBuf, map: &BTreeMap<String, String>) -> Result<()> {
+fn write_credentials_file_atomic(path: &PathBuf, map: &BTreeMap<String, String>) -> Result<()> {
     let mut body = String::from("# arah-agent saved provider credentials (mode 0600)\n");
     for (k, v) in map {
         body.push_str(&format!("{k}={v}\n"));
     }
+    let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -218,18 +250,27 @@ fn write_credentials_file(path: &PathBuf, map: &BTreeMap<String, String>) -> Res
             .write(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)?;
+            .open(&tmp)?;
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, body)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
     }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
+/// Atomically updates `~/.config/arah-agent/config.toml` (temp + `sync_all` + rename).
+/// Refuses to silently wipe an existing malformed `config.toml`!
 pub fn update_user_config_toml(mutate: impl FnOnce(&mut toml::Table)) -> Result<PathBuf> {
     let path = user_config_path()
         .ok_or_else(|| anyhow::anyhow!("unable to determine user config path"))?;
@@ -237,14 +278,33 @@ pub fn update_user_config_toml(mutate: impl FnOnce(&mut toml::Table)) -> Result<
         fs::create_dir_all(parent)?;
     }
     let mut tbl = if path.is_file() {
-        fs::read_to_string(&path)?
-            .parse::<toml::Table>()
-            .unwrap_or_default()
+        let raw = fs::read_to_string(&path)?;
+        if raw.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            raw.parse::<toml::Table>().with_context(|| {
+                format!(
+                    "refusing to overwrite malformed TOML in {} — fix syntax first",
+                    path.display()
+                )
+            })?
+        }
     } else {
         toml::Table::new()
     };
     mutate(&mut tbl);
-    fs::write(&path, toml::to_string_pretty(&tbl)?)?;
+    let rendered = toml::to_string_pretty(&tbl)?;
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(rendered.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
     Ok(path)
 }
 
@@ -341,6 +401,20 @@ pub fn resolve_existing_key(env_key: &str) -> Option<(String, &'static str)> {
     None
 }
 
+/// Returns `true` when `cfg` is a real provider AND has usable credentials (or needs none).
+pub fn provider_is_ready(cfg: &ProviderConfig) -> bool {
+    if cfg.name == "mock" {
+        return false;
+    }
+    if cfg.name != "anthropic" && cfg.api_base.trim().is_empty() {
+        return false;
+    }
+    if cfg.name == "ollama" || cfg.api_key_env.trim().is_empty() {
+        return true;
+    }
+    resolve_existing_key(&cfg.api_key_env).is_some()
+}
+
 /// Hardened absolute-path browser launcher modeled on `prime-agent` & `oh-my-pi`:
 /// validates `http(s)://` with zero control characters and never executes via a shell.
 pub fn open_in_browser(url: &str) -> bool {
@@ -361,11 +435,34 @@ pub fn open_in_browser(url: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        // WSL detection: prefer wslview if present
         let is_wsl = std::env::var("WSL_DISTRO_NAME").is_ok()
             || fs::read_to_string("/proc/version")
                 .map(|s| s.to_ascii_lowercase().contains("microsoft"))
                 .unwrap_or(false);
+        if !is_wsl
+            && std::env::var("DISPLAY").unwrap_or_default().is_empty()
+            && std::env::var("WAYLAND_DISPLAY")
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return false;
+        }
+        // Honor explicit absolute `$BROWSER` path first when valid
+        if let Ok(browser) = std::env::var("BROWSER") {
+            let bin = browser.trim();
+            if bin.starts_with('/')
+                && std::path::Path::new(bin).is_file()
+                && Command::new(bin)
+                    .arg(url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
         let candidates: &[&str] = if is_wsl {
             &[
                 "/usr/bin/wslview",
@@ -381,15 +478,6 @@ pub fn open_in_browser(url: &str) -> bool {
                 "/bin/xdg-open",
             ]
         };
-        // Headless SSH without DISPLAY/WAYLAND_DISPLAY won't open a GUI browser
-        if !is_wsl
-            && std::env::var("DISPLAY").unwrap_or_default().is_empty()
-            && std::env::var("WAYLAND_DISPLAY")
-                .unwrap_or_default()
-                .is_empty()
-        {
-            return false;
-        }
         for bin in candidates {
             if std::path::Path::new(bin).is_file()
                 && Command::new(bin)
@@ -478,25 +566,34 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
-/// Outcome of spinning up the ephemeral loopback PKCE server.
+/// Ephemeral loopback-only (`127.0.0.1:0`) PKCE OAuth callback server with CSRF `state` check.
 pub struct LoopbackPkceServer {
     pub addr: SocketAddr,
     pub launch_url: String,
     pub callback_url: String,
     pub authorize_url: String,
     pub pkce: PkcePair,
+    pub state_nonce: String,
     pub rx: oneshot::Receiver<Result<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl LoopbackPkceServer {
-    /// Starts an ephemeral `127.0.0.1:0` Axum server with `/launch` (302 short redirect)
-    /// and `/callback` (receives `?code=...` and optionally verifies CSRF `state`).
+    /// Starts an ephemeral `127.0.0.1:0` server for OpenRouter PKCE S256, embedding a
+    /// CSRF `state` nonce inside `callback_url` and verifying it on callback.
     pub async fn start_openrouter(auth_base_url: &str) -> Result<Self> {
         let pkce = PkcePair::generate();
+        let mut state_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut state_bytes);
+        let state_tok = URL_SAFE_NO_PAD.encode(state_bytes);
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let callback_url = format!("http://127.0.0.1:{}/callback", addr.port());
+        let callback_url = format!(
+            "http://127.0.0.1:{}/callback?state={}",
+            addr.port(),
+            state_tok
+        );
         let launch_url = format!("http://127.0.0.1:{}/launch", addr.port());
         let authorize_url = format!(
             "{}?callback_url={}&code_challenge={}&code_challenge_method=S256",
@@ -511,12 +608,12 @@ impl LoopbackPkceServer {
             callback_url,
             authorize_url,
             pkce,
-            None,
+            state_tok,
         )
         .await
     }
 
-    /// Generic RFC 7636 PKCE server enforcing constant-time CSRF `state` verification.
+    /// Standard RFC 7636 OAuth 2.0 PKCE server enforcing constant-time CSRF `state` verification.
     pub async fn start_with_state(
         auth_base_url: &str,
         client_id: &str,
@@ -547,7 +644,7 @@ impl LoopbackPkceServer {
             callback_url,
             authorize_url,
             pkce,
-            Some(state_tok),
+            state_tok,
         )
         .await
     }
@@ -559,13 +656,13 @@ impl LoopbackPkceServer {
         callback_url: String,
         authorize_url: String,
         pkce: PkcePair,
-        expected_state: Option<String>,
+        state_nonce: String,
     ) -> Result<Self> {
         let (tx, rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let state = PkceServerState {
             launch_target: authorize_url.clone(),
-            expected_state,
+            expected_state: Some(state_nonce.clone()),
             tx: Arc::new(Mutex::new(Some(tx))),
         };
         let app = Router::new()
@@ -587,6 +684,7 @@ impl LoopbackPkceServer {
             callback_url,
             authorize_url,
             pkce,
+            state_nonce,
             rx,
             shutdown_tx: Some(shutdown_tx),
         })
@@ -658,6 +756,39 @@ async fn handle_callback(
     )
 }
 
+/// Parses an authorization code from either a raw code, a pasted callback URL
+/// (`http://127.0.0.1:.../callback?code=xyz`), or a direct `sk-or-` API key.
+pub enum PastedAuthInput {
+    ApiKey(String),
+    AuthCode(String),
+}
+
+pub fn parse_pasted_oauth_or_key(raw: &str) -> Option<PastedAuthInput> {
+    let trimmed = sanitize_paste_text(raw)
+        .lines()
+        .find(|l| !l.trim().is_empty())?
+        .trim()
+        .to_string();
+    if trimmed.starts_with("sk-") {
+        return Some(PastedAuthInput::ApiKey(trimmed));
+    }
+    if let Some(q_idx) = trimmed.find('?') {
+        let query = &trimmed[q_idx + 1..];
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "code"
+                && !v.is_empty()
+            {
+                return Some(PastedAuthInput::AuthCode(v.to_string()));
+            }
+        }
+    }
+    if !trimmed.is_empty() {
+        return Some(PastedAuthInput::AuthCode(trimmed));
+    }
+    None
+}
+
 /// Exchanges an OpenRouter PKCE authorization code for a durable user-scoped API key.
 pub async fn exchange_openrouter_pkce_code(
     keys_endpoint: &str,
@@ -696,6 +827,49 @@ pub async fn exchange_openrouter_pkce_code(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("OpenRouter exchange response missing 'key' field"))?;
     Ok(key.to_string())
+}
+
+/// Exchanges a standard RFC 7636 OAuth 2.0 PKCE authorization code for an access token.
+pub async fn exchange_oauth_pkce_token(
+    token_endpoint: &str,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let resp = client
+        .post(token_endpoint)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", code_verifier),
+        ])
+        .send()
+        .await
+        .context("failed contacting OAuth 2.0 token endpoint")?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        bail!(
+            "OAuth PKCE token exchange failed (HTTP {}): {}",
+            status.as_u16(),
+            body
+        );
+    }
+    let tok = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("OAuth token response missing 'access_token'"))?;
+    Ok(tok.to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -742,10 +916,14 @@ pub async fn request_device_code(
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let mut form = vec![("client_id", client_id)];
+    if !scope.trim().is_empty() {
+        form.push(("scope", scope.trim()));
+    }
     let resp = client
         .post(device_endpoint)
         .header("Accept", "application/json")
-        .form(&[("client_id", client_id), ("scope", scope)])
+        .form(&form)
         .send()
         .await
         .context("failed contacting OAuth device authorization endpoint")?;
@@ -812,11 +990,13 @@ pub async fn poll_device_token_once(
 pub enum ModelDiscoveryResult {
     Verified(Vec<String>),
     Unauthorized(String),
-    OfflineFallback(Vec<String>),
+    NotSupported(Vec<String>),
+    OfflineFallback { models: Vec<String>, reason: String },
 }
 
-/// Probes a provider's live `/models` (or Ollama `/api/tags`) endpoint to BOTH verify the
-/// credential (`401`/`403` => `Unauthorized`) and populate live models for the picker!
+/// Probes a provider's live auth + `/models` (or Ollama `/api/tags`) endpoint to BOTH verify
+/// credentials accurately (including OpenRouter `/auth/key` & Gemini HTTP 400 `API_KEY_INVALID`)
+/// and discover live models for the picker!
 pub async fn discover_provider_models(
     provider_name: &str,
     api_base: &str,
@@ -830,35 +1010,68 @@ pub async fn discover_provider_models(
         .timeout(Duration::from_secs(6))
         .build()
     else {
-        return ModelDiscoveryResult::OfflineFallback(fallback);
+        return ModelDiscoveryResult::OfflineFallback {
+            models: fallback,
+            reason: "HTTP client initialization failed".into(),
+        };
     };
 
     let base = api_base.trim_end_matches('/');
     if provider_name == "ollama" {
         let root = base.strip_suffix("/v1").unwrap_or(base);
         let tags_url = format!("{root}/api/tags");
-        if let Ok(resp) = client.get(&tags_url).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-        {
-            let mut models: Vec<String> = val
-                .get("models")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("name").and_then(Value::as_str).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !models.is_empty() {
-                models.sort();
-                return ModelDiscoveryResult::Verified(models);
+        match client.get(&tags_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let mut models: Vec<String> = val
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    m.get("name").and_then(Value::as_str).map(String::from)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !models.is_empty() {
+                        models.sort();
+                        return ModelDiscoveryResult::Verified(models);
+                    }
+                }
             }
+            Err(_) => {
+                return ModelDiscoveryResult::OfflineFallback {
+                    models: fallback,
+                    reason: format!("Ollama not reachable at {base} (run 'ollama serve')"),
+                };
+            }
+            _ => {}
         }
     }
 
     if base.is_empty() {
-        return ModelDiscoveryResult::OfflineFallback(fallback);
+        return ModelDiscoveryResult::OfflineFallback {
+            models: fallback,
+            reason: "empty API base URL".into(),
+        };
+    }
+
+    // OpenRouter `/models` is public even with a bogus key -> MUST verify via `/auth/key` first!
+    if provider_name == "openrouter"
+        && let Some(k) = api_key.filter(|s| !s.is_empty())
+    {
+        let auth_check_url = format!("{base}/auth/key");
+        if let Ok(resp) = client.get(&auth_check_url).bearer_auth(k).send().await {
+            let st = resp.status().as_u16();
+            if st == 401 || st == 403 {
+                let text = resp.text().await.unwrap_or_default();
+                return ModelDiscoveryResult::Unauthorized(format!(
+                    "HTTP {st}: {}",
+                    truncate_to_width(&text, 120)
+                ));
+            }
+        }
     }
 
     let models_url = format!("{base}/models");
@@ -876,16 +1089,43 @@ pub async fn discover_provider_models(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            if status.as_u16() == 401 || status.as_u16() == 403 {
+            let code = status.as_u16();
+            if code == 401 || code == 403 {
                 let text = resp.text().await.unwrap_or_default();
                 return ModelDiscoveryResult::Unauthorized(format!(
-                    "HTTP {}: {}",
-                    status.as_u16(),
+                    "HTTP {code}: {}",
                     truncate_to_width(&text, 120)
                 ));
             }
+            // Google Gemini returns HTTP 400 with `API_KEY_INVALID` on bad keys!
+            if code == 400 {
+                let text = resp.text().await.unwrap_or_default();
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("api_key_invalid")
+                    || lower.contains("invalid api key")
+                    || lower.contains("authentication")
+                {
+                    return ModelDiscoveryResult::Unauthorized(format!(
+                        "HTTP 400: {}",
+                        truncate_to_width(&text, 120)
+                    ));
+                }
+                return ModelDiscoveryResult::OfflineFallback {
+                    models: fallback,
+                    reason: format!(
+                        "endpoint returned HTTP 400: {}",
+                        truncate_to_width(&text, 80)
+                    ),
+                };
+            }
+            if code == 404 || code == 405 {
+                return ModelDiscoveryResult::NotSupported(fallback);
+            }
             if !status.is_success() {
-                return ModelDiscoveryResult::OfflineFallback(fallback);
+                return ModelDiscoveryResult::OfflineFallback {
+                    models: fallback,
+                    reason: format!("endpoint returned HTTP {code}"),
+                };
             }
             let Ok(val) = resp.json::<Value>().await else {
                 return ModelDiscoveryResult::Verified(fallback);
@@ -899,7 +1139,6 @@ pub async fn discover_provider_models(
                         .collect()
                 })
                 .unwrap_or_default();
-            // Put curated popular models first, then remaining discovered models alphabetically
             let mut ordered = Vec::new();
             for c in &fallback {
                 if live.iter().any(|m| m == c) || live.is_empty() {
@@ -917,18 +1156,30 @@ pub async fn discover_provider_models(
             }
             ModelDiscoveryResult::Verified(ordered)
         }
-        Err(_) => ModelDiscoveryResult::OfflineFallback(fallback),
+        Err(e) => ModelDiscoveryResult::OfflineFallback {
+            models: fallback,
+            reason: format!("network error: {}", truncate_to_width(&e.to_string(), 80)),
+        },
     }
 }
 
-/// Interactive raw-mode `/login` workflow using arrow-key provider selector,
-/// OpenRouter PKCE auto-callback, Browser+Key masked entry, RFC 8628 Device Flow,
-/// local Ollama auto-discovery, and live arrow-key model selection.
+/// Interactive raw-mode `/login [provider]` workflow. Supports direct provider target
+/// (`/login openrouter`) OR interactive arrow-key picker, verifying keys BEFORE saving!
 pub async fn run_interactive_login<W: Write>(
     writer: &mut W,
     dock: &mut InlineDock,
     theme: &mut ResolvedTheme,
     current_provider: &ProviderConfig,
+) -> Result<Option<ProviderConfig>> {
+    run_interactive_login_for(writer, dock, theme, current_provider, None).await
+}
+
+pub async fn run_interactive_login_for<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+    current_provider: &ProviderConfig,
+    preselected_provider: Option<&str>,
 ) -> Result<Option<ProviderConfig>> {
     let _ = write!(
         writer,
@@ -943,40 +1194,106 @@ pub async fn run_interactive_login<W: Write>(
     );
     let _ = writer.flush();
 
-    let statuses = provider_auth_status_list(&current_provider.name);
-    let items: Vec<SelectItem> = PROVIDER_PRESETS
+    let preset = if let Some(target) = preselected_provider.and_then(find_preset) {
+        target
+    } else {
+        let statuses = provider_auth_status_list(&current_provider.name);
+        let items: Vec<SelectItem> = PROVIDER_PRESETS
+            .iter()
+            .zip(statuses.iter())
+            .map(|(p, st)| {
+                let badge = match st.source.as_str() {
+                    "env" => format!("✓ env · {}", p.auth_badge),
+                    "saved" => format!("✓ saved · {}", p.auth_badge),
+                    "local" => p.auth_badge.to_string(),
+                    _ => p.auth_badge.to_string(),
+                };
+                let desc = if let Some(fp) = &st.fingerprint {
+                    format!("{} ({fp})", p.description)
+                } else {
+                    p.description.to_string()
+                };
+                SelectItem {
+                    id: p.id.to_string(),
+                    label: p.display_name.to_string(),
+                    badge,
+                    description: desc,
+                }
+            })
+            .collect();
+
+        let mut sel = SelectorState::new(
+            "Connect LLM Provider",
+            "Pick a provider · OpenRouter supports zero-copy-paste OAuth PKCE; API-key providers verify BEFORE saving",
+            items,
+            true,
+        );
+        sel.select_by_id(&current_provider.name);
+
+        let Some(chosen) = run_inline_selector(
+            writer,
+            dock,
+            theme,
+            &mut sel,
+            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+        )?
+        else {
+            clear_auth_status(writer);
+            return Ok(None);
+        };
+        let Some(p) = find_preset(&chosen.id) else {
+            clear_auth_status(writer);
+            return Ok(None);
+        };
+        p
+    };
+
+    let result = match preset.auth_mode {
+        AuthMode::OpenRouterPkce => login_openrouter_interactive(writer, dock, theme, preset).await,
+        AuthMode::BrowserApiKey => login_browser_key_interactive(writer, dock, theme, preset).await,
+        AuthMode::LocalNoKey => login_local_ollama_interactive(writer, dock, theme, preset).await,
+        AuthMode::CustomPkceOAuth => login_custom_pkce_interactive(writer, dock, theme).await,
+        AuthMode::DeviceCodeOAuth => login_device_flow_interactive(writer, dock, theme).await,
+        AuthMode::CustomOpenAi => login_custom_openai_interactive(writer, dock, theme).await,
+    };
+
+    clear_auth_status(writer);
+    result
+}
+
+/// Interactive `/login logout` credential revocation picker.
+pub fn run_interactive_logout<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+) -> Result<Option<String>> {
+    let saved = load_saved_credentials_map();
+    if saved.is_empty() {
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} No saved credentials in credentials.env.",
+                theme.muted("·")
+            ),
+        )?;
+        return Ok(None);
+    }
+    let items: Vec<SelectItem> = saved
         .iter()
-        .zip(statuses.iter())
-        .map(|(p, st)| {
-            let badge = match st.source.as_str() {
-                "env" => format!("✓ env · {}", p.auth_badge),
-                "saved" => format!("✓ saved · {}", p.auth_badge),
-                "local" => p.auth_badge.to_string(),
-                _ => p.auth_badge.to_string(),
-            };
-            let desc = if let Some(fp) = &st.fingerprint {
-                format!("{} ({fp})", p.description)
-            } else {
-                p.description.to_string()
-            };
-            SelectItem {
-                id: p.id.to_string(),
-                label: p.display_name.to_string(),
-                badge,
-                description: desc,
-            }
+        .map(|(k, v)| SelectItem {
+            id: k.clone(),
+            label: k.clone(),
+            badge: mask_key_fingerprint(v),
+            description: "Remove saved credential from ~/.config/arah-agent/credentials.env".into(),
         })
         .collect();
-
     let mut sel = SelectorState::new(
-        "Connect LLM Provider",
-        "Pick a provider · OpenRouter supports zero-copy-paste OAuth PKCE; API-key providers auto-open your dashboard",
+        "Remove Saved Credential",
+        "Select a key to revoke from credentials.env",
         items,
-        true,
+        false,
     );
-    sel.select_by_id(&current_provider.name);
-
-    let Some(chosen) = run_inline_selector(
+    let Some(picked) = run_inline_selector(
         writer,
         dock,
         theme,
@@ -984,25 +1301,18 @@ pub async fn run_interactive_login<W: Write>(
         None::<fn(&SelectItem, &mut ResolvedTheme)>,
     )?
     else {
-        clear_auth_status(writer);
         return Ok(None);
     };
-
-    let Some(preset) = find_preset(&chosen.id) else {
-        clear_auth_status(writer);
-        return Ok(None);
-    };
-
-    let result = match preset.auth_mode {
-        AuthMode::OpenRouterPkce => login_openrouter_interactive(writer, dock, theme, preset).await,
-        AuthMode::BrowserApiKey => login_browser_key_interactive(writer, dock, theme, preset).await,
-        AuthMode::LocalNoKey => login_local_ollama_interactive(writer, dock, theme, preset).await,
-        AuthMode::DeviceCodeOAuth => login_device_flow_interactive(writer, dock, theme).await,
-        AuthMode::CustomOpenAi => login_custom_openai_interactive(writer, dock, theme).await,
-    };
-
-    clear_auth_status(writer);
-    result
+    remove_credential(&picked.id)?;
+    dock.commit_above(
+        writer,
+        &format!(
+            "  {} Removed {} from credentials.env",
+            theme.ok("✓"),
+            picked.id
+        ),
+    )?;
+    Ok(Some(picked.id))
 }
 
 fn clear_auth_status<W: Write>(writer: &mut W) {
@@ -1020,23 +1330,38 @@ async fn login_openrouter_interactive<W: Write>(
     theme: &mut ResolvedTheme,
     preset: &ProviderPreset,
 ) -> Result<Option<ProviderConfig>> {
-    // Offer 1-click OAuth PKCE, existing key (if detected), or manual key paste
     let existing = resolve_existing_key(preset.default_env_key);
-    let mut method_items = vec![SelectItem {
-        id: "pkce".into(),
-        label: "Sign in with OpenRouter (Browser OAuth PKCE)".into(),
-        badge: "Recommended".into(),
-        description:
-            "Opens browser & receives API key automatically on 127.0.0.1 (zero copy-paste)".into(),
-    }];
+    let mut method_items = Vec::new();
     if let Some((ref k, src)) = existing {
         method_items.push(SelectItem {
-            id: "reuse".into(),
-            label: format!("Use existing key ({})", mask_key_fingerprint(k)),
+            id: "quick_activate".into(),
+            label: format!(
+                "Activate OpenRouter immediately ({})",
+                mask_key_fingerprint(k)
+            ),
             badge: format!("✓ {src}"),
-            description: "Keep existing OPENROUTER_API_KEY and choose model".into(),
+            description: format!(
+                "Switch to {} without re-authenticating",
+                preset.default_model
+            ),
+        });
+        method_items.push(SelectItem {
+            id: "reuse".into(),
+            label: format!(
+                "Verify existing key & pick model ({})",
+                mask_key_fingerprint(k)
+            ),
+            badge: format!("✓ {src}"),
+            description: "Keep existing OPENROUTER_API_KEY and browse live models".into(),
         });
     }
+    method_items.push(SelectItem {
+        id: "pkce".into(),
+        label: "Sign in with OpenRouter (Browser OAuth PKCE)".into(),
+        badge: "OAuth PKCE".into(),
+        description: "Opens browser & exchanges key automatically via 127.0.0.1 (zero copy-paste)"
+            .into(),
+    });
     method_items.push(SelectItem {
         id: "paste".into(),
         label: "Paste API key manually (SSH / headless)".into(),
@@ -1061,15 +1386,34 @@ async fn login_openrouter_interactive<W: Write>(
         return Ok(None);
     };
 
-    let api_key = match method.id.as_str() {
-        "reuse" => existing.map(|(k, _)| k).unwrap_or_default(),
+    if method.id == "quick_activate" {
+        let cfg = ProviderConfig {
+            name: preset.id.to_string(),
+            model: preset.default_model.to_string(),
+            api_base: preset.default_api_base.to_string(),
+            api_key_env: preset.default_env_key.to_string(),
+            ..Default::default()
+        };
+        let cfg_path = persist_provider_config(&cfg)?;
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Switched to {} · {} (saved to {})",
+                theme.ok("✓"),
+                theme.bold(&cfg.name),
+                theme.accent(&cfg.model),
+                theme.muted(&cfg_path.display().to_string())
+            ),
+        )?;
+        return Ok(Some(cfg));
+    }
+
+    let (api_key, should_save) = match method.id.as_str() {
+        "reuse" => (existing.map(|(k, _)| k).unwrap_or_default(), false),
         "paste" => {
             let opened = open_in_browser(preset.dashboard_url);
             let hint = if opened {
-                format!(
-                    "Opened {} in browser · paste sk-or-v1-... below",
-                    preset.dashboard_url
-                )
+                format!("Opened {} · paste sk-or-v1-... below", preset.dashboard_url)
             } else {
                 format!("Create key at {} · paste below", preset.dashboard_url)
             };
@@ -1078,27 +1422,23 @@ async fn login_openrouter_interactive<W: Write>(
             else {
                 return Ok(None);
             };
-            let saved_at = save_credential(preset.default_env_key, &k)?;
-            dock.commit_above(
-                writer,
-                &format!(
-                    "  {} Saved {} to {} (0600)",
-                    theme.ok("✓"),
-                    preset.default_env_key,
-                    saved_at.display()
-                ),
-            )?;
-            k
+            (k, true)
         }
         _ => {
             let mut server =
                 LoopbackPkceServer::start_openrouter("https://openrouter.ai/auth").await?;
             let opened = open_in_browser(&server.launch_url);
-            let clickable = osc8_hyperlink(&server.launch_url, &server.launch_url);
+            // On headless/SSH show the real public authorize URL instead of unreachable 127.0.0.1!
+            let display_url = if opened {
+                &server.launch_url
+            } else {
+                &server.authorize_url
+            };
+            let clickable = osc8_hyperlink(display_url, display_url);
             dock.commit_above(
                 writer,
                 &format!(
-                    "  {} {}\n  {} Local callback: {}",
+                    "  {} {}\n  {} Callback: {} (or paste a redirect URL / sk-or-... key directly)",
                     theme.accent("→"),
                     if opened {
                         format!("Opened OpenRouter sign-in in your browser ({clickable})")
@@ -1110,63 +1450,74 @@ async fn login_openrouter_interactive<W: Write>(
                 ),
             )?;
 
-            // Wait for callback with live Braille spinner + Esc cancel + 'k' manual fallback
             let deadline = Instant::now() + Duration::from_secs(300);
             let mut frame_i = 0usize;
             let mut got_code: Option<String> = None;
+            let mut pasted_direct_key: Option<String> = None;
             let mut switch_to_paste = false;
+            let mut callback_err: Option<anyhow::Error> = None;
+
             loop {
                 if let Ok(res) = server.rx.try_recv() {
-                    got_code = Some(res?);
+                    match res {
+                        Ok(c) => got_code = Some(c),
+                        Err(e) => callback_err = Some(e),
+                    }
                     break;
                 }
                 if Instant::now() >= deadline {
-                    server.shutdown();
-                    dock.commit_above(
-                        writer,
-                        &format!(
-                            "  {} OAuth login timed out after 5 minutes.",
-                            theme.warn("!")
-                        ),
-                    )?;
-                    return Ok(None);
+                    callback_err = Some(anyhow::anyhow!("OAuth login timed out after 5 minutes"));
+                    break;
                 }
                 let (w, _) = terminal_size_clamped();
                 let sp = BRAILLE_SPINNER[frame_i % BRAILLE_SPINNER.len()];
                 frame_i += 1;
+                let msg = truncate_to_width(
+                    "Waiting for OpenRouter browser auth (paste URL/key · k: manual · Esc: cancel)",
+                    w.saturating_sub(6),
+                );
                 dock.paint(
                     writer,
                     &DockFrame {
                         lines: vec![format!(
-                            "  {} {}  {}",
+                            "  {} {}",
                             theme.accent(sp),
-                            theme.paint(
-                                &theme.fg_sgr,
-                                "Waiting for OpenRouter browser authorization..."
-                            ),
-                            theme.dim(&truncate_to_width(
-                                "(k: paste key · Esc: cancel)",
-                                w.saturating_sub(54)
-                            ))
+                            theme.paint(&theme.fg_sgr, &msg)
                         )],
                         cursor: None,
                     },
                 )?;
-                if event::poll(Duration::from_millis(90))?
-                    && let Event::Key(k) = event::read()?
-                    && k.kind == KeyEventKind::Press
-                {
-                    match (k.code, k.modifiers) {
-                        (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            dock.clear(writer)?;
-                            server.shutdown();
-                            return Ok(None);
+                if event::poll(Duration::from_millis(90))? {
+                    match event::read()? {
+                        Event::Key(k) if k.kind == KeyEventKind::Press => {
+                            match (k.code, k.modifiers) {
+                                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                    dock.clear(writer)?;
+                                    server.shutdown();
+                                    return Ok(None);
+                                }
+                                (KeyCode::Char('k') | KeyCode::Char('K'), KeyModifiers::NONE) => {
+                                    switch_to_paste = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                        (KeyCode::Char('k') | KeyCode::Char('K'), KeyModifiers::NONE) => {
-                            dock.clear(writer)?;
-                            switch_to_paste = true;
-                            break;
+                        Event::Paste(raw) => {
+                            if let Some(parsed) = parse_pasted_oauth_or_key(&raw) {
+                                match parsed {
+                                    PastedAuthInput::ApiKey(k) => {
+                                        pasted_direct_key = Some(k);
+                                        break;
+                                    }
+                                    PastedAuthInput::AuthCode(c) => {
+                                        got_code = Some(c);
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        Event::Resize(new_w, _) => dock.handle_resize(new_w as usize),
                         _ => {}
                     }
                 }
@@ -1175,7 +1526,12 @@ async fn login_openrouter_interactive<W: Write>(
             let verifier = server.pkce.verifier.clone();
             server.shutdown();
 
-            if switch_to_paste {
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Some(k) = pasted_direct_key {
+                (k, true)
+            } else if switch_to_paste {
                 let Some(k) = run_secret_prompt(
                     writer,
                     dock,
@@ -1187,23 +1543,13 @@ async fn login_openrouter_interactive<W: Write>(
                 else {
                     return Ok(None);
                 };
-                let saved_at = save_credential(preset.default_env_key, &k)?;
-                dock.commit_above(
-                    writer,
-                    &format!(
-                        "  {} Saved {} to {} (0600)",
-                        theme.ok("✓"),
-                        preset.default_env_key,
-                        saved_at.display()
-                    ),
-                )?;
-                k
+                (k, true)
             } else {
                 let code = got_code.ok_or_else(|| anyhow::anyhow!("missing PKCE code"))?;
                 dock.commit_above(
                     writer,
                     &format!(
-                        "  {} Authorization received — exchanging PKCE verifier for API key...",
+                        "  {} Authorization received — exchanging PKCE S256 verifier for API key...",
                         theme.accent("→")
                     ),
                 )?;
@@ -1213,17 +1559,7 @@ async fn login_openrouter_interactive<W: Write>(
                     &verifier,
                 )
                 .await?;
-                let saved_at = save_credential(preset.default_env_key, &key)?;
-                dock.commit_above(
-                    writer,
-                    &format!(
-                        "  {} OpenRouter connected ({}) · saved to {} (0600)",
-                        theme.ok("✓"),
-                        mask_key_fingerprint(&key),
-                        saved_at.display()
-                    ),
-                )?;
-                key
+                (key, true)
             }
         }
     };
@@ -1237,6 +1573,7 @@ async fn login_openrouter_interactive<W: Write>(
         preset.default_env_key,
         preset.default_model,
         Some(&api_key),
+        should_save,
     )
     .await
 }
@@ -1251,14 +1588,24 @@ async fn login_browser_key_interactive<W: Write>(
     let mut choices = Vec::new();
     if let Some((ref k, src)) = existing {
         choices.push(SelectItem {
+            id: "quick_activate".into(),
+            label: format!(
+                "Activate {} immediately ({})",
+                preset.display_name,
+                mask_key_fingerprint(k)
+            ),
+            badge: format!("✓ {src}"),
+            description: format!("Switch to {} without re-pasting key", preset.default_model),
+        });
+        choices.push(SelectItem {
             id: "reuse".into(),
             label: format!(
-                "Use detected {} ({})",
+                "Verify {} & pick model ({})",
                 preset.default_env_key,
                 mask_key_fingerprint(k)
             ),
             badge: format!("✓ {src}"),
-            description: "Verify key and pick model immediately".into(),
+            description: "Query live /models and choose a model".into(),
         });
     }
     choices.push(SelectItem {
@@ -1273,9 +1620,9 @@ async fn login_browser_key_interactive<W: Write>(
     choices.push(SelectItem {
         id: "paste_only".into(),
         label: "I already have an API key — paste now".into(),
-        badge: "Masked".into(),
+        badge: "Verify first".into(),
         description: format!(
-            "Saved with 0600 permissions under {}",
+            "Verified live BEFORE saving under {} (0600)",
             preset.default_env_key
         ),
     });
@@ -1283,7 +1630,7 @@ async fn login_browser_key_interactive<W: Write>(
     let mut sel = SelectorState::new(
         format!("{} Sign-In", preset.display_name),
         format!(
-            "{} uses API keys for third-party harnesses (no public zero-secret OAuth)",
+            "{} uses API keys for third-party harnesses (verified live before saving)",
             preset.display_name
         ),
         choices,
@@ -1300,8 +1647,30 @@ async fn login_browser_key_interactive<W: Write>(
         return Ok(None);
     };
 
-    let api_key = if mode.id == "reuse" {
-        existing.map(|(k, _)| k).unwrap_or_default()
+    if mode.id == "quick_activate" {
+        let cfg = ProviderConfig {
+            name: preset.id.to_string(),
+            model: preset.default_model.to_string(),
+            api_base: preset.default_api_base.to_string(),
+            api_key_env: preset.default_env_key.to_string(),
+            ..Default::default()
+        };
+        let cfg_path = persist_provider_config(&cfg)?;
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Switched to {} · {} (saved to {})",
+                theme.ok("✓"),
+                theme.bold(&cfg.name),
+                theme.accent(&cfg.model),
+                theme.muted(&cfg_path.display().to_string())
+            ),
+        )?;
+        return Ok(Some(cfg));
+    }
+
+    let (api_key, should_save) = if mode.id == "reuse" {
+        (existing.map(|(k, _)| k).unwrap_or_default(), false)
     } else {
         if mode.id == "browser" {
             let opened = open_in_browser(preset.dashboard_url);
@@ -1326,24 +1695,13 @@ async fn login_browser_key_interactive<W: Write>(
             dock,
             theme,
             &format!("{} ({})", preset.display_name, preset.default_env_key),
-            "Masked input · supports paste · verified against provider before saving",
+            "Masked input · verified against provider BEFORE overwriting saved keys",
             false,
         )?
         else {
             return Ok(None);
         };
-        let saved_at = save_credential(preset.default_env_key, &k)?;
-        dock.commit_above(
-            writer,
-            &format!(
-                "  {} Saved {} ({}) to {} (0600)",
-                theme.ok("✓"),
-                preset.default_env_key,
-                mask_key_fingerprint(&k),
-                saved_at.display()
-            ),
-        )?;
-        k
+        (k, true)
     };
 
     finish_model_pick_and_save(
@@ -1355,6 +1713,7 @@ async fn login_browser_key_interactive<W: Write>(
         preset.default_env_key,
         preset.default_model,
         Some(&api_key),
+        should_save,
     )
     .await
 }
@@ -1390,6 +1749,171 @@ async fn login_local_ollama_interactive<W: Write>(
         "",
         preset.default_model,
         None,
+        false,
+    )
+    .await
+}
+
+/// Interactive RFC 7636 OAuth 2.0 PKCE S256 login for enterprise/team gateways.
+async fn login_custom_pkce_interactive<W: Write>(
+    writer: &mut W,
+    dock: &mut InlineDock,
+    theme: &mut ResolvedTheme,
+) -> Result<Option<ProviderConfig>> {
+    let Some(auth_ep) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OAuth Authorization URL (RFC 7636)",
+        "e.g. https://auth.example.com/oauth2/authorize",
+        "",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(token_ep) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OAuth Token Endpoint URL",
+        "e.g. https://auth.example.com/oauth2/token",
+        "",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(client_id) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OAuth Public Client ID",
+        "Public PKCE client_id registered for http://127.0.0.1:<port>/callback",
+        "",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(scope) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OAuth Scope",
+        "Space-separated scopes (press Enter for 'openid profile')",
+        "openid profile",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(api_base) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OpenAI-Compatible Inference Base URL",
+        "e.g. https://llm.example.com/v1",
+        "",
+    )?
+    else {
+        return Ok(None);
+    };
+    if !auth_ep.starts_with("https://")
+        || !token_ep.starts_with("http")
+        || client_id.is_empty()
+        || !api_base.starts_with("http")
+    {
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} All OAuth URLs and client_id must be valid.",
+                theme.error("✗")
+            ),
+        )?;
+        return Ok(None);
+    }
+
+    let mut server = LoopbackPkceServer::start_with_state(&auth_ep, &client_id, &scope).await?;
+    let opened = open_in_browser(&server.launch_url);
+    let url_to_show = if opened {
+        &server.launch_url
+    } else {
+        &server.authorize_url
+    };
+    let link = osc8_hyperlink(url_to_show, url_to_show);
+    dock.commit_above(
+        writer,
+        &format!(
+            "  {} {}",
+            theme.accent("→"),
+            if opened {
+                format!("Opened OAuth PKCE login in browser ({link})")
+            } else {
+                format!("Open this link to sign in: {link}")
+            }
+        ),
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut frame_i = 0usize;
+    let code_res: Result<String> = loop {
+        if let Ok(r) = server.rx.try_recv() {
+            break r;
+        }
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!("OAuth PKCE login timed out"));
+        }
+        let (w, _) = terminal_size_clamped();
+        let sp = BRAILLE_SPINNER[frame_i % BRAILLE_SPINNER.len()];
+        frame_i += 1;
+        let msg = truncate_to_width(
+            "Waiting for OAuth PKCE callback (Esc to cancel)",
+            w.saturating_sub(6),
+        );
+        dock.paint(
+            writer,
+            &DockFrame {
+                lines: vec![format!(
+                    "  {} {}",
+                    theme.accent(sp),
+                    theme.paint(&theme.fg_sgr, &msg)
+                )],
+                cursor: None,
+            },
+        )?;
+        if event::poll(Duration::from_millis(90))? {
+            match event::read()? {
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && matches!(
+                            (k.code, k.modifiers),
+                            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                        ) =>
+                {
+                    dock.clear(writer)?;
+                    server.shutdown();
+                    return Ok(None);
+                }
+                Event::Resize(nw, _) => dock.handle_resize(nw as usize),
+                _ => {}
+            }
+        }
+    };
+    dock.clear(writer)?;
+    let verifier = server.pkce.verifier.clone();
+    let cb_url = server.callback_url.clone();
+    server.shutdown();
+
+    let code = code_res?;
+    let token = exchange_oauth_pkce_token(&token_ep, &client_id, &code, &cb_url, &verifier).await?;
+
+    finish_model_pick_and_save(
+        writer,
+        dock,
+        theme,
+        "custom",
+        &api_base,
+        "ARAH_AGENT_API_KEY",
+        "",
+        Some(&token),
+        true,
     )
     .await
 }
@@ -1410,9 +1934,6 @@ async fn login_device_flow_interactive<W: Write>(
     else {
         return Ok(None);
     };
-    if device_ep.is_empty() {
-        return Ok(None);
-    }
     let Some(token_ep) = run_text_prompt(
         writer,
         dock,
@@ -1435,6 +1956,17 @@ async fn login_device_flow_interactive<W: Write>(
     else {
         return Ok(None);
     };
+    let Some(scope) = run_text_prompt(
+        writer,
+        dock,
+        theme,
+        "OAuth Scope (optional)",
+        "Press Enter for 'openid profile' or clear for IdP default",
+        "openid profile",
+    )?
+    else {
+        return Ok(None);
+    };
     let Some(api_base) = run_text_prompt(
         writer,
         dock,
@@ -1447,7 +1979,22 @@ async fn login_device_flow_interactive<W: Write>(
         return Ok(None);
     };
 
-    let dc = request_device_code(&device_ep, &client_id, "openid profile offline_access").await?;
+    if !device_ep.starts_with("http")
+        || !token_ep.starts_with("http")
+        || client_id.is_empty()
+        || !api_base.starts_with("http")
+    {
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Invalid device-flow URL or empty client_id.",
+                theme.error("✗")
+            ),
+        )?;
+        return Ok(None);
+    }
+
+    let dc = request_device_code(&device_ep, &client_id, &scope).await?;
     let launch = dc
         .verification_uri_complete
         .as_deref()
@@ -1469,58 +2016,63 @@ async fn login_device_flow_interactive<W: Write>(
     let deadline = Instant::now() + Duration::from_secs(dc.expires_in.min(900));
     let mut next_poll = Instant::now() + interval;
     let mut frame_i = 0usize;
-    let token = loop {
+    let token_res: Result<String> = loop {
         if Instant::now() >= deadline {
-            dock.clear(writer)?;
-            bail!("device authorization timed out");
+            break Err(anyhow::anyhow!("device authorization timed out"));
         }
         if Instant::now() >= next_poll {
-            match poll_device_token_once(&token_ep, &client_id, &dc.device_code).await? {
-                DevicePollStep::AccessToken(t) => break t,
-                DevicePollStep::Pending => {
+            match poll_device_token_once(&token_ep, &client_id, &dc.device_code).await {
+                Ok(DevicePollStep::AccessToken(t)) => break Ok(t),
+                Ok(DevicePollStep::Pending) => {
                     next_poll = Instant::now() + interval;
                 }
-                DevicePollStep::SlowDown => {
+                Ok(DevicePollStep::SlowDown) => {
                     interval += Duration::from_secs(5);
                     next_poll = Instant::now() + interval;
                 }
+                Err(e) => break Err(e),
             }
         }
+        let (w, _) = terminal_size_clamped();
         let sp = BRAILLE_SPINNER[frame_i % BRAILLE_SPINNER.len()];
         frame_i += 1;
+        let msg = truncate_to_width(
+            &format!(
+                "Waiting for device approval (code {}) · Esc cancel",
+                dc.user_code
+            ),
+            w.saturating_sub(6),
+        );
         dock.paint(
             writer,
             &DockFrame {
                 lines: vec![format!(
-                    "  {} Waiting for device approval (code {}) · Esc cancel",
+                    "  {} {}",
                     theme.accent(sp),
-                    theme.bold(&dc.user_code)
+                    theme.paint(&theme.fg_sgr, &msg)
                 )],
                 cursor: None,
             },
         )?;
-        if event::poll(Duration::from_millis(120))?
-            && let Event::Key(k) = event::read()?
-            && k.kind == KeyEventKind::Press
-            && matches!(
-                (k.code, k.modifiers),
-                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
-            )
-        {
-            dock.clear(writer)?;
-            return Ok(None);
+        if event::poll(Duration::from_millis(120))? {
+            match event::read()? {
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && matches!(
+                            (k.code, k.modifiers),
+                            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                        ) =>
+                {
+                    dock.clear(writer)?;
+                    return Ok(None);
+                }
+                Event::Resize(nw, _) => dock.handle_resize(nw as usize),
+                _ => {}
+            }
         }
     };
     dock.clear(writer)?;
-    let saved_at = save_credential("ARAH_AGENT_API_KEY", &token)?;
-    dock.commit_above(
-        writer,
-        &format!(
-            "  {} Device flow approved · saved token to {} (0600)",
-            theme.ok("✓"),
-            saved_at.display()
-        ),
-    )?;
+    let token = token_res?;
 
     finish_model_pick_and_save(
         writer,
@@ -1531,6 +2083,7 @@ async fn login_device_flow_interactive<W: Write>(
         "ARAH_AGENT_API_KEY",
         "",
         Some(&token),
+        true,
     )
     .await
 }
@@ -1558,22 +2111,21 @@ async fn login_custom_openai_interactive<W: Write>(
         )?;
         return Ok(None);
     }
-    let key = run_secret_prompt(
+    let Some(key_val) = run_secret_prompt(
         writer,
         dock,
         theme,
         "API Key (optional for local servers)",
         "Leave empty and press Enter if your local server needs no key",
         true,
-    )?;
-    let Some(key_val) = key else {
+    )?
+    else {
         return Ok(None);
     };
-    let env_key = if key_val.is_empty() {
-        String::new()
+    let (env_key, should_save) = if key_val.is_empty() {
+        (String::new(), false)
     } else {
-        let _ = save_credential("ARAH_AGENT_API_KEY", &key_val)?;
-        "ARAH_AGENT_API_KEY".to_string()
+        ("ARAH_AGENT_API_KEY".to_string(), true)
     };
     finish_model_pick_and_save(
         writer,
@@ -1588,12 +2140,13 @@ async fn login_custom_openai_interactive<W: Write>(
         } else {
             Some(key_val.as_str())
         },
+        should_save,
     )
     .await
 }
 
-/// Verifies credentials live, discovers models, runs interactive arrow-key model selector,
-/// and persists `~/.config/arah-agent/config.toml`.
+/// Verifies credentials live BEFORE saving to disk, discovers models, runs interactive
+/// arrow-key model selector, warns if a shell env var shadows `credentials.env`, and saves config.
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_model_pick_and_save<W: Write>(
     writer: &mut W,
@@ -1604,14 +2157,17 @@ pub async fn finish_model_pick_and_save<W: Write>(
     api_key_env: &str,
     default_model: &str,
     api_key: Option<&str>,
+    save_new_credential: bool,
 ) -> Result<Option<ProviderConfig>> {
+    let (w, _) = terminal_size_clamped();
+    let probe_msg = truncate_to_width(
+        &format!("Verifying connection & discovering models from {api_base}..."),
+        w.saturating_sub(6),
+    );
     dock.paint(
         writer,
         &DockFrame {
-            lines: vec![format!(
-                "  {} Verifying connection & discovering models from {api_base}...",
-                theme.accent("⠋")
-            )],
+            lines: vec![format!("  {} {probe_msg}", theme.accent("⠋"))],
             cursor: None,
         },
     )?;
@@ -1630,21 +2186,55 @@ pub async fn finish_model_pick_and_save<W: Write>(
             dock.commit_above(
                 writer,
                 &format!(
-                    "  {} Provider rejected credentials ({msg}). Check your key and try /login again.",
+                    "  {} Provider rejected credentials ({msg}). Existing saved keys were NOT overwritten.",
                     theme.error("✗")
                 ),
             )?;
             return Ok(None);
         }
-        ModelDiscoveryResult::OfflineFallback(m) => (
+        ModelDiscoveryResult::NotSupported(m) => (
             m,
             format!(
-                "{} Could not reach /models right now — showing curated models",
-                theme.warn("!")
+                "{} Endpoint does not expose /models (HTTP 404/405) — showing curated models",
+                theme.muted("·")
             ),
+        ),
+        ModelDiscoveryResult::OfflineFallback { models: m, reason } => (
+            m,
+            format!("{} {reason} — showing curated models", theme.warn("!")),
         ),
     };
     dock.commit_above(writer, &format!("  {status_note}"))?;
+
+    // Save the verified credential ONLY after passing auth check (never clobbering on 401!)
+    if save_new_credential
+        && !api_key_env.is_empty()
+        && let Some(k) = api_key.filter(|s| !s.is_empty())
+    {
+        let saved_at = save_credential(api_key_env, k)?;
+        dock.commit_above(
+            writer,
+            &format!(
+                "  {} Saved {} ({}) to {} (0600)",
+                theme.ok("✓"),
+                api_key_env,
+                mask_key_fingerprint(k),
+                saved_at.display()
+            ),
+        )?;
+        if let Ok(env_val) = std::env::var(api_key_env)
+            && !env_val.trim().is_empty()
+            && env_val.trim() != k.trim()
+        {
+            dock.commit_above(
+                writer,
+                &format!(
+                    "  {} Note: ${api_key_env} is exported in your current shell and overrides credentials.env — run `unset {api_key_env}` to use the newly saved key.",
+                    theme.warn("!")
+                ),
+            )?;
+        }
+    }
 
     let chosen_model = if models.is_empty() {
         let Some(m) = run_text_prompt(
@@ -1765,6 +2355,7 @@ pub async fn run_interactive_model_picker<W: Write>(
         &current.api_key_env,
         &current.model,
         key.as_deref(),
+        false,
     )
     .await
 }

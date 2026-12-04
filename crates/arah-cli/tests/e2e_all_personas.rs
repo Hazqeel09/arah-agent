@@ -2339,9 +2339,14 @@ async fn uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_co
         .unwrap();
     assert!(loc.starts_with("https://openrouter.ai/auth?callback_url="));
 
-    // Simulate browser returning from OpenRouter to /callback?code=auth_code_999
+    // Simulate browser returning from OpenRouter to callback_url (&code=auth_code_999 because callback_url embeds ?state=<nonce>)
+    let sep = if server.callback_url.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
     let cb_resp = no_redir
-        .get(format!("{}?code=auth_code_999", server.callback_url))
+        .get(format!("{}{sep}code=auth_code_999", server.callback_url))
         .send()
         .await
         .unwrap();
@@ -2571,4 +2576,220 @@ async fn uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_co
         !WEB_CONSOLE_HTML.contains("—"),
         "no em dashes in product UI copy"
     );
+}
+
+#[tokio::test]
+async fn uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_abort_and_live_rpcs()
+{
+    use arah_cli::auth::{
+        ModelDiscoveryResult, PastedAuthInput, discover_provider_models, exchange_oauth_pkce_token,
+        parse_pasted_oauth_or_key,
+    };
+    use arah_cli::chat::expand_at_file_mentions;
+    use arah_config::ProviderConfig;
+    use arah_core::{MockProvider, ModelResponse, StreamEvent};
+    use arah_types::ToolCallRequest;
+    use axum::{Json, Router, http::StatusCode, routing::get, routing::post};
+    use tokio::sync::watch;
+
+    // 1. Real `@file` attachment injection + path traversal & binary rejection
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    fs::write(ws.join("src/bin.dat"), b"\x00\x01\x02ELF").unwrap();
+    fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+
+    let (augmented, attached) = expand_at_file_mentions(
+        &ws,
+        "Explain @src/lib.rs and ignore @src/bin.dat and @../outside/secret.txt",
+    );
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].0, "src/lib.rs");
+    assert!(augmented.contains("<attached_file path=\"src/lib.rs\">"));
+    assert!(augmented.contains("pub fn answer() -> u32 { 42 }"));
+    assert!(!augmented.contains("OUTSIDE_SECRET"));
+
+    // 2. OpenRouter `/auth/key` rejects bogus key EVEN WHEN public `/models` returns 200!
+    //    AND Gemini HTTP 400 `API_KEY_INVALID` classified as Unauthorized!
+    //    AND standard RFC 7636 `exchange_oauth_pkce_token` works!
+    let auth_router = Router::new()
+        .route(
+            "/or/auth/key",
+            get(|h: axum::http::HeaderMap| async move {
+                let auth = h
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-or-real" {
+                    (StatusCode::OK, Json(json!({"data": {"label": "ok"}})))
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key"})))
+                }
+            }),
+        )
+        .route(
+            "/or/models",
+            get(|| async {
+                (StatusCode::OK, Json(json!({"data": [{"id": "deepseek/v3"}]})))
+            }),
+        )
+        .route(
+            "/gemini/models",
+            get(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"status": "INVALID_ARGUMENT", "message": "API_KEY_INVALID"}})),
+                )
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async {
+                (StatusCode::OK, Json(json!({"access_token": "oauth_pkce_tok_77"})))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, auth_router).await;
+    });
+
+    let or_bad = discover_provider_models(
+        "openrouter",
+        &format!("http://{addr}/or"),
+        Some("sk-or-bogus"),
+    )
+    .await;
+    assert!(
+        matches!(or_bad, ModelDiscoveryResult::Unauthorized(_)),
+        "bogus OpenRouter key MUST be caught by /auth/key even when /models is 200, got: {or_bad:?}"
+    );
+    let or_ok = discover_provider_models(
+        "openrouter",
+        &format!("http://{addr}/or"),
+        Some("sk-or-real"),
+    )
+    .await;
+    assert!(matches!(or_ok, ModelDiscoveryResult::Verified(_)));
+
+    let gem_bad =
+        discover_provider_models("gemini", &format!("http://{addr}/gemini"), Some("AIzaBad")).await;
+    assert!(
+        matches!(gem_bad, ModelDiscoveryResult::Unauthorized(_)),
+        "Gemini HTTP 400 API_KEY_INVALID must be Unauthorized, got: {gem_bad:?}"
+    );
+
+    let pkce_tok = exchange_oauth_pkce_token(
+        &format!("http://{addr}/oauth/token"),
+        "cid",
+        "code123",
+        "http://127.0.0.1:9999/callback",
+        "verifier123",
+    )
+    .await
+    .unwrap();
+    assert_eq!(pkce_tok, "oauth_pkce_tok_77");
+    srv.abort();
+
+    assert!(matches!(
+        parse_pasted_oauth_or_key("\n  sk-or-v1-direct \n"),
+        Some(PastedAuthInput::ApiKey(k)) if k == "sk-or-v1-direct"
+    ));
+    assert!(matches!(
+        parse_pasted_oauth_or_key("http://127.0.0.1:1234/callback?state=s&code=abc999"),
+        Some(PastedAuthInput::AuthCode(c)) if c == "abc999"
+    ));
+
+    // 3. Live `set_active_provider`, `switch_session`, `list_gates`/`list_guards` RPCs,
+    //    real `StreamEvent::{TurnStart, ToolStart, ToolEnd}` + cooperative `AbortSignal`!
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(ws.clone()),
+        include_user_global: false,
+        cli_overrides: vec!["remote.port=0".into()],
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(&ws, opts).await.unwrap());
+
+    app.set_active_provider(ProviderConfig {
+        name: "deepseek".into(),
+        model: "deepseek-reasoner".into(),
+        api_base: "https://api.deepseek.com/v1".into(),
+        api_key_env: "DEEPSEEK_API_KEY".into(),
+        ..Default::default()
+    });
+    let doc = app.doctor_report().await;
+    assert_eq!(doc["provider"]["name"], json!("deepseek"));
+    assert_eq!(doc["provider"]["model"], json!("deepseek-reasoner"));
+
+    let orig_sess = app.session.read().unwrap().session_id().to_string();
+    let new_sess = app.switch_session(None).unwrap();
+    assert_ne!(orig_sess, new_sess);
+
+    let events_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ev_c = Arc::clone(&events_seen);
+    let sink: arah_core::StreamSink = Arc::new(move |ev: StreamEvent| {
+        let tag = match ev {
+            StreamEvent::TurnStart { turn } => format!("turn:{turn}"),
+            StreamEvent::ToolStart { name } => format!("tool_start:{name}"),
+            StreamEvent::ToolEnd { name, ok, .. } => format!("tool_end:{name}:{ok}"),
+            _ => return,
+        };
+        ev_c.lock().unwrap().push(tag);
+    });
+    let mock = Arc::new(MockProvider::new(vec![
+        ModelResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCallRequest {
+                call_id: "c1".into(),
+                name: "watchdog_status".into(),
+                arguments: json!({}),
+            }],
+            finish_reason: "tool_calls".into(),
+            reasoning_content: None,
+            thinking_signature: None,
+            usage: Default::default(),
+        },
+        ModelResponse::text_only("All clear."),
+    ]));
+    let out = app
+        .run_prompt_streaming_abortable("check", None, Some(mock), Some(sink), None)
+        .await
+        .unwrap();
+    assert_eq!(out.final_response, "All clear.");
+    let tags = events_seen.lock().unwrap().clone();
+    assert!(tags.iter().any(|t| t == "turn:1"));
+    assert!(tags.iter().any(|t| t == "tool_start:watchdog_status"));
+    assert!(tags.iter().any(|t| t == "tool_end:watchdog_status:true"));
+
+    let (abort_tx, abort_rx) = watch::channel(true);
+    let _ = abort_tx;
+    let mock2 = Arc::new(MockProvider::new(vec![ModelResponse::text_only("never")]));
+    let cancel_err = app
+        .run_prompt_streaming_abortable("cancelled turn", None, Some(mock2), None, Some(abort_rx))
+        .await;
+    assert!(cancel_err.is_err());
+
+    let daemon = app.start_remote_daemon().await.unwrap();
+    let tok = daemon.state.issue_pairing_token(Some(60)).await;
+    let mut client = RemoteClient::connect(&daemon.ws_url(), &tok).await.unwrap();
+    let _ = client
+        .rpc(
+            "open_gate",
+            json!({"run_id": "r_ui", "gate_id": "g_ui", "prompt": "Ship v0.3?"}),
+        )
+        .await
+        .unwrap();
+    let gates = client.rpc("list_gates", json!({})).await.unwrap();
+    assert_eq!(gates.as_array().unwrap().len(), 1);
+    assert_eq!(gates[0]["gate_id"], json!("g_ui"));
+    let guards = client.rpc("list_guards", json!({})).await.unwrap();
+    assert!(guards["guards"].is_array());
+
+    client.close().await;
+    daemon.stop().await;
+    app.shutdown().await.unwrap();
 }

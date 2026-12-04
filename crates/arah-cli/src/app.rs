@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use arah_config::{Config, ConfigLoadResult, LoadOptions, load_config};
+use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
-    AgentLoop, ContextManager, ContinualHarness, HashlineEditor, InternalVFS, LlmProvider,
-    LoopTurnOutcome, SessionStore, StreamSink, SubagentSupervisor, ToolExecutionPipeline,
-    TtsrEngine, build_provider, resolve_api_key,
+    AbortSignal, AgentLoop, ContextManager, ContinualHarness, HashlineEditor, InternalVFS,
+    LlmProvider, LoopTurnOutcome, SessionStore, StreamSink, SubagentSupervisor,
+    ToolExecutionPipeline, TtsrEngine, build_provider, resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -25,6 +25,7 @@ use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 pub struct ArahAgentApp {
     pub config: Config,
+    pub active_provider: RwLock<ProviderConfig>,
     pub load_result: ConfigLoadResult,
     pub workspace: PathBuf,
     pub services: Arc<CoreServices>,
@@ -135,8 +136,10 @@ impl ArahAgentApp {
 
         loader.load_selected(&selected, &config).await?;
 
+        let active_provider = RwLock::new(config.provider.clone());
         Ok(Self {
             config,
+            active_provider,
             load_result,
             workspace: ws,
             services,
@@ -144,6 +147,37 @@ impl ArahAgentApp {
             session,
             fleet: FleetRegistry::with_defaults(),
         })
+    }
+
+    /// Reads the live active provider config (kept in sync across `/login`, `/model`, `/doctor`, `/daemon`).
+    pub fn current_provider(&self) -> ProviderConfig {
+        self.active_provider
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.config.provider.clone())
+    }
+
+    /// Updates the live active provider config across all app surfaces (`/doctor`, `/inspect`, `/daemon`).
+    pub fn set_active_provider(&self, cfg: ProviderConfig) {
+        if let Ok(mut g) = self.active_provider.write() {
+            *g = cfg;
+        }
+    }
+
+    /// Hot-switches the active JSONL session store in-place (preserving shared VFS & pipeline locks).
+    pub fn switch_session(&self, session_id: Option<&str>) -> Result<String> {
+        let opened = SessionStore::open_or_create(
+            self.sessions_dir(),
+            session_id,
+            &format!("arah-agent ({})", self.config.profile.name),
+        )?;
+        let new_id = opened.session_id().to_string();
+        let mut guard = self
+            .session
+            .write()
+            .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+        *guard = opened;
+        Ok(new_id)
     }
 
     pub async fn inspect(&self) -> InspectionReport {
@@ -179,13 +213,14 @@ impl ArahAgentApp {
         let dag_tasks = self.services.dag.list_tasks(None);
         let unresolved_gates = self.services.dag.unresolved_gate_count().unwrap_or(0);
         let subagents = self.services.subagents.list().await;
-        let cred_configured = if self.config.provider.name == "mock"
-            || self.config.provider.name == "ollama"
-            || self.config.provider.api_key_env.trim().is_empty()
+        let cur_provider = self.current_provider();
+        let cred_configured = if cur_provider.name == "mock"
+            || cur_provider.name == "ollama"
+            || cur_provider.api_key_env.trim().is_empty()
         {
             true
         } else {
-            resolve_api_key(&self.config.provider.api_key_env, None).is_some()
+            resolve_api_key(&cur_provider.api_key_env, None).is_some()
         };
         let config_diags: Vec<String> = self
             .load_result
@@ -208,9 +243,9 @@ impl ArahAgentApp {
             "config_valid": self.load_result.ok(),
             "config_diagnostics": config_diags,
             "provider": {
-                "name": self.config.provider.name,
-                "model": self.config.provider.model,
-                "api_base": self.config.provider.api_base,
+                "name": cur_provider.name,
+                "model": cur_provider.model,
+                "api_base": cur_provider.api_base,
                 "credentials_present": cred_configured,
             },
             "loaded_plugins": summary["loaded_plugins"],
@@ -275,13 +310,14 @@ impl ArahAgentApp {
                 .ok()
                 .map(|h| h.python_executable.display().to_string())
         };
+        let cur_provider = self.current_provider();
         json!({
             "profile": self.config.profile.name,
             "workspace": self.workspace.display().to_string(),
             "provider": {
-                "name": self.config.provider.name,
-                "model": self.config.provider.model,
-                "api_base": self.config.provider.api_base,
+                "name": cur_provider.name,
+                "model": cur_provider.model,
+                "api_base": cur_provider.api_base,
             },
             "loaded_plugins": report.loaded_plugins.iter().map(|p| &p.id).collect::<Vec<_>>(),
             "chains": report.chains,
@@ -327,10 +363,25 @@ impl ArahAgentApp {
         provider_override: Option<Arc<dyn LlmProvider>>,
         stream_sink: Option<StreamSink>,
     ) -> Result<LoopTurnOutcome> {
+        self.run_prompt_streaming_abortable(prompt, goal, provider_override, stream_sink, None)
+            .await
+    }
+
+    pub async fn run_prompt_streaming_abortable(
+        &self,
+        prompt: &str,
+        goal: Option<&str>,
+        provider_override: Option<Arc<dyn LlmProvider>>,
+        stream_sink: Option<StreamSink>,
+        abort_signal: Option<AbortSignal>,
+    ) -> Result<LoopTurnOutcome> {
+        let cur_provider = self.current_provider();
         let provider: Arc<dyn LlmProvider> = match provider_override {
             Some(p) => p,
-            None => build_provider(&self.config.provider, None)?,
+            None => build_provider(&cur_provider, None)?,
         };
+        let mut loop_cfg = self.config.clone();
+        loop_cfg.provider = cur_provider;
         let prefix = format!(
             "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts and monotonic guards.",
             self.config.profile.name, self.config.profile.description
@@ -341,7 +392,7 @@ impl ArahAgentApp {
             self.config.loop_cfg.compaction_trigger_ratio,
         );
         let mut agent = AgentLoop::new(
-            self.config.clone(),
+            loop_cfg,
             provider,
             Arc::clone(&self.services.pipeline),
             Arc::clone(&self.session),
@@ -352,6 +403,9 @@ impl ArahAgentApp {
         );
         if let Some(sink) = stream_sink {
             agent = agent.with_stream_sink(sink);
+        }
+        if let Some(sig) = abort_signal {
+            agent = agent.with_abort_signal(sig);
         }
         agent.run_turn(prompt, goal).await
     }
@@ -484,6 +538,15 @@ impl RpcHandler for AppRpcHandler {
                 let expired = self.app.services.dag.expire_stale_gates()?;
                 Ok(json!({"expired_count": expired}))
             }
+            "list_gates" => {
+                let run_id = params.get("run_id").and_then(Value::as_str);
+                let gates = self.app.services.dag.list_gates(run_id)?;
+                Ok(serde_json::to_value(gates)?)
+            }
+            "list_guards" => Ok(json!({
+                "guards": self.app.services.pipeline.guard_ids(),
+                "profile": self.app.config.profile.name,
+            })),
             "decide_gate" => {
                 let gate_id = params
                     .get("gate_id")

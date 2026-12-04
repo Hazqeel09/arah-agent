@@ -140,6 +140,8 @@ pub struct ToolExecutionResult {
     pub blocked_by: Option<String>,
     #[serde(default)]
     pub conclude_turn: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 impl ToolExecutionResult {

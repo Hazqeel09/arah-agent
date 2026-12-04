@@ -1,6 +1,6 @@
 //! Multiline interactive terminal composer with `unicode-width` cursor math,
 //! Emacs shortcuts, prompt history, Ghostty control-byte paste sanitization,
-//! and large-paste collapsing (`[paste #N +L lines]`).
+//! and atomic large-paste chips (`[paste #N +L lines]`).
 
 use std::collections::BTreeMap;
 
@@ -11,17 +11,15 @@ pub const LARGE_PASTE_LINES: usize = 10;
 pub const LARGE_PASTE_CHARS: usize = 1000;
 
 /// Sanitizes untrusted pasted text following Ghostty `input/paste.zig` rules:
-/// strips C0 control bytes (NUL, EOT, ENQ, BS, ESC, BEL, DEL, etc.) while preserving
-/// printable Unicode, spaces, tabs, and newlines (normalizing `\r\n` / `\r` -> `\n`).
+/// strips C0/C1 control bytes & embedded CSI/OSC escape sequences while preserving
+/// printable Unicode, newlines, and expanding tabs (`\t` -> 4 spaces) so column math stays exact.
 pub fn sanitize_paste_text(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    // Strip embedded bracketed-paste end marker if an attacker tried to smuggle one.
     let unframed = normalized.replace("\x1b[201~", "");
     let mut out = String::with_capacity(unframed.len());
     let mut chars = unframed.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            // Skip entire ANSI CSI / OSC escape sequence so pasted escapes never leak raw payloads
             if let Some(&next) = chars.peek() {
                 if next == '[' {
                     chars.next();
@@ -45,8 +43,12 @@ pub fn sanitize_paste_text(raw: &str) -> String {
             }
             continue;
         }
+        if c == '\t' {
+            out.push_str("    ");
+            continue;
+        }
         let code = c as u32;
-        if c == '\n' || c == '\t' || (code >= 0x20 && code != 0x7f) {
+        if c == '\n' || (code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code)) {
             out.push(c);
         }
     }
@@ -60,7 +62,7 @@ pub struct ComposerState {
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: String,
-    pastes: BTreeMap<usize, String>,
+    pastes: BTreeMap<usize, (String, String)>, // id -> (marker, full_payload)
     next_paste_id: usize,
 }
 
@@ -121,7 +123,12 @@ impl ComposerState {
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        if (ch as u32) < 0x20 && ch != '\n' {
+        if ch == '\t' {
+            self.insert_str("    ");
+            return;
+        }
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code) {
             return;
         }
         let b = self.byte_index_of(self.cursor_char);
@@ -141,9 +148,17 @@ impl ComposerState {
         self.insert_char('\n');
     }
 
+    /// Returns true if the character immediately BEFORE the cursor is `\`.
+    pub fn has_backslash_before_cursor(&self) -> bool {
+        if self.cursor_char == 0 {
+            return false;
+        }
+        self.text.chars().nth(self.cursor_char - 1) == Some('\\')
+    }
+
     /// Handles bracketed paste: sanitizes dangerous control bytes and collapses large
     /// pastes (`>= 10` lines or `>= 1000` chars) into an atomic `[paste #N +L lines]` marker
-    /// that automatically expands when submitted.
+    /// that deletes atomically on Backspace/Delete and expands cleanly on submit.
     pub fn handle_paste(&mut self, raw: &str) {
         let clean = sanitize_paste_text(raw);
         if clean.is_empty() {
@@ -159,33 +174,77 @@ impl ComposerState {
             } else {
                 format!("[paste #{id} {char_count} chars]")
             };
-            self.pastes.insert(id, clean);
+            self.pastes.insert(id, (marker.clone(), clean));
             self.insert_str(&marker);
         } else {
             self.insert_str(&clean);
         }
     }
 
+    /// Backspaces one char — or atomically removes an entire `[paste #N ...]` chip
+    /// if the cursor sits inside or right after one!
     pub fn backspace(&mut self) {
         if self.cursor_char == 0 {
             return;
         }
-        let end = self.byte_index_of(self.cursor_char);
+        let cur_byte = self.byte_index_of(self.cursor_char);
+        if let Some((id, start_b, end_b)) = self.find_paste_chip_spanning(cur_byte, true) {
+            let start_c = self.text[..start_b].chars().count();
+            self.text.replace_range(start_b..end_b, "");
+            self.cursor_char = start_c;
+            self.pastes.remove(&id);
+            self.history_index = None;
+            return;
+        }
         let start = self.byte_index_of(self.cursor_char - 1);
-        self.text.replace_range(start..end, "");
+        self.text.replace_range(start..cur_byte, "");
         self.cursor_char -= 1;
         self.history_index = None;
     }
 
+    /// Deletes one char forward — or atomically removes an entire `[paste #N ...]` chip
+    /// if the cursor sits at the start of or inside one!
     pub fn delete_forward(&mut self) {
         let len = self.char_len();
         if self.cursor_char >= len {
             return;
         }
-        let start = self.byte_index_of(self.cursor_char);
+        let cur_byte = self.byte_index_of(self.cursor_char);
+        if let Some((id, start_b, end_b)) = self.find_paste_chip_spanning(cur_byte, false) {
+            let start_c = self.text[..start_b].chars().count();
+            self.text.replace_range(start_b..end_b, "");
+            self.cursor_char = start_c;
+            self.pastes.remove(&id);
+            self.history_index = None;
+            return;
+        }
         let end = self.byte_index_of(self.cursor_char + 1);
-        self.text.replace_range(start..end, "");
+        self.text.replace_range(cur_byte..end, "");
         self.history_index = None;
+    }
+
+    fn find_paste_chip_spanning(
+        &self,
+        byte_pos: usize,
+        is_backspace: bool,
+    ) -> Option<(usize, usize, usize)> {
+        for (&id, (marker, _)) in &self.pastes {
+            let mut search_from = 0usize;
+            while let Some(rel) = self.text[search_from..].find(marker.as_str()) {
+                let s = search_from + rel;
+                let e = s + marker.len();
+                let hit = if is_backspace {
+                    byte_pos > s && byte_pos <= e
+                } else {
+                    byte_pos >= s && byte_pos < e
+                };
+                if hit {
+                    return Some((id, s, e));
+                }
+                search_from = e;
+            }
+        }
+        None
     }
 
     pub fn move_left(&mut self) {
@@ -238,7 +297,7 @@ impl ComposerState {
         self.cursor_char = i;
     }
 
-    /// `Ctrl+W`: deletes word immediately before cursor.
+    /// `Ctrl+W` / `Alt+Backspace`: deletes word immediately before cursor.
     pub fn delete_word_backward(&mut self) {
         let orig = self.cursor_char;
         self.move_word_left();
@@ -275,14 +334,22 @@ impl ComposerState {
         }
     }
 
-    /// Replaces range `[start_char..cursor_char]` with `replacement` (used by `@file` completion).
-    pub fn replace_before_cursor(&mut self, start_char: usize, replacement: &str) {
-        let s = start_char.min(self.cursor_char);
+    /// Replaces character range `[start_char..end_char]` cleanly without wiping trailing text!
+    pub fn replace_char_range(&mut self, start_char: usize, end_char: usize, replacement: &str) {
+        let len = self.char_len();
+        let s = start_char.min(len);
+        let e = end_char.clamp(s, len);
         let sb = self.byte_index_of(s);
-        let eb = self.byte_index_of(self.cursor_char);
+        let eb = self.byte_index_of(e);
         self.text.replace_range(sb..eb, replacement);
         self.cursor_char = s + replacement.chars().count();
         self.history_index = None;
+    }
+
+    /// Replaces range `[start_char..cursor_char]` with `replacement`.
+    pub fn replace_before_cursor(&mut self, start_char: usize, replacement: &str) {
+        let end = self.cursor_char;
+        self.replace_char_range(start_char, end, replacement);
     }
 
     /// Moves cursor up/down inside multiline text, or navigates prompt history on first/last line.
@@ -341,16 +408,9 @@ impl ComposerState {
     /// and returns the final submitted prompt text.
     pub fn submit(&mut self) -> String {
         let mut expanded = self.text.clone();
-        for (&id, payload) in &self.pastes {
-            let lines = payload.lines().count().max(1);
-            let chars = payload.chars().count();
-            let marker_lines = format!("[paste #{id} +{lines} lines]");
-            let marker_chars = format!("[paste #{id} {chars} chars]");
-            if expanded.contains(&marker_lines) {
-                expanded = expanded.replace(&marker_lines, payload);
-            }
-            if expanded.contains(&marker_chars) {
-                expanded = expanded.replace(&marker_chars, payload);
+        for (marker, payload) in self.pastes.values() {
+            if expanded.contains(marker.as_str()) {
+                expanded = expanded.replace(marker.as_str(), payload);
             }
         }
         let trimmed = expanded.trim().to_string();
@@ -405,7 +465,7 @@ impl ComposerState {
     }
 
     /// Returns `(visual_row, visual_display_col)` inside a box whose text area is `text_width`
-    /// columns wide, accurately handling multiline newlines and wide Unicode (`unicode-width`).
+    /// columns wide, matching `wrapped_lines` identically even for wide CJK/emoji chars.
     pub fn cursor_visual_position(&self, text_width: usize) -> (usize, usize) {
         let max_w = text_width.max(1);
         let mut vrow = 0usize;
@@ -419,7 +479,7 @@ impl ComposerState {
                 vcol = 0;
             } else {
                 let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if vcol + cw > max_w {
+                if vcol + cw > max_w && vcol > 0 {
                     vrow += 1;
                     vcol = cw;
                 } else {
@@ -459,7 +519,6 @@ impl ComposerState {
         out
     }
 
-    /// Returns display width of text before cursor on the current logical line.
     pub fn current_line_prefix_width(&self) -> usize {
         let b = self.byte_index_of(self.cursor_char);
         let start = self.text[..b].rfind('\n').map(|i| i + 1).unwrap_or(0);

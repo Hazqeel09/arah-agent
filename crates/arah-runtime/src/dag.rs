@@ -539,6 +539,54 @@ impl OrchestrationDAG {
         Ok(changed)
     }
 
+    /// Lists all decision gates (optionally filtered by `run_id`), expiring stale gates first.
+    pub fn list_gates(&self, run_id: Option<&str>) -> Result<Vec<DecisionGateRecord>> {
+        let _ = self.expire_stale_gates();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
+        let mut out = Vec::new();
+        if let Some(rid) = run_id {
+            let mut stmt = conn
+                .prepare("SELECT gate_id, run_id, prompt, winner, decided_by FROM decision_gates WHERE run_id = ?1 ORDER BY rowid DESC")
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![rid], |r| {
+                    Ok(DecisionGateRecord {
+                        gate_id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        prompt: r.get(2)?,
+                        winner: r.get(3)?,
+                        decided_by: r.get(4)?,
+                    })
+                })
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            for row in rows {
+                out.push(row.map_err(|e| ArahError::Orchestration(e.to_string()))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT gate_id, run_id, prompt, winner, decided_by FROM decision_gates ORDER BY rowid DESC")
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(DecisionGateRecord {
+                        gate_id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        prompt: r.get(2)?,
+                        winner: r.get(3)?,
+                        decided_by: r.get(4)?,
+                    })
+                })
+                .map_err(|e| ArahError::Orchestration(e.to_string()))?;
+            for row in rows {
+                out.push(row.map_err(|e| ArahError::Orchestration(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Atomic first-write-wins `DecisionGate` with single-transaction TTL expiry (zero TOCTOU):
     /// returns `(won, current_winner)`.
     pub fn decide_gate(
