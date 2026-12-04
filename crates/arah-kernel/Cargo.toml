@@ -1,0 +1,20 @@
+[package]
+name = "arah-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cordis-inspired spatiotemporal plugin microkernel: bidirectional Scope, 5-mode EventBus, LIFO async Fiber teardown barriers, realm isolation, topological PluginLoader, and multi-language plugin scaffolder."
+
+[lints]
+workspace = true
+
+[dependencies]
+arah-config.workspace = true
+arah-types.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

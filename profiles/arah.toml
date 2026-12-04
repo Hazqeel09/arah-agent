@@ -1,0 +1,22 @@
+# Arah-specialized harness profile.
+[profile]
+name = "arah"
+description = "Arah-specialized native harness with isolated Verifier OS process, live-sealed HoldoutGuard/ReportGuard, ArahDirector (VoI/Smith/UCB1), TapeStore handles, and 24-tool MCP bridge."
+plugins = ["core", "arah"]
+
+[loop]
+mode = "hybrid"
+max_turns = 96
+anti_defeatism_goal_mode = true
+
+[security]
+enforce_actor_separation = true
+require_director_for_model_selection = true
+require_report_guard = true
+ban_donor_vendoring = true
+
+[arah]
+auto_detect_venv = true
+fast_hash_large_donors = true
+large_donor_threshold_mb = 512
+strict_training_free = true

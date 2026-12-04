@@ -1,0 +1,10 @@
+/target/
+.arah-agent/
+.arah/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.DS_Store

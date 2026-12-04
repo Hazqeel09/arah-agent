@@ -1,0 +1,21 @@
+# Demotic-specialized harness profile.
+[profile]
+name = "demotic"
+description = "Demotic-specialized macromolecular modeling harness with persistent AgentWorkspace handle bridge, 85-tool phase router, Three-Strata Lean-4 preflight gate, and anti-duplication TTSR."
+plugins = ["core", "demotic"]
+
+[loop]
+mode = "hybrid"
+max_turns = 96
+anti_defeatism_goal_mode = true
+
+[security]
+enforce_actor_separation = true
+operations_only_chat = false
+
+[demotic]
+auto_detect_venv = true
+require_preflight_audit = true
+enforce_unit_discipline = true
+enforce_multi_draw_confirmation = true
+require_minted_figures = true

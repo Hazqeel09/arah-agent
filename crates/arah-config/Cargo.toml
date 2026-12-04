@@ -1,0 +1,17 @@
+[package]
+name = "arah-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ghostty-grade single-source-of-truth config schema, deep-merge loader, compat renames, static conditionals, and non-fatal diagnostics."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

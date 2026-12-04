@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arah-types",
+    "crates/arah-config",
+    "crates/arah-tape",
+    "crates/arah-kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Hazqeel Afyq"]
+repository = "https://github.com/Hazqeel09/arah-agent"
+description = "Taped, verification-first, spatiotemporal microkernel agent harness specialized for Arah, Demotic, and remote compute fleets."
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+arah-types = { path = "crates/arah-types" }
+arah-config = { path = "crates/arah-config" }
+arah-tape = { path = "crates/arah-tape" }
+arah-kernel = { path = "crates/arah-kernel" }
+arah-core = { path = "crates/arah-core" }
+arah-runtime = { path = "crates/arah-runtime" }
+arah-remote = { path = "crates/arah-remote" }
+arah-tui = { path = "crates/arah-tui" }
+arah-plugins = { path = "crates/arah-plugins" }
+
+aes-gcm = "0.10"
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+blake2 = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+similar = "2.6"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-tungstenite = "0.26"
+toml = "0.8"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

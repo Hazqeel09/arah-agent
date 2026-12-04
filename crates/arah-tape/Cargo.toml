@@ -1,0 +1,17 @@
+[package]
+name = "arah-tape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Taped compositional dataflow IR, OneProducer UID store, dual ARAH/Ordered-JSON codecs, structural verifier, and multi-toolchain Lean 4 axiom auditor."
+
+[lints]
+workspace = true
+
+[dependencies]
+arah-types.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,14 @@
+# Core bare harness profile — pure native Rust, zero arah/demotic dependencies.
+[profile]
+name = "core"
+description = "Lightweight, native Rust remote-ready Taped Microkernel agent harness with RLM REPL, hashline editing, TTSR, fleet orchestration, and E2EE remote console."
+plugins = ["core"]
+
+[loop]
+mode = "hybrid"
+max_turns = 64
+anti_defeatism_goal_mode = true
+
+[security]
+enforce_actor_separation = true
+operations_only_chat = false
