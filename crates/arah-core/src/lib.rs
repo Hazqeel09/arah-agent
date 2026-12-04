@@ -7,6 +7,7 @@ pub mod loop_engine;
 pub mod pipeline;
 pub mod providers;
 pub mod session;
+pub mod subagent;
 pub mod ttsr;
 pub mod vfs;
 
@@ -19,8 +20,12 @@ pub use loop_engine::{AgentLoop, LoopTurnOutcome, redact_operations_only};
 pub use pipeline::{
     GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler, ToolSpec, ToolStepSnapshot,
 };
-pub use providers::{LlmProvider, MockProvider, ModelResponse, OpenAICompatibleProvider};
+pub use providers::{
+    AnthropicProvider, LlmProvider, MockProvider, ModelResponse, OpenAICompatibleProvider,
+    build_provider, load_saved_credentials_map, parse_tool_arguments_recoverably, resolve_api_key,
+};
 pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};
+pub use subagent::{SubagentState, SubagentSummary, SubagentSupervisor};
 pub use ttsr::{TtsrEngine, TtsrMatch, TtsrRuleSpec, TtsrSeverity};
 pub use vfs::{InternalVFS, SchemeHandler};
 
@@ -453,5 +458,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn session_list_o1_and_non_destructive_branch_from() {
+        let dir = TempDir::new().unwrap();
+        let mut s1 = SessionStore::open_or_create(dir.path(), Some("alpha"), "Alpha Run").unwrap();
+        let root = s1
+            .append("message", "user", "root prompt", None, BTreeMap::new())
+            .unwrap();
+        let _branch_a = s1
+            .append("message", "assistant", "path A", None, BTreeMap::new())
+            .unwrap();
+
+        // Branch back to root non-destructively and append path B
+        s1.branch_from(&root.id).unwrap();
+        let _branch_b = s1
+            .append("message", "assistant", "path B", None, BTreeMap::new())
+            .unwrap();
+        let msgs = s1.derive_messages(None).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "root prompt");
+        assert_eq!(msgs[1].content, "path B");
+
+        // Unknown entry fails cleanly
+        assert!(s1.branch_from("e_does_not_exist").is_err());
+
+        // Second session + O(1) listing
+        let _s2 = SessionStore::open_or_create(dir.path(), Some("beta"), "Beta Run").unwrap();
+        let listed = SessionStore::list_sessions(dir.path()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .any(|h| h.session_id == "alpha" && h.title == "Alpha Run")
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|h| h.session_id == "beta" && h.title == "Beta Run")
+        );
+    }
+
+    #[test]
+    fn malformed_tool_arguments_recover_fenced_json_and_preserve_raw_on_corrupt() {
+        assert_eq!(parse_tool_arguments_recoverably(""), serde_json::json!({}));
+        assert_eq!(
+            parse_tool_arguments_recoverably("```json\n{\"x\": 42}\n```"),
+            serde_json::json!({"x": 42})
+        );
+        let corrupt = parse_tool_arguments_recoverably("{not valid json");
+        assert_eq!(corrupt["_raw_arguments"], "{not valid json");
+        assert!(
+            corrupt["_parse_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_supervisor_parallel_collect_coalesced_inbox_depth_limit_and_cancel() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.loop_cfg.max_subagent_depth = 2;
+
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        let tape = Arc::new(RwLock::new(TapeStore::new(
+            dir.path().join("blobs"),
+            64 * 1024,
+        )));
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+        let sup = SubagentSupervisor::new(cfg, dir.path().join("sessions"), pipe, tape, ttsr, None);
+
+        // Depth limit enforced fail-closed (parent_depth=2 -> child_depth=3 > 2)
+        let denied = sup
+            .spawn(
+                "too_deep",
+                "hi",
+                None,
+                2,
+                Arc::new(MockProvider::new(vec![])),
+            )
+            .await;
+        assert!(denied.is_err());
+
+        // Spawn two parallel subagents and collect both
+        let p1 = Arc::new(MockProvider::new(vec![ModelResponse {
+            content: "finding alpha".into(),
+            tool_calls: vec![],
+            finish_reason: "stop".into(),
+        }]));
+        let p2 = Arc::new(MockProvider::new(vec![ModelResponse {
+            content: "finding beta".into(),
+            tool_calls: vec![],
+            finish_reason: "stop".into(),
+        }]));
+        let s1 = sup.spawn("researcher", "q1", None, 0, p1).await.unwrap();
+        let s2 = sup.spawn("verifier", "q2", None, 1, p2).await.unwrap();
+
+        let r1 = sup.collect(&s1.subagent_id).await.unwrap();
+        let r2 = sup.collect(&s2.subagent_id).await.unwrap();
+        assert_eq!(r1.state, SubagentState::Completed);
+        assert_eq!(r1.final_response.as_deref(), Some("finding alpha"));
+        assert_eq!(r2.state, SubagentState::Completed);
+        assert_eq!(r2.final_response.as_deref(), Some("finding beta"));
+
+        let inbox = sup.drain_coalesced_inbox().await.unwrap();
+        assert!(inbox.contains("finding alpha"));
+        assert!(inbox.contains("finding beta"));
+        assert!(sup.drain_coalesced_inbox().await.is_none());
+
+        // Cancel a newly spawned subagent
+        let s3 = sup
+            .spawn(
+                "cancellable",
+                "q3",
+                None,
+                0,
+                Arc::new(MockProvider::new(vec![])),
+            )
+            .await
+            .unwrap();
+        let cancelled = sup.cancel(&s3.subagent_id).await.unwrap();
+        assert_eq!(cancelled.state, SubagentState::Cancelled);
+        assert_eq!(sup.list().await.len(), 3);
     }
 }

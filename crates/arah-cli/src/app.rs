@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use arah_config::{Config, ConfigLoadResult, LoadOptions, load_config};
 use arah_core::{
     AgentLoop, ContextManager, ContinualHarness, HashlineEditor, InternalVFS, LlmProvider,
-    LoopTurnOutcome, MockProvider, OpenAICompatibleProvider, SessionStore, ToolExecutionPipeline,
-    TtsrEngine,
+    LoopTurnOutcome, SessionStore, SubagentSupervisor, ToolExecutionPipeline, TtsrEngine,
+    build_provider, resolve_api_key,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -19,8 +19,8 @@ use arah_plugins::{
     discover_external_plugins,
 };
 use arah_remote::{RpcHandler, RunningDaemon, start_daemon};
-use arah_runtime::{FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
-use arah_tape::TapeStore;
+use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, OrchestrationDAG};
+use arah_tape::{LeanVerifierBackend, TapeGraphIR, TapeStore, verify_tape_graph};
 use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 pub struct ArahAgentApp {
@@ -35,6 +35,14 @@ pub struct ArahAgentApp {
 
 impl ArahAgentApp {
     pub async fn boot(workspace: impl AsRef<Path>, opts: LoadOptions) -> Result<Self> {
+        Self::boot_with_session(workspace, opts, None).await
+    }
+
+    pub async fn boot_with_session(
+        workspace: impl AsRef<Path>,
+        opts: LoadOptions,
+        resume_session_id: Option<&str>,
+    ) -> Result<Self> {
         let ws = std::fs::canonicalize(workspace.as_ref())
             .unwrap_or_else(|_| workspace.as_ref().to_path_buf());
         let mut load_opts = opts;
@@ -49,6 +57,7 @@ impl ArahAgentApp {
 
         let state_dir = ws.join(".arah-agent");
         std::fs::create_dir_all(&state_dir)?;
+        let sessions_dir = state_dir.join("sessions");
 
         let tape = Arc::new(RwLock::new(TapeStore::new(
             state_dir.join("tape_blobs"),
@@ -56,14 +65,16 @@ impl ArahAgentApp {
         )));
         let vfs = Arc::new(InternalVFS::new(&ws, Arc::clone(&tape)));
         let session = Arc::new(RwLock::new(SessionStore::open_or_create(
-            state_dir.join("sessions"),
-            None,
+            &sessions_dir,
+            resume_session_id,
             &format!("arah-agent ({})", config.profile.name),
         )?));
         vfs.attach_session(Arc::clone(&session));
 
         let root_ctx = KernelContext::new_root();
-        let pipeline = Arc::new(ToolExecutionPipeline::new(None));
+        // Wire the live shared EventBus into ToolExecutionPipeline so plugins can run
+        // pre/post waterfalls (`tool.before`, `tool.after`) with transformation & veto!
+        let pipeline = Arc::new(ToolExecutionPipeline::new(Some(root_ctx.events_arc())));
         let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
         let editor = Arc::new(Mutex::new(HashlineEditor::new(&ws)?));
         let workers = Arc::new(MultiVenvKernelPool::new(&ws));
@@ -71,6 +82,14 @@ impl ArahAgentApp {
             state_dir.join("orchestration.sqlite"),
         )?);
         let continual = Arc::new(RwLock::new(ContinualHarness::open(&state_dir)?));
+        let subagents = Arc::new(SubagentSupervisor::new(
+            config.clone(),
+            sessions_dir,
+            Arc::clone(&pipeline),
+            Arc::clone(&tape),
+            Arc::clone(&ttsr),
+            Some(Arc::clone(&continual)),
+        ));
 
         let services = Arc::new(CoreServices {
             workspace: ws.clone(),
@@ -82,6 +101,7 @@ impl ArahAgentApp {
             workers,
             dag,
             continual,
+            subagents,
         });
         root_ctx.provide("core.services", Arc::clone(&services))?;
 
@@ -131,6 +151,102 @@ impl ArahAgentApp {
 
     pub async fn loaded_plugins(&self) -> Vec<String> {
         self.loader.lock().await.loaded_plugins()
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.workspace.join(".arah-agent").join("sessions")
+    }
+
+    /// Comprehensive health & readiness report (`arah-agent doctor`, `/doctor`, and E2EE RPC `doctor`).
+    pub async fn doctor_report(&self) -> Value {
+        let summary = self.inspect_summary().await;
+        let lean_pin = if self.config.arah.lean_toolchain.trim().is_empty() {
+            None
+        } else {
+            Some(self.config.arah.lean_toolchain.clone())
+        };
+        let lean_info = LeanVerifierBackend::new(lean_pin).resolve_toolchain();
+        let watchdog_snap = ComputeWatchdog::sample_host();
+        let mut wd = ComputeWatchdog::new(self.config.watchdog.clone());
+        let watchdog_verdict = wd.evaluate(&watchdog_snap, false);
+        let sessions = SessionStore::list_sessions(self.sessions_dir()).unwrap_or_default();
+        let active_session_id = self
+            .session
+            .read()
+            .map(|s| s.session_id().to_string())
+            .unwrap_or_default();
+        let dag_tasks = self.services.dag.list_tasks(None);
+        let unresolved_gates = self.services.dag.unresolved_gate_count().unwrap_or(0);
+        let subagents = self.services.subagents.list().await;
+        let cred_configured = if self.config.provider.name == "mock"
+            || self.config.provider.name == "ollama"
+            || self.config.provider.api_key_env.trim().is_empty()
+        {
+            true
+        } else {
+            resolve_api_key(&self.config.provider.api_key_env, None).is_some()
+        };
+        let config_diags: Vec<String> = self
+            .load_result
+            .diagnostics
+            .iter()
+            .map(|d| d.format_line())
+            .collect();
+        let arah_venv_exists = summary["detected_venvs"]["arah"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).exists());
+        let demotic_venv_exists = summary["detected_venvs"]["demotic"]
+            .as_str()
+            .is_some_and(|p| Path::new(p).exists());
+
+        json!({
+            "ok": self.load_result.ok() && dag_tasks.is_ok(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "profile": self.config.profile.name,
+            "workspace": self.workspace.display().to_string(),
+            "config_valid": self.load_result.ok(),
+            "config_diagnostics": config_diags,
+            "provider": {
+                "name": self.config.provider.name,
+                "model": self.config.provider.model,
+                "api_base": self.config.provider.api_base,
+                "credentials_present": cred_configured,
+            },
+            "loaded_plugins": summary["loaded_plugins"],
+            "tool_count": self.services.pipeline.list_specs().len(),
+            "monotonic_guards": summary["monotonic_guards"],
+            "venvs": {
+                "arah": {
+                    "path": summary["detected_venvs"]["arah"],
+                    "exists": arah_venv_exists,
+                },
+                "demotic": {
+                    "path": summary["detected_venvs"]["demotic"],
+                    "exists": demotic_venv_exists,
+                },
+            },
+            "lean4": lean_info.map(|tc| json!({
+                "available": true,
+                "toolchain": tc.version_label,
+                "lean_bin": tc.lean_bin.display().to_string(),
+            })).unwrap_or_else(|| json!({"available": false})),
+            "sqlite_dag": {
+                "ok": dag_tasks.is_ok(),
+                "task_count": dag_tasks.as_ref().map(Vec::len).unwrap_or(0),
+                "unresolved_gates": unresolved_gates,
+            },
+            "sessions": {
+                "active_session_id": active_session_id,
+                "total_sessions": sessions.len(),
+            },
+            "subagents": {
+                "count": subagents.len(),
+            },
+            "watchdog": {
+                "snapshot": watchdog_snap,
+                "verdict": watchdog_verdict,
+            }
+        })
     }
 
     pub async fn inspect_summary(&self) -> Value {
@@ -201,10 +317,7 @@ impl ArahAgentApp {
     ) -> Result<LoopTurnOutcome> {
         let provider: Arc<dyn LlmProvider> = match provider_override {
             Some(p) => p,
-            None => match self.config.provider.name.as_str() {
-                "mock" => Arc::new(MockProvider::new(vec![])),
-                _ => Arc::new(OpenAICompatibleProvider::new(self.config.provider.clone())?),
-            },
+            None => build_provider(&self.config.provider, None)?,
         };
         let prefix = format!(
             "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts and monotonic guards.",
@@ -261,7 +374,9 @@ impl RpcHandler for AppRpcHandler {
                 "profile": self.app.config.profile.name,
                 "plugins": self.app.loaded_plugins().await,
                 "tool_count": self.app.services.pipeline.list_specs().len(),
+                "unresolved_gates": self.app.services.dag.unresolved_gate_count().unwrap_or(0),
             })),
+            "doctor" => Ok(self.app.doctor_report().await),
             "inspect" => Ok(serde_json::to_value(self.app.inspect().await)?),
             "list_tools" => Ok(serde_json::to_value(
                 self.app.services.pipeline.list_specs(),
@@ -285,6 +400,103 @@ impl RpcHandler for AppRpcHandler {
                     .ok_or_else(|| ArahError::Remote("vfs_read requires 'uri'".into()))?;
                 let content = self.app.services.vfs.read(uri).await?;
                 Ok(json!({"uri": uri, "content": content}))
+            }
+            "list_sessions" => {
+                let sessions = SessionStore::list_sessions(self.app.sessions_dir())?;
+                Ok(serde_json::to_value(sessions)?)
+            }
+            "list_subagents" => {
+                let list = self.app.services.subagents.list().await;
+                Ok(serde_json::to_value(list)?)
+            }
+            "list_tasks" => {
+                let run_id = params.get("run_id").and_then(Value::as_str);
+                let tasks = self.app.services.dag.list_tasks(run_id)?;
+                Ok(serde_json::to_value(tasks)?)
+            }
+            "create_task" => {
+                let run_id = params
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("remote_run");
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ArahError::Remote("create_task requires 'title'".into()))?;
+                let agent_id = params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("arah-agent");
+                let deps: Vec<String> = params
+                    .get("depends_on")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let task = self
+                    .app
+                    .services
+                    .dag
+                    .create_task(run_id, None, title, agent_id, &deps)?;
+                Ok(serde_json::to_value(task)?)
+            }
+            "open_gate" => {
+                let run_id = params
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("remote_run");
+                let gate_id = params
+                    .get("gate_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ArahError::Remote("open_gate requires 'gate_id'".into()))?;
+                let prompt = params
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ArahError::Remote("open_gate requires 'prompt'".into()))?;
+                let rec = self
+                    .app
+                    .services
+                    .dag
+                    .open_decision_gate(run_id, gate_id, prompt)?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            "decide_gate" => {
+                let gate_id = params
+                    .get("gate_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ArahError::Remote("decide_gate requires 'gate_id'".into()))?;
+                let decision = params
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ArahError::Remote("decide_gate requires 'decision'".into()))?;
+                let actor = params
+                    .get("decider")
+                    .or_else(|| params.get("actor"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("remote_peer");
+                let (won, winner) = self
+                    .app
+                    .services
+                    .dag
+                    .decide_gate(gate_id, decision, actor)?;
+                Ok(json!({
+                    "gate_id": gate_id,
+                    "won": won,
+                    "winner": winner,
+                    "actor": actor,
+                }))
+            }
+            "tape_verify" => {
+                let gval = params
+                    .get("graph")
+                    .ok_or_else(|| ArahError::Remote("tape_verify requires 'graph'".into()))?;
+                let ir: TapeGraphIR = serde_json::from_value(gval.clone())?;
+                let receipt = verify_tape_graph(&ir);
+                Ok(serde_json::to_value(receipt)?)
             }
             "run_prompt" => {
                 let prompt = params

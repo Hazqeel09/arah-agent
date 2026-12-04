@@ -2,6 +2,7 @@
 //! ARAH / Ordered-JSON codecs, structural graph verifier, and Lean 4 axiom auditor.
 
 pub mod codec;
+pub mod executor;
 pub mod ir;
 pub mod lean_bridge;
 pub mod uid;
@@ -11,6 +12,7 @@ pub use codec::{
     DecimalNumber, OrderedValue, TERM_DOCUMENT_SCHEMA_VERSION, TermDocument, arah_canonical_dumps,
     arah_canonical_sha256, format_py_float_hex,
 };
+pub use executor::{TapeExecutionReport, TapeExecutor, TapeNodeRunner};
 pub use ir::{
     ChainSpec, GrabSite, MultiGrabTransfer, NodeSpec, RewriteEdge, TapeGraphIR, TapeSlot,
     VerificationLevel, VerificationReceipt,
@@ -272,5 +274,191 @@ mod tests {
             .unwrap();
         assert!(!bad_report.passed);
         assert!(bad_report.forbidden_axioms.iter().any(|a| a == "sorryAx"));
+    }
+
+    #[tokio::test]
+    async fn tape_executor_runs_parallel_waves_caches_deterministic_nodes_rejects_cycles_and_promotes_lean4()
+     {
+        use async_trait::async_trait;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, RwLock};
+
+        struct CountingRunner {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TapeNodeRunner for CountingRunner {
+            async fn run_node(
+                &self,
+                node: &NodeSpec,
+                grabbed_inputs: BTreeMap<String, serde_json::Value>,
+            ) -> arah_types::Result<BTreeMap<String, serde_json::Value>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut out = BTreeMap::new();
+                for sid in &node.outputs {
+                    let sum: i64 = grabbed_inputs
+                        .values()
+                        .filter_map(|v| v.get("v").and_then(serde_json::Value::as_i64))
+                        .sum();
+                    out.insert(
+                        sid.clone(),
+                        serde_json::json!({"node": node.node_id, "v": sum + 10}),
+                    );
+                }
+                Ok(out)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let tape = Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 4096)));
+        let exec = TapeExecutor::new(Arc::clone(&tape));
+
+        // 2 parallel roots (n_a, n_b) in wave 0 -> 1 consumer (n_merge) in wave 1
+        let ir = TapeGraphIR {
+            graph_id: "exec_diamond".into(),
+            chains: vec![
+                ChainSpec {
+                    chain_id: "c_fwd".into(),
+                    variance: Variance::Covariant,
+                    determinism: DeterminismClass::Deterministic,
+                    description: "fwd".into(),
+                },
+                ChainSpec {
+                    chain_id: "c_ver".into(),
+                    variance: Variance::Contravariant,
+                    determinism: DeterminismClass::Deterministic,
+                    description: "ver".into(),
+                },
+            ],
+            slots: vec![
+                TapeSlot {
+                    slot_id: "s_a".into(),
+                    chain_id: "c_fwd".into(),
+                    value_type: "Num".into(),
+                    producer_node: "n_a".into(),
+                    non_markov_drop: true,
+                    must_preserve: true,
+                },
+                TapeSlot {
+                    slot_id: "s_b".into(),
+                    chain_id: "c_fwd".into(),
+                    value_type: "Num".into(),
+                    producer_node: "n_b".into(),
+                    non_markov_drop: true,
+                    must_preserve: true,
+                },
+                TapeSlot {
+                    slot_id: "s_out".into(),
+                    chain_id: "c_ver".into(),
+                    value_type: "Num".into(),
+                    producer_node: "n_merge".into(),
+                    non_markov_drop: true,
+                    must_preserve: true,
+                },
+            ],
+            nodes: vec![
+                NodeSpec {
+                    node_id: "n_a".into(),
+                    chain_id: "c_fwd".into(),
+                    op_name: "leaf_a".into(),
+                    phase_group: Some("p0".into()),
+                    inputs: vec![],
+                    outputs: vec!["s_a".into()],
+                    determinism: DeterminismClass::Deterministic,
+                    broadcast_scope: None,
+                    inner_stochastic: false,
+                },
+                NodeSpec {
+                    node_id: "n_b".into(),
+                    chain_id: "c_fwd".into(),
+                    op_name: "leaf_b".into(),
+                    phase_group: Some("p0".into()),
+                    inputs: vec![],
+                    outputs: vec!["s_b".into()],
+                    determinism: DeterminismClass::Deterministic,
+                    broadcast_scope: None,
+                    inner_stochastic: false,
+                },
+                NodeSpec {
+                    node_id: "n_merge".into(),
+                    chain_id: "c_ver".into(),
+                    op_name: "merge".into(),
+                    phase_group: Some("p1".into()),
+                    inputs: vec![],
+                    outputs: vec!["s_out".into()],
+                    determinism: DeterminismClass::Deterministic,
+                    broadcast_scope: None,
+                    inner_stochastic: false,
+                },
+            ],
+            grabs: vec![
+                GrabSite {
+                    slot_id: "s_a".into(),
+                    consumer_node: "n_merge".into(),
+                    expected_type: "Num".into(),
+                },
+                GrabSite {
+                    slot_id: "s_b".into(),
+                    consumer_node: "n_merge".into(),
+                    expected_type: "Num".into(),
+                },
+            ],
+            multi_grabs: vec![],
+            rewrites: vec![],
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(CountingRunner {
+            calls: Arc::clone(&calls),
+        });
+        let lean_src = "theorem tape_exec_ok (n : Nat) : n + 0 = n := Nat.add_zero n\n";
+        let r1 = exec
+            .execute(
+                &ir,
+                Arc::clone(&runner) as Arc<dyn TapeNodeRunner>,
+                Some((lean_src, "tape_exec_ok")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.waves.len(), 2);
+        assert_eq!(r1.waves[0], vec!["n_a".to_string(), "n_b".to_string()]);
+        assert_eq!(r1.waves[1], vec!["n_merge".to_string()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            r1.node_outputs["n_merge"]["s_out"]["v"],
+            serde_json::json!(30)
+        );
+        assert!(r1.formal_promoted);
+        assert_eq!(r1.receipt.level, VerificationLevel::Formal);
+        assert!(tape.read().unwrap().live_drop_uids().contains("s_out"));
+
+        // Second execution hits deterministic memo cache for ALL 3 nodes -> 0 extra calls!
+        let r2 = exec
+            .execute(&ir, runner as Arc<dyn TapeNodeRunner>, None)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(r2.cache_hits.len(), 3);
+
+        // Cyclic graph fails closed before executing any node
+        let mut cyclic = ir;
+        cyclic.grabs.push(GrabSite {
+            slot_id: "s_out".into(),
+            consumer_node: "n_a".into(),
+            expected_type: "Num".into(),
+        });
+        let err = exec
+            .execute(
+                &cyclic,
+                Arc::new(CountingRunner {
+                    calls: Arc::clone(&calls),
+                }),
+                None,
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

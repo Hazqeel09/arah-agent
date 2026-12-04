@@ -125,4 +125,12 @@ impl KeybindRouter {
         self.pending_chord.clear();
         KeyDispatch::Ignored
     }
+
+    /// Returns all registered keybind chords and their parsed actions (for Ghostty `+list-keybinds`).
+    pub fn list_bindings(&self) -> Vec<(String, KeybindAction)> {
+        self.bindings
+            .iter()
+            .map(|(seq, act)| (seq.join(">"), act.clone()))
+            .collect()
+    }
 }

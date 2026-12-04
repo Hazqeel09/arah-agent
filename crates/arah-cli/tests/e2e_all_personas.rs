@@ -841,3 +841,547 @@ async fn live_openai_compatible_http_multi_turn_tool_calling_wire_conformance() 
     app.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn iter1_anthropic_native_http_caching_tool_use_and_429_retry_backoff() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("claude_note.txt"), "anthropic_cached_ok").unwrap();
+
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let app_router = Router::new()
+        .route(
+            "/v1/messages",
+            post(
+                |State(calls): State<Arc<AtomicUsize>>,
+                 headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
+                        != Some("sk-ant-test")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            HeaderMap::new(),
+                            Json(json!({"error": "missing x-api-key"})),
+                        );
+                    }
+                    if headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        != Some("2023-06-01")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            HeaderMap::new(),
+                            Json(json!({"error": "missing anthropic-version"})),
+                        );
+                    }
+                    // Verify ephemeral prompt cache marker on StablePrefix system block
+                    if body["system"][0]["cache_control"]["type"] != json!("ephemeral") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            HeaderMap::new(),
+                            Json(json!({"error": "missing ephemeral cache_control on system[0]"})),
+                        );
+                    }
+                    // Verify roles strictly alternate in Anthropic messages array!
+                    if let Some(msgs) = body["messages"].as_array() {
+                        for pair in msgs.windows(2) {
+                            if pair[0]["role"] == pair[1]["role"] {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    HeaderMap::new(),
+                                    Json(json!({"error": "adjacent identical roles in Anthropic messages"})),
+                                );
+                            }
+                        }
+                    }
+
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Simulate transient HTTP 429 rate-limit with Retry-After: 0
+                        let mut h = HeaderMap::new();
+                        h.insert("retry-after", HeaderValue::from_static("0"));
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            h,
+                            Json(json!({"error": {"type": "rate_limit_error"}})),
+                        );
+                    }
+                    if n == 1 {
+                        return (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            Json(json!({
+                                "stop_reason": "tool_use",
+                                "content": [
+                                    {"type": "text", "text": "Reading note via VFS."},
+                                    {
+                                        "type": "tool_use",
+                                        "id": "toolu_01",
+                                        "name": "vfs_read",
+                                        "input": {"uri": "file://claude_note.txt"}
+                                    }
+                                ]
+                            })),
+                        );
+                    }
+
+                    // Turn 2: confirm tool_result block carries matching tool_use_id & content
+                    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                    let found_result = msgs.iter().any(|m| {
+                        m["role"] == json!("user")
+                            && m["content"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|b| {
+                                    b["type"] == json!("tool_result")
+                                        && b["tool_use_id"] == json!("toolu_01")
+                                        && b["content"]
+                                            .as_str()
+                                            .is_some_and(|s| s.contains("anthropic_cached_ok"))
+                                })
+                            })
+                    });
+                    if !found_result {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            HeaderMap::new(),
+                            Json(json!({"error": "missing matching tool_result block", "messages": msgs})),
+                        );
+                    }
+
+                    (
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        Json(json!({
+                            "stop_reason": "end_turn",
+                            "content": [{"type": "text", "text": "Confirmed anthropic_cached_ok after retry."}]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&call_counter));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_router).await;
+    });
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            "provider.name=anthropic".into(),
+            format!("provider.api_base=http://{addr}/v1"),
+            "provider.model=claude-sonnet-4-20250514".into(),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+    let provider = Arc::new(
+        arah_core::AnthropicProvider::new_with_key(
+            app.config.provider.clone(),
+            Some("sk-ant-test".into()),
+        )
+        .unwrap()
+        .with_retry_policy(2, 10),
+    );
+    let out = app
+        .run_prompt("Read file://claude_note.txt", None, Some(provider))
+        .await
+        .unwrap();
+    assert_eq!(out.turns_executed, 2);
+    assert!(out.final_response.contains("anthropic_cached_ok"));
+    // 1 initial 429 + 1 retry (tool_use) + 1 final turn = 3 HTTP hits
+    assert_eq!(call_counter.load(Ordering::SeqCst), 3);
+
+    app.shutdown().await.unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn iter1_live_eventbus_waterfall_e2ee_gate_race_doctor_completions_and_resume() {
+    use arah_kernel::WaterfallDecision;
+
+    let tmp = TempDir::new().unwrap();
+    let empty_xdg = tmp.path().join("xdg_empty");
+    fs::create_dir_all(&empty_xdg).unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec!["remote.port=0".into()],
+        ..Default::default()
+    };
+    let app = Arc::new(
+        ArahAgentApp::boot_with_session(tmp.path(), opts, Some("resumable_sess_01"))
+            .await
+            .unwrap(),
+    );
+
+    // 1. Live shared EventBus waterfall wired into ToolExecutionPipeline!
+    {
+        let events = app.loader.lock().await.root().events_arc();
+        events.on_waterfall(
+            "tool.before",
+            "test_veto_plugin",
+            0,
+            Arc::new(|mut payload| {
+                Box::pin(async move {
+                    if payload.get("arguments").and_then(|a| a.get("veto_me")) == Some(&json!(true))
+                    {
+                        return Ok(WaterfallDecision::Veto {
+                            reason: "vetoed by live EventBus".into(),
+                            value: payload,
+                        });
+                    }
+                    if payload.get("name") == Some(&json!("tape_drop"))
+                        && let Some(args) =
+                            payload.get_mut("arguments").and_then(|v| v.as_object_mut())
+                    {
+                        args.insert("producer_id".into(), json!("waterfall_rewritten"));
+                    }
+                    Ok(WaterfallDecision::Continue(payload))
+                })
+            }),
+        );
+    }
+
+    let vetoed = app
+        .call_tool("watchdog_status", json!({"veto_me": true}))
+        .await;
+    assert!(!vetoed.ok);
+    assert!(
+        vetoed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("vetoed by live EventBus")
+    );
+
+    let dropped = app
+        .call_tool("tape_drop", json!({"uid": "wf_slot_1", "value": {"k": 7}}))
+        .await;
+    assert!(dropped.ok, "tape_drop failed: {:?}", dropped.error);
+    assert_eq!(dropped.output["producer_id"], json!("waterfall_rewritten"));
+
+    // 2. Live E2EE v2 daemon: doctor + tasks + atomic first-write-wins DecisionGate race!
+    let daemon = app.start_remote_daemon().await.unwrap();
+    let tok = daemon.state.issue_pairing_token(Some(60)).await;
+    let mut c1 = RemoteClient::connect(&daemon.ws_url(), &tok).await.unwrap();
+    let mut c2 = RemoteClient::connect(&daemon.ws_url(), &tok).await.unwrap();
+
+    let doc_rpc = c1.rpc("doctor", json!({})).await.unwrap();
+    assert_eq!(doc_rpc["ok"], json!(true));
+    assert_eq!(
+        doc_rpc["sessions"]["active_session_id"],
+        json!("resumable_sess_01")
+    );
+
+    let t = c1
+        .rpc(
+            "create_task",
+            json!({"run_id": "r1", "title": "remote_step"}),
+        )
+        .await
+        .unwrap();
+    assert!(t["task_id"].as_str().is_some());
+    let listed_tasks = c2.rpc("list_tasks", json!({"run_id": "r1"})).await.unwrap();
+    assert_eq!(listed_tasks.as_array().unwrap().len(), 1);
+
+    let _gate = c1
+        .rpc(
+            "open_gate",
+            json!({"run_id": "r1", "gate_id": "gate_deploy", "prompt": "Deploy run?"}),
+        )
+        .await
+        .unwrap();
+    let (r1, r2) = tokio::join!(
+        c1.rpc(
+            "decide_gate",
+            json!({"gate_id": "gate_deploy", "decision": "approve", "decider": "laptop"})
+        ),
+        c2.rpc(
+            "decide_gate",
+            json!({"gate_id": "gate_deploy", "decision": "reject", "decider": "mobile"})
+        )
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    let won_count = [r1["won"].as_bool().unwrap(), r2["won"].as_bool().unwrap()]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+    assert_eq!(won_count, 1, "exactly one peer must win DecisionGate race");
+    assert_eq!(r1["winner"], r2["winner"]);
+
+    c1.close().await;
+    c2.close().await;
+    daemon.stop().await;
+    app.shutdown().await.unwrap();
+
+    // 3. CLI `doctor`, `completions`, `+list-keybinds`, and `--resume`
+    let doc_cli = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["--workspace"])
+        .arg(tmp.path())
+        .args(["--resume", "resumable_sess_01", "doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        doc_cli.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_cli.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_cli.stdout).unwrap();
+    assert_eq!(doc_json["ok"], json!(true));
+    assert_eq!(
+        doc_json["sessions"]["active_session_id"],
+        json!("resumable_sess_01")
+    );
+
+    for sh in ["bash", "zsh", "fish"] {
+        let comp = Command::new(env!("CARGO_BIN_EXE_arah-agent"))
+            .args(["completions", sh])
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "completions {sh} failed");
+        let s = String::from_utf8_lossy(&comp.stdout);
+        assert!(
+            s.contains("arah-agent-science"),
+            "missing binary in {sh} completions"
+        );
+    }
+
+    let kb = Command::new(env!("CARGO_BIN_EXE_arah-agent-bare"))
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["+list-keybinds", "--workspace"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(kb.status.success());
+    let kb_out = String::from_utf8_lossy(&kb.stdout);
+    assert!(kb_out.contains("toggle_inspector"));
+    assert!(kb_out.contains("performable:compact_context"));
+}
+
+#[tokio::test]
+async fn iter1_live_arah_protocol_eprocess_and_capacity_diagnose() {
+    let arah_py = live_arah_python();
+    assert!(arah_py.is_file(), "expected live ../arah/.venv");
+
+    let tmp = TempDir::new().unwrap();
+    let opts = LoadOptions {
+        profile: Some("arah".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![format!("arah.python_executable={}", arah_py.display())],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+
+    // 1. Clean protocol transcript passes & seals
+    let good_proto = app
+        .call_tool(
+            "arah_protocol_certify",
+            json!({
+                "protocol_kind": "final_holdout_only",
+                "guarantee_type": "fresh_holdout",
+                "steps": [
+                    {"step_id": "s1", "actor": "author", "action": "propose", "reads": ["practice"], "writes": [], "artifact_frozen": true},
+                    {"step_id": "s2", "actor": "evaluator", "action": "score_holdout", "reads": ["holdout"], "writes": ["gate_decision"], "artifact_frozen": true}
+                ]
+            }),
+        )
+        .await;
+    assert!(good_proto.ok, "good_proto err: {:?}", good_proto.error);
+    assert_eq!(good_proto.output["passed"], json!(true));
+    assert_eq!(good_proto.output["certificate_finalized"], json!(true));
+
+    // 2. Leaky author holdout peek fails closed with protocol.holdout_contamination
+    let bad_proto = app
+        .call_tool(
+            "arah_protocol_certify",
+            json!({
+                "protocol_kind": "final_holdout_only",
+                "guarantee_type": "fresh_holdout",
+                "steps": [
+                    {"step_id": "leak_1", "actor": "author", "action": "peek_holdout", "reads": ["holdout"], "writes": [], "influences_future_proposal": true}
+                ]
+            }),
+        )
+        .await;
+    assert!(bad_proto.ok);
+    assert_eq!(bad_proto.output["passed"], json!(false));
+    assert!(
+        bad_proto.output["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == json!("protocol.holdout_contamination"))
+    );
+
+    // 3. Anytime-valid EProcess + OnlineEController inside Verifier OS PID
+    let ep = app
+        .call_tool(
+            "arah_sequential_step",
+            json!({"mode": "eprocess", "method": "grapa", "alpha": 0.05, "observations": [0.4, 0.5, 0.6, 0.7]}),
+        )
+        .await;
+    assert!(ep.ok, "eprocess failed: {:?}", ep.error);
+    assert_eq!(ep.output["n_obs"], json!(4));
+    assert!(ep.output["e_value"].as_f64().unwrap() > 1.0);
+
+    let online = app
+        .call_tool(
+            "arah_sequential_step",
+            json!({"mode": "online_controller", "method": "e-gai", "alpha": 0.05, "e_values": [25.0, 300.0]}),
+        )
+        .await;
+    assert!(online.ok, "online_controller failed: {:?}", online.error);
+    assert_eq!(online.output["invariant_holds"], json!(true));
+    assert_eq!(online.output["n_steps"], json!(2));
+
+    // 4. Live capacity diagnosis
+    let cap = app
+        .call_tool(
+            "arah_capacity_diagnose",
+            json!({"train_loss": 0.1, "val_loss": 0.45, "n_eff": 200.0, "dof_count": 150}),
+        )
+        .await;
+    assert!(cap.ok, "capacity_diagnose failed: {:?}", cap.error);
+    assert!((cap.output["dof_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!(
+        !cap.output["recommended_actions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn iter1_live_demotic_theorems_fragility_predictors_batch_oracles_and_tape_executor() {
+    let dm_py = live_demotic_python();
+    assert!(dm_py.is_file(), "expected live ../openrose/.venv");
+
+    let tmp = TempDir::new().unwrap();
+    let opts = LoadOptions {
+        profile: Some("demotic".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![format!("demotic.python_executable={}", dm_py.display())],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+
+    // 1. Live Demotic 40-theorem Lean registry
+    let thms = app.call_tool("demotic_list_theorems", json!({})).await;
+    assert!(thms.ok, "demotic_list_theorems failed: {:?}", thms.error);
+    assert!(thms.output["count"].as_u64().unwrap() >= 35);
+
+    // 2. Live ranking fragility audit
+    let frag = app
+        .call_tool(
+            "demotic_check_fragility",
+            json!({
+                "scores_by_condition": {
+                    "boltz": {"cand_a": 0.88, "cand_b": 0.72, "cand_c": 0.65},
+                    "chai":  {"cand_a": 0.61, "cand_b": 0.85, "cand_c": 0.64}
+                },
+                "top_k": 2
+            }),
+        )
+        .await;
+    assert!(frag.ok, "demotic_check_fragility failed: {:?}", frag.error);
+    assert!(
+        frag.output["robust_core_candidates"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cand_b"))
+    );
+
+    // 3. Live predictor discovery
+    let preds = app
+        .call_tool("demotic_discover_predictors", json!({}))
+        .await;
+    assert!(
+        preds.ok,
+        "demotic_discover_predictors failed: {:?}",
+        preds.error
+    );
+    assert!(preds.output["discovered"]["boltz"].is_object());
+
+    // 4. Live wave-parallel batch Demotic SHA-256 oracles via TapeExecutor!
+    let batch = app
+        .call_tool(
+            "demotic_batch_oracles",
+            json!({
+                "oracles": [
+                    {
+                        "oracle_id": "clinical_pk_window",
+                        "config": {
+                            "dose_mg": 100.0, "volume_L": 10.0, "half_life_h": 24.0,
+                            "dosing_interval_h": 12.0, "c_eff_mg_L": 5.0, "c_tox_mg_L": 60.0
+                        }
+                    },
+                    {
+                        "oracle_id": "clinical_pk_window",
+                        "config": {
+                            "dose_mg": 200.0, "volume_L": 10.0, "half_life_h": 24.0,
+                            "dosing_interval_h": 12.0, "c_eff_mg_L": 5.0, "c_tox_mg_L": 120.0
+                        }
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(batch.ok, "demotic_batch_oracles failed: {:?}", batch.error);
+    assert_eq!(batch.output["receipt"]["passed"], json!(true));
+    assert_eq!(batch.output["waves"][0].as_array().unwrap().len(), 2);
+    assert_eq!(batch.output["dropped_slots"].as_array().unwrap().len(), 2);
+
+    // 5. Execute a live TapeGraphIR via `tape_execute_graph` invoking live tools + Lean 4 formal promotion!
+    let exec = app
+        .call_tool(
+            "tape_execute_graph",
+            json!({
+                "graph": {
+                    "graph_id": "live_demotic_formal_graph",
+                    "chains": [
+                        {"chain_id": "demotic.oracle", "variance": "covariant", "determinism": "deterministic", "description": "oracle"},
+                        {"chain_id": "core.verify", "variance": "contravariant", "determinism": "deterministic", "description": "verify"}
+                    ],
+                    "slots": [
+                        {"slot_id": "s_thms", "chain_id": "demotic.oracle", "value_type": "TheoremList", "producer_node": "n_list", "non_markov_drop": true, "must_preserve": true}
+                    ],
+                    "nodes": [
+                        {"node_id": "n_list", "chain_id": "demotic.oracle", "op_name": "demotic_list_theorems", "phase_group": "p0", "inputs": [], "outputs": ["s_thms"], "determinism": "deterministic"},
+                        {"node_id": "n_sum", "chain_id": "core.verify", "op_name": "summarize_theorems", "phase_group": "p1", "inputs": [], "outputs": [], "determinism": "deterministic"}
+                    ],
+                    "grabs": [
+                        {"slot_id": "s_thms", "consumer_node": "n_sum", "expected_type": "TheoremList"}
+                    ],
+                    "multi_grabs": [],
+                    "rewrites": []
+                },
+                "lean_source": "theorem demotic_graph_id (x : Nat) : x = x := rfl\n",
+                "theorem_name": "demotic_graph_id"
+            }),
+        )
+        .await;
+    assert!(exec.ok, "tape_execute_graph failed: {:?}", exec.error);
+    assert_eq!(exec.output["formal_promoted"], json!(true));
+    assert_eq!(exec.output["receipt"]["level"], json!("formal"));
+
+    app.shutdown().await.unwrap();
+}

@@ -1,0 +1,240 @@
+//! Bounded-depth recursive `SubagentSupervisor` with isolated child `SessionStore`s,
+//! shared `TapeStore` (`tape://`), parallel execution, cancellation, and coalesced inbox.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use arah_config::Config;
+use arah_tape::TapeStore;
+use arah_types::{ArahError, Result};
+
+use crate::context_mgr::ContextManager;
+use crate::continual::ContinualHarness;
+use crate::loop_engine::{AgentLoop, LoopTurnOutcome};
+use crate::pipeline::ToolExecutionPipeline;
+use crate::providers::LlmProvider;
+use crate::session::SessionStore;
+use crate::ttsr::TtsrEngine;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub subagent_id: String,
+    pub role: String,
+    pub depth: usize,
+    pub state: SubagentState,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub turns_executed: usize,
+}
+
+struct LiveSubagent {
+    summary: SubagentSummary,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Manages concurrent recursive subagents sharing `TapeStore` while isolating each child's
+/// session file and enforcing `config.loop_cfg.max_subagent_depth`.
+pub struct SubagentSupervisor {
+    config: Config,
+    sessions_dir: PathBuf,
+    pipeline: Arc<ToolExecutionPipeline>,
+    tape: Arc<RwLock<TapeStore>>,
+    ttsr: Arc<RwLock<TtsrEngine>>,
+    continual: Option<Arc<RwLock<ContinualHarness>>>,
+    children: Arc<Mutex<BTreeMap<String, LiveSubagent>>>,
+    inbox: Arc<Mutex<Vec<String>>>,
+}
+
+impl SubagentSupervisor {
+    pub fn new(
+        config: Config,
+        sessions_dir: PathBuf,
+        pipeline: Arc<ToolExecutionPipeline>,
+        tape: Arc<RwLock<TapeStore>>,
+        ttsr: Arc<RwLock<TtsrEngine>>,
+        continual: Option<Arc<RwLock<ContinualHarness>>>,
+    ) -> Self {
+        Self {
+            config,
+            sessions_dir,
+            pipeline,
+            tape,
+            ttsr,
+            continual,
+            children: Arc::new(Mutex::new(BTreeMap::new())),
+            inbox: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub async fn spawn(
+        &self,
+        role: impl Into<String>,
+        prompt: impl Into<String>,
+        goal: Option<String>,
+        parent_depth: usize,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Result<SubagentSummary> {
+        let child_depth = parent_depth + 1;
+        if child_depth > self.config.loop_cfg.max_subagent_depth {
+            return Err(ArahError::Security(format!(
+                "max_subagent_depth ({}) exceeded at depth {child_depth}",
+                self.config.loop_cfg.max_subagent_depth
+            )));
+        }
+
+        let subagent_id = format!("sub_{}", Uuid::new_v4().simple());
+        let role_str = role.into();
+        let prompt_str = prompt.into();
+        let sub_dir = self.sessions_dir.join("subagents");
+        let child_session = Arc::new(RwLock::new(SessionStore::open_or_create(
+            &sub_dir,
+            Some(&subagent_id),
+            &format!("subagent: {role_str}"),
+        )?));
+
+        let initial = SubagentSummary {
+            subagent_id: subagent_id.clone(),
+            role: role_str.clone(),
+            depth: child_depth,
+            state: SubagentState::Running,
+            session_id: subagent_id.clone(),
+            final_response: None,
+            error: None,
+            turns_executed: 0,
+        };
+
+        let cfg = self.config.clone();
+        let pipe = Arc::clone(&self.pipeline);
+        let tape = Arc::clone(&self.tape);
+        let ttsr = Arc::clone(&self.ttsr);
+        let cont = self.continual.clone();
+        let children = Arc::clone(&self.children);
+        let inbox = Arc::clone(&self.inbox);
+        let sid_clone = subagent_id.clone();
+        let role_clone = role_str.clone();
+
+        let handle = tokio::spawn(async move {
+            let prefix = format!(
+                "You are subagent '{role_clone}' (depth {child_depth}) under arah-agent profile '{}'. Store large outputs onto TapeStore and return concise verified findings.",
+                cfg.profile.name
+            );
+            let ctx_mgr = ContextManager::new(
+                prefix,
+                cfg.loop_cfg.context_token_budget,
+                cfg.loop_cfg.compaction_trigger_ratio,
+            );
+            let mut agent = AgentLoop::new(
+                cfg,
+                provider,
+                pipe,
+                child_session,
+                tape,
+                ctx_mgr,
+                ttsr,
+                cont,
+            );
+            let result: Result<LoopTurnOutcome> =
+                agent.run_turn(&prompt_str, goal.as_deref()).await;
+
+            let mut map = children.lock().await;
+            if let Some(entry) = map.get_mut(&sid_clone) {
+                if entry.summary.state == SubagentState::Cancelled {
+                    return;
+                }
+                match result {
+                    Ok(out) => {
+                        entry.summary.state = SubagentState::Completed;
+                        entry.summary.turns_executed = out.turns_executed;
+                        entry.summary.final_response = Some(out.final_response.clone());
+                        inbox.lock().await.push(format!(
+                            "[subagent:{sid_clone} ({role_clone}) COMPLETED] {}",
+                            out.final_response
+                        ));
+                    }
+                    Err(err) => {
+                        entry.summary.state = SubagentState::Failed;
+                        entry.summary.error = Some(err.to_string());
+                        inbox.lock().await.push(format!(
+                            "[subagent:{sid_clone} ({role_clone}) FAILED] {err}"
+                        ));
+                    }
+                }
+            }
+        });
+
+        self.children.lock().await.insert(
+            subagent_id,
+            LiveSubagent {
+                summary: initial.clone(),
+                handle: Some(handle),
+            },
+        );
+        Ok(initial)
+    }
+
+    pub async fn collect(&self, subagent_id: &str) -> Result<SubagentSummary> {
+        let handle = {
+            let mut map = self.children.lock().await;
+            let entry = map
+                .get_mut(subagent_id)
+                .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{subagent_id}'")))?;
+            entry.handle.take()
+        };
+        if let Some(jh) = handle {
+            let _ = jh.await;
+        }
+        let map = self.children.lock().await;
+        let entry = map
+            .get(subagent_id)
+            .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{subagent_id}'")))?;
+        Ok(entry.summary.clone())
+    }
+
+    pub async fn cancel(&self, subagent_id: &str) -> Result<SubagentSummary> {
+        let mut map = self.children.lock().await;
+        let entry = map
+            .get_mut(subagent_id)
+            .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{subagent_id}'")))?;
+        if let Some(jh) = entry.handle.take() {
+            jh.abort();
+        }
+        entry.summary.state = SubagentState::Cancelled;
+        Ok(entry.summary.clone())
+    }
+
+    pub async fn list(&self) -> Vec<SubagentSummary> {
+        self.children
+            .lock()
+            .await
+            .values()
+            .map(|c| c.summary.clone())
+            .collect()
+    }
+
+    pub async fn drain_coalesced_inbox(&self) -> Option<String> {
+        let mut q = self.inbox.lock().await;
+        if q.is_empty() {
+            return None;
+        }
+        let items = std::mem::take(&mut *q);
+        Some(items.join("\n"))
+    }
+}

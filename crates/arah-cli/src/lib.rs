@@ -15,7 +15,7 @@ use arah_config::{LoadOptions, explain_config, load_config, show_config};
 use arah_kernel::{PluginLanguage, scaffold_plugin};
 use arah_remote::RemoteClient;
 use arah_tape::{OrderedValue, TapeGraphIR, TermDocument, verify_tape_graph};
-use arah_tui::NonBlockingRenderer;
+use arah_tui::{KeybindRouter, NonBlockingRenderer};
 
 pub use app::ArahAgentApp;
 pub use chat::{
@@ -45,6 +45,10 @@ pub struct Cli {
     #[arg(long = "set", global = true)]
     pub cli_overrides: Vec<String>,
 
+    /// Resume an existing workspace session by ID (created in `.arah-agent/sessions/`).
+    #[arg(long, global = true)]
+    pub resume: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -59,6 +63,10 @@ pub enum Commands {
     SetProfile { name: String },
     /// Inspect loaded plugins, declared chains, active fibers, services, and tools (JSON).
     Inspect,
+    /// Run a full environment health check (config, provider credentials, venvs, Lean 4, SQLite WAL, Watchdog).
+    Doctor,
+    /// Print shell completion script (`bash`, `zsh`, or `fish`).
+    Completions { shell: String },
     /// Run a single prompt turn through the AgentLoop.
     Run {
         #[arg(short = 'p', long)]
@@ -124,6 +132,14 @@ pub enum PluginCommands {
 pub enum TapeCommands {
     /// Structurally verify a TapeGraphIR JSON file.
     Verify { path: PathBuf },
+    /// Structurally verify and execute a TapeGraphIR JSON file through `TapeExecutor`.
+    Execute {
+        path: PathBuf,
+        #[arg(long)]
+        lean_file: Option<PathBuf>,
+        #[arg(long)]
+        theorem_name: Option<String>,
+    },
     /// Compress a JSON document into an arah-tape-term-v1 Ordered-JSON TermDocument.
     ExportTerm { path: PathBuf },
 }
@@ -133,11 +149,11 @@ pub enum TapeCommands {
 pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // Ghostty-style `+action` CLI utilities (`+show-config`, `+validate-config`, `+explain-config`)
+    // Ghostty-style `+action` CLI utilities (`+show-config`, `+validate-config`, `+explain-config`, `+list-keybinds`)
     if let Some(pos) = raw_args.iter().position(|a| {
         matches!(
             a.as_str(),
-            "+show-config" | "+validate-config" | "+explain-config"
+            "+show-config" | "+validate-config" | "+explain-config" | "+list-keybinds"
         )
     }) {
         let action = raw_args[pos].clone();
@@ -192,6 +208,23 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                 );
                 return Ok(());
             }
+            "+list-keybinds" => {
+                let mut router = KeybindRouter::with_defaults(&loaded.config.tui.leader_key);
+                for (chord, act) in &loaded.config.tui.keybinds {
+                    router.bind(chord, act);
+                }
+                for (chord, act) in router.list_bindings() {
+                    let mut prefix = String::new();
+                    if act.performable {
+                        prefix.push_str("performable:");
+                    }
+                    if act.unconsumed {
+                        prefix.push_str("unconsumed:");
+                    }
+                    println!("{chord:<18} = {prefix}{}", act.action);
+                }
+                return Ok(());
+            }
             _ => {}
         }
     }
@@ -228,7 +261,9 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
 
     match command {
         Commands::Chat => {
-            let app = Arc::new(ArahAgentApp::boot(&ws, load_opts).await?);
+            let app = Arc::new(
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?,
+            );
             let stdin = io::stdin();
             let mut reader = stdin.lock();
             let mut stdout = io::stdout();
@@ -246,16 +281,32 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             println!("Default profile set to '{norm}' in {}", path.display());
         }
         Commands::Inspect => {
-            let app = ArahAgentApp::boot(&ws, load_opts).await?;
+            let app =
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
             let payload = app.inspect_summary().await;
             println!("{}", serde_json::to_string_pretty(&payload)?);
             app.shutdown().await?;
         }
+        Commands::Doctor => {
+            let app =
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
+            let report = app.doctor_report().await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            let ok = report.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+            app.shutdown().await?;
+            if !ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::Completions { shell } => {
+            print_shell_completions(&shell)?;
+        }
         Commands::Run { prompt, goal } => {
-            let app = ArahAgentApp::boot(&ws, load_opts).await?;
+            let app =
+                ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
             if app.config.provider.name == "mock" {
                 eprintln!(
-                    "Note: using built-in mock provider; run 'arah-agent login' to connect DeepSeek/OpenAI/OpenRouter/Gemini/Ollama."
+                    "Note: using built-in mock provider; run 'arah-agent login' to connect DeepSeek/OpenAI/OpenRouter/Anthropic/Gemini/Ollama."
                 );
             }
             let provider = build_live_provider(&app.config.provider)?;
@@ -357,6 +408,27 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
                     std::process::exit(2);
                 }
             }
+            TapeCommands::Execute {
+                path,
+                lean_file,
+                theorem_name,
+            } => {
+                let app =
+                    ArahAgentApp::boot_with_session(&ws, load_opts, cli.resume.as_deref()).await?;
+                let raw = std::fs::read_to_string(&path)?;
+                let graph: serde_json::Value = serde_json::from_str(&raw)?;
+                let mut call_args = json!({ "graph": graph });
+                if let (Some(lf), Some(thm)) = (lean_file, theorem_name) {
+                    call_args["lean_source"] = json!(std::fs::read_to_string(&lf)?);
+                    call_args["theorem_name"] = json!(thm);
+                }
+                let out = app.call_tool("tape_execute_graph", call_args).await;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                app.shutdown().await?;
+                if !out.ok {
+                    std::process::exit(2);
+                }
+            }
             TapeCommands::ExportTerm { path } => {
                 let raw = std::fs::read_to_string(&path)?;
                 let val = OrderedValue::parse_ordered_json(&raw)?;
@@ -377,5 +449,60 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
         }
     }
 
+    Ok(())
+}
+
+fn print_shell_completions(shell: &str) -> Result<()> {
+    let cmds = "chat login set-profile inspect doctor completions run tool daemon connect plugin fleet tape tui-demo +show-config +validate-config +explain-config +list-keybinds";
+    let bins = "arah-agent arah-agent-bare arah-agent-arah arah-agent-demotic arah-agent-science";
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "bash" => {
+            println!(
+                "_arah_agent_completions() {{\n\
+                 \x20 local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+                 \x20 if [[ $COMP_CWORD -eq 1 ]]; then\n\
+                 \x20   COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n\
+                 \x20 else\n\
+                 \x20   COMPREPLY=( $(compgen -W \"--profile --workspace --config --set --resume --help --version\" -- \"$cur\") )\n\
+                 \x20 fi\n\
+                 }}\n\
+                 for _b in {bins}; do complete -F _arah_agent_completions \"$_b\"; done"
+            );
+        }
+        "zsh" => {
+            println!(
+                "#compdef {bins}\n\
+                 _arah_agent() {{\n\
+                 \x20 local -a commands\n\
+                 \x20 commands=(\n\
+                 \x20   'chat:Start interactive terminal session'\n\
+                 \x20   'login:Configure LLM provider and API key'\n\
+                 \x20   'set-profile:Persist default profile'\n\
+                 \x20   'inspect:Inspect plugins, chains, tools, and venvs'\n\
+                 \x20   'doctor:Run full environment diagnostics'\n\
+                 \x20   'completions:Generate shell completions'\n\
+                 \x20   'run:Execute a single prompt turn'\n\
+                 \x20   'tool:Invoke a registered tool directly'\n\
+                 \x20   'daemon:Start E2EE v2 remote daemon'\n\
+                 \x20   'connect:Connect to remote E2EE v2 daemon'\n\
+                 \x20   'plugin:List or scaffold external plugins'\n\
+                 \x20   'fleet:List fleet agents and SQLite DAG tasks'\n\
+                 \x20   'tape:Verify, execute, or export TapeGraphIR'\n\
+                 \x20   'tui-demo:Render DEC 2026 TUI frame'\n\
+                 \x20 )\n\
+                 \x20 _describe 'command' commands\n\
+                 }}\n\
+                 compdef _arah_agent {bins}"
+            );
+        }
+        "fish" => {
+            for b in bins.split_whitespace() {
+                for c in cmds.split_whitespace() {
+                    println!("complete -c {b} -f -n '__fish_use_subcommand' -a '{c}'");
+                }
+            }
+        }
+        other => anyhow::bail!("unsupported shell '{other}' (expected bash, zsh, or fish)"),
+    }
     Ok(())
 }

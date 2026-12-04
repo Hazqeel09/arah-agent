@@ -20,6 +20,7 @@ use arah_config::Config;
 use arah_core::{GuardVerdict, ToolSpec, TtsrRuleSpec, TtsrSeverity};
 use arah_kernel::{KernelContext, Plugin};
 use arah_runtime::{WorkerKernel, default_python_executable, detect_sibling_venv_python};
+use arah_tape::{ChainSpec, NodeSpec, TapeExecutor, TapeGraphIR, TapeNodeRunner, TapeSlot};
 use arah_types::{ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, Variance};
 
 use crate::arah_plugin::walk_py_files;
@@ -339,6 +340,321 @@ _out
             )?;
         }
 
+        // 5. demotic_list_theorems (exposes all 40 formal Lean 4 theorems in demotic.theorems.THEOREM_REGISTRY)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_list_theorems".into(),
+                    description: "List Demotic's formally proven Lean 4 theorems in THEOREM_REGISTRY (optionally filtered by domain).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "domain": { "type": "string" } }
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let domain = args
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let code = format!(
+                            r#"
+from demotic.theorems import THEOREM_REGISTRY
+_dom = {domain:?}.strip().lower()
+_items = []
+for _k, _ref in sorted(THEOREM_REGISTRY.items()):
+    _d = _ref.to_dict() if hasattr(_ref, "to_dict") else {{
+        "theorem_id": str(getattr(_ref, "theorem_id", _k)),
+        "lean_module": str(getattr(_ref, "lean_module", "")),
+        "title": str(getattr(_ref, "title", "")),
+        "domain": str(getattr(_ref, "domain", "")),
+    }}
+    if not _dom or _dom in str(_d.get("domain", "")).lower():
+        _items.append(_d)
+{{"count": len(_items), "theorems": _items}}
+"#
+                        );
+                        let res = h.worker.exec(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_list_theorems",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
+        // 6. demotic_check_fragility (live demotic.planning.voi.check_ranking_fragility)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_check_fragility".into(),
+                    description: "Audit candidate ranking stability across predictors/conditions via demotic.planning.voi.check_ranking_fragility before spending GPU compute.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "scores_by_condition": { "type": "object" },
+                            "top_k": { "type": "integer" },
+                            "higher_is_better": { "type": "boolean" }
+                        },
+                        "required": ["scores_by_condition"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from demotic.planning.voi import check_ranking_fragility
+
+_inp = json.loads({args_json:?})
+_rep = check_ranking_fragility(
+    _inp["scores_by_condition"],
+    top_k=int(_inp.get("top_k", 5)),
+    higher_is_better=bool(_inp.get("higher_is_better", True)),
+)
+_rep.to_dict() if hasattr(_rep, "to_dict") else {{
+    "top_k": int(_rep.top_k),
+    "mean_pairwise_kendall_tau": float(_rep.mean_pairwise_kendall_tau),
+    "mean_top_k_jaccard": float(_rep.mean_top_k_jaccard),
+    "most_disruptive_condition": _rep.most_disruptive_condition,
+    "robust_core_candidates": list(_rep.robust_core_candidates),
+    "fragile_candidates": list(_rep.fragile_candidates),
+}}
+"#
+                        );
+                        let res = h.worker.exec(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_check_fragility",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
+        // 7. demotic_discover_predictors (live discover_predictors + configured predictor_venvs routing)
+        {
+            let h = Arc::clone(&handle);
+            let predictor_venvs = config.demotic.predictor_venvs.clone();
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_discover_predictors".into(),
+                    description: "Inspect available structure-prediction backends (Boltz/Chai/Protenix/ESMFold) and configured isolated predictor_venvs.".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |_| {
+                    let h = Arc::clone(&h);
+                    let pvenvs = predictor_venvs.clone();
+                    Box::pin(async move {
+                        let code = r#"
+from demotic.predict.backends import discover_predictors
+_raw = discover_predictors()
+{
+    k: {
+        "name": v.name,
+        "family": str(v.family),
+        "available": bool(v.available),
+        "supports_monomer": bool(v.supports_monomer),
+        "supports_complex": bool(v.supports_complex),
+        "detail": str(v.detail),
+    }
+    for k, v in _raw.items()
+}
+"#;
+                        let res = h.worker.exec(code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_discover_predictors",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        Ok(json!({
+                            "discovered": res.value,
+                            "configured_predictor_venvs": pvenvs,
+                        }))
+                    })
+                }),
+            )?;
+        }
+
+        // 8. demotic_batch_oracles (runs multiple Demotic oracles via verified TapeExecutor wave parallelism!)
+        {
+            let h = Arc::clone(&handle);
+            let tape = Arc::clone(&svc.tape);
+            let executor = Arc::new(TapeExecutor::new(Arc::clone(&tape)));
+            pipe.register_tool(
+                ToolSpec {
+                    name: "demotic_batch_oracles".into(),
+                    description: "Execute multiple Demotic SHA-256 domain oracles through a structurally verified wave-parallel TapeGraphIR and persist every receipt onto TapeStore.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "oracles": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "oracle_id": { "type": "string" },
+                                        "config": { "type": "object" }
+                                    },
+                                    "required": ["oracle_id"]
+                                }
+                            }
+                        },
+                        "required": ["oracles"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "demotic".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    let executor = Arc::clone(&executor);
+                    Box::pin(async move {
+                        let items = args
+                            .get("oracles")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| {
+                                ArahError::Runtime("demotic_batch_oracles requires array 'oracles'".into())
+                            })?;
+                        if items.is_empty() {
+                            return Err(ArahError::Runtime(
+                                "demotic_batch_oracles requires at least one oracle".into(),
+                            ));
+                        }
+
+                        let mut nodes = Vec::new();
+                        let mut slots = Vec::new();
+                        let mut cfgs: BTreeMap<String, (String, Value)> = BTreeMap::new();
+                        for (idx, item) in items.iter().enumerate() {
+                            let oid = item
+                                .get("oracle_id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    ArahError::Runtime("oracle entry missing 'oracle_id'".into())
+                                })?;
+                            let nid = format!("oracle_{idx}_{oid}");
+                            let sid = format!("slot_{idx}_{oid}");
+                            cfgs.insert(
+                                nid.clone(),
+                                (
+                                    oid.to_string(),
+                                    item.get("config").cloned().unwrap_or_else(|| json!({})),
+                                ),
+                            );
+                            slots.push(TapeSlot {
+                                slot_id: sid.clone(),
+                                chain_id: "demotic.oracle".into(),
+                                value_type: "OracleEvidenceBundle".into(),
+                                producer_node: nid.clone(),
+                                non_markov_drop: true,
+                                must_preserve: true,
+                            });
+                            nodes.push(NodeSpec {
+                                node_id: nid,
+                                chain_id: "demotic.oracle".into(),
+                                op_name: oid.to_string(),
+                                phase_group: Some("oracle_wave".into()),
+                                inputs: vec![],
+                                outputs: vec![sid],
+                                determinism: DeterminismClass::Deterministic,
+                                broadcast_scope: None,
+                                inner_stochastic: false,
+                            });
+                        }
+
+                        let ir = TapeGraphIR {
+                            graph_id: format!("demotic_batch_{}", nodes.len()),
+                            chains: vec![ChainSpec {
+                                chain_id: "demotic.oracle".into(),
+                                variance: Variance::Contravariant,
+                                determinism: DeterminismClass::Deterministic,
+                                description: "Batch Demotic SHA-256 oracles".into(),
+                            }],
+                            slots,
+                            nodes,
+                            grabs: vec![],
+                            multi_grabs: vec![],
+                            rewrites: vec![],
+                        };
+
+                        struct BatchOracleRunner {
+                            h: Arc<DemoticServiceHandle>,
+                            cfgs: BTreeMap<String, (String, Value)>,
+                        }
+                        #[async_trait]
+                        impl TapeNodeRunner for BatchOracleRunner {
+                            async fn run_node(
+                                &self,
+                                node: &NodeSpec,
+                                _grabbed: BTreeMap<String, Value>,
+                            ) -> Result<BTreeMap<String, Value>> {
+                                let (oid, cfg) = self.cfgs.get(&node.node_id).ok_or_else(|| {
+                                    ArahError::Runtime(format!("missing config for '{}'", node.node_id))
+                                })?;
+                                let payload = serde_json::to_string(&json!({
+                                    "oracle_id": oid,
+                                    "config": cfg,
+                                }))?;
+                                let code = format!(
+                                    r#"
+import json
+from demotic.interop import oracles as dm_oracles
+_inp = json.loads({payload:?})
+_b = dm_oracles.run_domain_oracle(_inp["oracle_id"], config=dict(_inp.get("config") or {{}}))
+{{
+    "oracle_id": _inp["oracle_id"],
+    "passed": bool(_b.passed),
+    "verdict": str(_b.verdict),
+    "artifact_digest": str(_b.artifact_digest),
+    "metrics": dict(_b.metrics),
+}}
+"#
+                                );
+                                let res = self.h.worker.exec(&code, 60.0).await?;
+                                if !res.ok {
+                                    return Err(ArahError::Runtime(
+                                        res.traceback
+                                            .unwrap_or_else(|| "batch oracle failed".into()),
+                                    ));
+                                }
+                                let mut out = BTreeMap::new();
+                                for sid in &node.outputs {
+                                    out.insert(sid.clone(), res.value.clone());
+                                }
+                                Ok(out)
+                            }
+                        }
+
+                        let runner = Arc::new(BatchOracleRunner { h, cfgs });
+                        let report = executor.execute(&ir, runner, None).await?;
+                        Ok(serde_json::to_value(report)?)
+                    })
+                }),
+            )?;
+        }
+
         // Monotonic Guard: demotic.preflight_gate blocks expensive GPU calls before preflight audit
         if config.demotic.require_preflight_audit {
             let done = Arc::clone(&preflight_completed);
@@ -416,6 +732,16 @@ _out
                     pattern: r"(?i)(REU\s*(==|=|is|equals)\s*kcal/mol|dG\s+in\s+REU\s+as\s+kcal/mol)".into(),
                     reminder: "Demotic unit discipline: Rosetta Energy Units (REU) are NOT kcal/mol. Never conflate REU with thermodynamic kcal/mol.".into(),
                     severity: TtsrSeverity::Interrupt,
+                    max_triggers_per_session: 4,
+                    owner_plugin: "demotic".into(),
+                });
+            }
+            if config.demotic.enforce_multi_draw_confirmation {
+                let _ = ttsr.register_rule(TtsrRuleSpec {
+                    id: "demotic.multi_draw_confirmation".into(),
+                    pattern: r"(?i)\b(single[- ]seed|one[- ]draw|n_seeds\s*=\s*1|num_samples\s*=\s*1)\b".into(),
+                    reminder: "Demotic confirmation rule: single-seed structure/binding predictions are noisy; confirm top candidates across multiple independent draws or predictors (check_ranking_fragility).".into(),
+                    severity: TtsrSeverity::Warn,
                     max_triggers_per_session: 4,
                     owner_plugin: "demotic".into(),
                 });

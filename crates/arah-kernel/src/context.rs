@@ -57,7 +57,7 @@ struct KernelInner {
     fibers: RwLock<BTreeMap<String, FiberRecord>>,
     services: RwLock<BTreeMap<(String, String), ServiceSlot>>, // (realm, service_name)
     service_consumers: RwLock<BTreeMap<(String, String), BTreeSet<String>>>,
-    events: EventBus,
+    events: Arc<EventBus>,
     root_scope: Scope,
 }
 
@@ -94,7 +94,7 @@ impl KernelContext {
                 fibers: RwLock::new(fibers),
                 services: RwLock::new(BTreeMap::new()),
                 service_consumers: RwLock::new(BTreeMap::new()),
-                events: EventBus::new(),
+                events: Arc::new(EventBus::new()),
                 root_scope: root_scope.clone(),
             }),
             fiber_id: root_id,
@@ -113,6 +113,10 @@ impl KernelContext {
 
     pub fn events(&self) -> &EventBus {
         &self.inner.events
+    }
+
+    pub fn events_arc(&self) -> Arc<EventBus> {
+        Arc::clone(&self.inner.events)
     }
 
     pub fn scope(&self) -> &Scope {

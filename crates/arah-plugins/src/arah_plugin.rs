@@ -559,6 +559,266 @@ _rendered = _guard.render(_tpl, declared_claims=[_cid])
             )?;
         }
 
+        // 7b. arah_protocol_certify (live arah.claim.protocol.compile_and_verify_protocol inside Verifier OS PID)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "arah_protocol_certify".into(),
+                    description: "Compile and formally certify an Author/Evaluator information-flow transcript via arah.claim.protocol.compile_and_verify_protocol inside the isolated Verifier OS process.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "protocol_kind": { "type": "string", "description": "fresh_batches | decision_only_reuse | thresholdout_budgeted | final_holdout_only" },
+                            "guarantee_type": { "type": "string", "description": "online_fdr | fwer | bounded_risk | fresh_holdout" },
+                            "null_hypothesis": { "type": "string" },
+                            "error_budget_alpha": { "type": "number" },
+                            "dependence_assumption": { "type": "string" },
+                            "max_holdout_queries": { "type": "integer" },
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "step_id": { "type": "string" },
+                                        "actor": { "type": "string" },
+                                        "action": { "type": "string" },
+                                        "reads": { "type": "array", "items": { "type": "string" } },
+                                        "writes": { "type": "array", "items": { "type": "string" } },
+                                        "artifact_frozen": { "type": "boolean" },
+                                        "influences_future_proposal": { "type": "boolean" }
+                                    }
+                                }
+                            }
+                        },
+                        "required": ["steps"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from arah.claim import protocol as ap
+
+_inp = json.loads({args_json:?})
+_spec = ap.ProtocolSpec(
+    protocol_kind=ap.ProtocolKind(str(_inp.get("protocol_kind", "final_holdout_only"))),
+    guarantee_type=ap.GuaranteeType(str(_inp.get("guarantee_type", "fresh_holdout"))),
+    null_hypothesis=str(_inp.get("null_hypothesis", "delta <= 0")),
+    error_budget_alpha=float(_inp.get("error_budget_alpha", 0.05)),
+    dependence_assumption=str(_inp.get("dependence_assumption", "iid")),
+    max_holdout_queries=int(_inp.get("max_holdout_queries", 1)),
+)
+_steps = []
+for _idx, _s in enumerate(_inp.get("steps", [])):
+    _steps.append(ap.ProtocolStep(
+        step_id=str(_s.get("step_id", f"step_{{_idx}}")),
+        actor=ap.ActorRole(str(_s.get("actor", "author"))),
+        action=str(_s.get("action", "step")),
+        reads=tuple(ap.InfoChannel(str(c)) for c in _s.get("reads", [])),
+        writes=tuple(ap.InfoChannel(str(c)) for c in _s.get("writes", [])),
+        artifact_frozen=bool(_s.get("artifact_frozen", False)),
+        influences_future_proposal=bool(_s.get("influences_future_proposal", False)),
+    ))
+_cert = ap.compile_and_verify_protocol(_spec, _steps)
+{{
+    "passed": bool(_cert.passed),
+    "certificate_finalized": bool(_cert.is_sealed),
+    "certificate_digest": str(_cert.certificate_digest),
+    "transcript_digest": str(_cert.transcript_digest),
+    "guarantee_summary": str(_cert.guarantee_summary),
+    "violations": [
+        {{
+            "step_id": str(getattr(v, "step_id", "")),
+            "code": str(getattr(v, "code", "")),
+            "message": str(getattr(v, "message", str(v))),
+            "channel": str(getattr(getattr(v, "channel", None), "value", getattr(v, "channel", ""))),
+        }}
+        for v in _cert.violations
+    ],
+}}
+"#
+                        );
+                        let res = h.sandbox.exec_verifier_sanitized(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_protocol_certify",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let _ = h.append_journal("protocol_certify", &res.value);
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
+        // 7c. arah_sequential_step (live anytime-valid EProcess / OnlineEController inside Verifier OS PID)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "arah_sequential_step".into(),
+                    description: "Run anytime-valid sequential evidence testing (arah.eval.sequential.EProcess or OnlineEController) inside the isolated Verifier OS process to prevent peeking inflation.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string", "description": "eprocess | online_controller (default: eprocess)" },
+                            "method": { "type": "string", "description": "grapa | empirical_bernstein | e-gai | e-lond | e-lord" },
+                            "alpha": { "type": "number" },
+                            "mu0": { "type": "number" },
+                            "low": { "type": "number" },
+                            "high": { "type": "number" },
+                            "observations": { "type": "array", "items": { "type": "number" } },
+                            "e_values": { "type": "array", "items": { "type": "number" } }
+                        }
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from arah.eval.sequential import EProcess, OnlineEController
+
+_inp = json.loads({args_json:?})
+_mode = str(_inp.get("mode", "eprocess"))
+_alpha = float(_inp.get("alpha", 0.05))
+if _mode == "online_controller":
+    _ctrl = OnlineEController(alpha=_alpha, method=str(_inp.get("method", "e-gai")))
+    _steps = [_ctrl.step(float(ev)).to_json() for ev in _inp.get("e_values", [])]
+    _out = {{
+        "mode": "online_controller",
+        "method": _ctrl.method,
+        "alpha": _alpha,
+        "n_steps": int(_ctrl.n_steps),
+        "n_rejections": int(_ctrl.n_rejections),
+        "rejected_indices": list(_ctrl.rejected_indices),
+        "wealth": float(_ctrl.wealth),
+        "invariant_holds": bool(_ctrl.invariant_holds),
+        "steps": _steps,
+    }}
+else:
+    _ep = EProcess(
+        method=str(_inp.get("method", "grapa")),
+        alpha=_alpha,
+        mu0=float(_inp.get("mu0", 0.0)),
+        low=float(_inp.get("low", -1.0)),
+        high=float(_inp.get("high", 1.0)),
+    )
+    for _x in _inp.get("observations", []):
+        _ep.update(float(_x))
+    _r = _ep.result()
+    _out = {{
+        "mode": "eprocess",
+        "method": str(_r.method),
+        "alpha": float(_r.alpha),
+        "n_obs": int(_r.n_obs),
+        "e_value": float(_r.e_value),
+        "max_e_value": float(_r.max_e_value),
+        "log_e_value": float(_r.log_e_value),
+        "rejected": bool(_r.rejected),
+        "stopping_time": _r.stopping_time,
+        "horizon": str(_r.horizon),
+    }}
+_out
+"#
+                        );
+                        let res = h.sandbox.exec_verifier_sanitized(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_sequential_step",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let _ = h.append_journal("sequential_step", &res.value);
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
+        // 7d. arah_capacity_diagnose (live arah.cap.diagnose.diagnose_capacity)
+        {
+            let h = Arc::clone(&handle);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "arah_capacity_diagnose".into(),
+                    description: "Diagnose representation vs capacity vs data limits via arah.cap.diagnose.diagnose_capacity before selecting model edits.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "train_loss": { "type": "number" },
+                            "val_loss": { "type": "number" },
+                            "n_eff": { "type": "number" },
+                            "dof_count": { "type": "number" },
+                            "loo_loss": { "type": "number" },
+                            "linear_probe_val_loss": { "type": "number" },
+                            "nonlinear_probe_val_loss": { "type": "number" },
+                            "target_loss": { "type": "number" }
+                        },
+                        "required": ["train_loss", "val_loss", "n_eff", "dof_count"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "arah".into(),
+                },
+                Arc::new(move |args| {
+                    let h = Arc::clone(&h);
+                    Box::pin(async move {
+                        let args_json = serde_json::to_string(&args)?;
+                        let code = format!(
+                            r#"
+import json
+from arah.cap.diagnose import diagnose_capacity
+
+_inp = json.loads({args_json:?})
+_kwargs = {{
+    "train_loss": float(_inp["train_loss"]),
+    "val_loss": float(_inp["val_loss"]),
+    "n_eff": float(_inp["n_eff"]),
+    "dof_count": float(_inp["dof_count"]),
+}}
+for _opt in ("loo_loss", "linear_probe_val_loss", "nonlinear_probe_val_loss", "target_loss"):
+    if _inp.get(_opt) is not None:
+        _kwargs[_opt] = float(_inp[_opt])
+_d = diagnose_capacity(**_kwargs)
+{{
+    "verdict": str(getattr(_d.verdict, "value", _d.verdict)),
+    "dof_ratio": float(_d.dof_ratio),
+    "freeze_constants": bool(_d.freeze_constants),
+    "probe_class_scope": str(_d.probe_class_scope),
+    "competing_hypotheses": list(_d.competing_hypotheses),
+    "recommended_actions": list(_d.recommended_actions),
+    "evidence": dict(_d.evidence),
+}}
+"#
+                        );
+                        let res = h.sandbox.exec_author(&code, 30.0).await?;
+                        if !res.ok {
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_capacity_diagnose",
+                                res.traceback.as_deref(),
+                            ));
+                        }
+                        let _ = h.append_journal("capacity_diagnose", &res.value);
+                        Ok(res.value)
+                    })
+                }),
+            )?;
+        }
+
         // Monotonic Guard: require arah_director_rank before hardcoded model selection
         if config.security.require_director_for_model_selection {
             let consulted = Arc::clone(&director_consulted);

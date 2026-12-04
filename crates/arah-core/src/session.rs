@@ -181,6 +181,42 @@ impl SessionStore {
         &self.entries
     }
 
+    /// Lists all sessions in `dir` in O(sessions) by reading ONLY the first 256-byte header line.
+    pub fn list_sessions(dir: impl AsRef<Path>) -> Result<Vec<SessionHeader>> {
+        let mut headers = Vec::new();
+        let Ok(entries) = fs::read_dir(dir.as_ref()) else {
+            return Ok(headers);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(file) = File::open(&path) {
+                let mut reader = BufReader::new(file);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).is_ok()
+                    && let Ok(hdr) = serde_json::from_str::<SessionHeader>(first_line.trim())
+                {
+                    headers.push(hdr);
+                }
+            }
+        }
+        headers.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        Ok(headers)
+    }
+
+    /// Moves the active branch head to an earlier entry ID (non-destructive tree branching).
+    pub fn branch_from(&mut self, entry_id: &str) -> Result<()> {
+        if !self.index.contains_key(entry_id) {
+            return Err(ArahError::Runtime(format!(
+                "unknown session entry '{entry_id}' for branching"
+            )));
+        }
+        self.head_id = Some(entry_id.to_string());
+        Ok(())
+    }
+
     /// Updates the session title in O(1) by overwriting ONLY the fixed 256-byte header slot.
     pub fn set_title_o1(&mut self, new_title: &str) -> Result<()> {
         let slot = encode_header_slot(&self.session_id, new_title, self.created_ms)?;

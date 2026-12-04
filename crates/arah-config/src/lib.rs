@@ -371,6 +371,7 @@ pub struct TuiConfig {
     pub inline_scrollback: bool,
     pub leader_key: String,
     pub show_inspector: bool,
+    pub keybinds: BTreeMap<String, String>,
 }
 
 impl Default for TuiConfig {
@@ -381,6 +382,7 @@ impl Default for TuiConfig {
             inline_scrollback: true,
             leader_key: "ctrl+a".to_string(),
             show_inspector: false,
+            keybinds: BTreeMap::new(),
         }
     }
 }

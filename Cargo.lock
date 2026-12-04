@@ -250,11 +250,13 @@ name = "arah-tape"
 version = "0.1.2"
 dependencies = [
  "arah-types",
+ "async-trait",
  "hex",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

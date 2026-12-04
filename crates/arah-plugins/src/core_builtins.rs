@@ -11,15 +11,20 @@ use serde_json::{Value, json};
 
 use arah_config::Config;
 use arah_core::{
-    ContinualHarness, HashlineEditOp, HashlineEditor, InternalVFS, ToolExecutionPipeline, ToolSpec,
-    TtsrEngine, TtsrRuleSpec, TtsrSeverity,
+    ContinualHarness, HashlineEditOp, HashlineEditor, InternalVFS, SubagentSupervisor,
+    ToolExecutionPipeline, ToolSpec, TtsrEngine, TtsrRuleSpec, TtsrSeverity, build_provider,
 };
 use arah_kernel::{KernelContext, Plugin};
 use arah_runtime::{
     ComputeDriver, ComputeWatchdog, LocalComputeDriver, MultiVenvKernelPool, OrchestrationDAG,
 };
-use arah_tape::{TapeGraphIR, TapeStore, verify_tape_graph};
-use arah_types::{ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, Variance};
+use arah_tape::{
+    NodeSpec, TapeExecutor, TapeGraphIR, TapeNodeRunner, TapeStore, verify_tape_graph,
+};
+use arah_types::{
+    ArahError, ChainDeclaration, DeterminismClass, PluginManifest, Result, ToolCallRequest,
+    Variance,
+};
 
 /// Shared base services registered by the host app in `"default"` realm.
 pub struct CoreServices {
@@ -32,6 +37,7 @@ pub struct CoreServices {
     pub workers: Arc<MultiVenvKernelPool>,
     pub dag: Arc<OrchestrationDAG>,
     pub continual: Arc<RwLock<ContinualHarness>>,
+    pub subagents: Arc<SubagentSupervisor>,
 }
 
 pub struct CoreBuiltinsPlugin;
@@ -358,6 +364,124 @@ impl Plugin for CoreBuiltinsPlugin {
             }),
         )?;
 
+        // 7b. tape_execute_graph (verified wave-parallel TapeExecutor with deterministic memoization + optional Lean 4 promotion)
+        {
+            let tape = Arc::clone(&svc.tape);
+            let pipe_exec = Arc::clone(&svc.pipeline);
+            let executor = Arc::new(TapeExecutor::new(tape));
+            pipe.register_tool(
+                ToolSpec {
+                    name: "tape_execute_graph".into(),
+                    description: "Verify and execute a multi-chain TapeGraphIR in concurrent Kahn waves with deterministic caching, TapeStore persistence, and optional Lean 4 formal promotion.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "graph": { "type": "object" },
+                            "node_args": { "type": "object", "description": "Optional map of node_id -> tool arguments" },
+                            "lean_source": { "type": "string" },
+                            "theorem_name": { "type": "string" }
+                        },
+                        "required": ["graph"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let executor = Arc::clone(&executor);
+                    let pipe_exec = Arc::clone(&pipe_exec);
+                    Box::pin(async move {
+                        struct PipelineNodeRunner {
+                            pipe: Arc<ToolExecutionPipeline>,
+                            node_args: BTreeMap<String, Value>,
+                        }
+                        #[async_trait]
+                        impl TapeNodeRunner for PipelineNodeRunner {
+                            async fn run_node(
+                                &self,
+                                node: &NodeSpec,
+                                grabbed_inputs: BTreeMap<String, Value>,
+                            ) -> Result<BTreeMap<String, Value>> {
+                                let snap = self.pipe.snapshot();
+                                let value = if snap.has_tool(&node.op_name) {
+                                    let mut call_args = self
+                                        .node_args
+                                        .get(&node.node_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({}));
+                                    if let Some(obj) = call_args.as_object_mut()
+                                        && !grabbed_inputs.is_empty()
+                                    {
+                                        obj.entry("_grabbed_inputs".to_string()).or_insert_with(
+                                            || serde_json::to_value(&grabbed_inputs).unwrap_or(Value::Null),
+                                        );
+                                    }
+                                    let res = self
+                                        .pipe
+                                        .execute_one(
+                                            &snap,
+                                            ToolCallRequest {
+                                                call_id: format!("tape_{}", node.node_id),
+                                                name: node.op_name.clone(),
+                                                arguments: call_args,
+                                            },
+                                        )
+                                        .await;
+                                    if !res.ok {
+                                        return Err(ArahError::Tape(format!(
+                                            "TapeExecutor node '{}' (op '{}') failed: {}",
+                                            node.node_id,
+                                            node.op_name,
+                                            res.error.unwrap_or_else(|| "unknown error".into())
+                                        )));
+                                    }
+                                    res.output
+                                } else {
+                                    json!({
+                                        "node_id": node.node_id,
+                                        "op_name": node.op_name,
+                                        "inputs": grabbed_inputs,
+                                        "args": self.node_args.get(&node.node_id).cloned().unwrap_or(Value::Null),
+                                    })
+                                };
+
+                                let mut out = BTreeMap::new();
+                                for sid in &node.outputs {
+                                    out.insert(sid.clone(), value.clone());
+                                }
+                                if out.is_empty() {
+                                    out.insert(node.node_id.clone(), value);
+                                }
+                                Ok(out)
+                            }
+                        }
+
+                        let gval = args
+                            .get("graph")
+                            .ok_or_else(|| ArahError::Tape("tape_execute_graph requires 'graph'".into()))?;
+                        let ir: TapeGraphIR = serde_json::from_value(gval.clone())?;
+                        let node_args: BTreeMap<String, Value> = args
+                            .get("node_args")
+                            .and_then(Value::as_object)
+                            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            .unwrap_or_default();
+                        let lean_pair = match (
+                            args.get("lean_source").and_then(Value::as_str),
+                            args.get("theorem_name").and_then(Value::as_str),
+                        ) {
+                            (Some(src), Some(thm)) => Some((src, thm)),
+                            _ => None,
+                        };
+                        let runner = Arc::new(PipelineNodeRunner {
+                            pipe: pipe_exec,
+                            node_args,
+                        });
+                        let report = executor.execute(&ir, runner, lean_pair).await?;
+                        Ok(serde_json::to_value(report)?)
+                    })
+                }),
+            )?;
+        }
+
         // 8. watchdog_status
         {
             let wd_cfg = config.watchdog.clone();
@@ -485,6 +609,147 @@ impl Plugin for CoreBuiltinsPlugin {
                             .unwrap_or_default();
                         let task = dag.create_task(run_id, None, title, agent_id, &deps)?;
                         Ok(serde_json::to_value(task)?)
+                    })
+                }),
+            )?;
+        }
+
+        // 11. subagent_spawn / subagent_list / subagent_collect / subagent_cancel
+        {
+            let subs = Arc::clone(&svc.subagents);
+            let prov_cfg = config.provider.clone();
+            pipe.register_tool(
+                ToolSpec {
+                    name: "subagent_spawn".into(),
+                    description: "Spawn a bounded-depth parallel child subagent with its own isolated session and shared TapeStore.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "role": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "goal": { "type": "string" },
+                            "parent_depth": { "type": "integer" }
+                        },
+                        "required": ["role", "prompt"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let subs = Arc::clone(&subs);
+                    let prov_cfg = prov_cfg.clone();
+                    Box::pin(async move {
+                        let role = args
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("subagent_spawn requires 'role'".into()))?;
+                        let prompt = args
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("subagent_spawn requires 'prompt'".into()))?;
+                        let goal = args
+                            .get("goal")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let depth = args
+                            .get("parent_depth")
+                            .and_then(Value::as_u64)
+                            .and_then(|d| usize::try_from(d).ok())
+                            .unwrap_or(0);
+                        let provider = build_provider(&prov_cfg, None)?;
+                        let sum = subs.spawn(role, prompt, goal, depth, provider).await?;
+                        Ok(serde_json::to_value(sum)?)
+                    })
+                }),
+            )?;
+        }
+        {
+            let subs = Arc::clone(&svc.subagents);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "subagent_list".into(),
+                    description: "List active and finished subagents and drain coalesced inbox notifications.".into(),
+                    parameters: json!({ "type": "object", "properties": { "drain_inbox": { "type": "boolean" } } }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let subs = Arc::clone(&subs);
+                    Box::pin(async move {
+                        let drain = args
+                            .get("drain_inbox")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let list = subs.list().await;
+                        let inbox = if drain {
+                            subs.drain_coalesced_inbox().await
+                        } else {
+                            None
+                        };
+                        Ok(json!({ "subagents": list, "inbox": inbox }))
+                    })
+                }),
+            )?;
+        }
+        {
+            let subs = Arc::clone(&svc.subagents);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "subagent_collect".into(),
+                    description: "Await completion of a spawned subagent and return its summary."
+                        .into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "subagent_id": { "type": "string" } },
+                        "required": ["subagent_id"]
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let subs = Arc::clone(&subs);
+                    Box::pin(async move {
+                        let id =
+                            args.get("subagent_id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    ArahError::Runtime(
+                                        "subagent_collect requires 'subagent_id'".into(),
+                                    )
+                                })?;
+                        let sum = subs.collect(id).await?;
+                        Ok(serde_json::to_value(sum)?)
+                    })
+                }),
+            )?;
+        }
+        {
+            let subs = Arc::clone(&svc.subagents);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "subagent_cancel".into(),
+                    description: "Cancel a running subagent cleanly.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "subagent_id": { "type": "string" } },
+                        "required": ["subagent_id"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let subs = Arc::clone(&subs);
+                    Box::pin(async move {
+                        let id =
+                            args.get("subagent_id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    ArahError::Runtime(
+                                        "subagent_cancel requires 'subagent_id'".into(),
+                                    )
+                                })?;
+                        let sum = subs.cancel(id).await?;
+                        Ok(serde_json::to_value(sum)?)
                     })
                 }),
             )?;

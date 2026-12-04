@@ -10,7 +10,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use arah_config::{ProviderConfig, normalize_profile_name, user_config_path};
-use arah_core::{LlmProvider, MockProvider, OpenAICompatibleProvider};
+use arah_core::{
+    ContextManager, LlmProvider, SessionStore, build_provider, load_saved_credentials_map,
+};
 use arah_remote::RunningDaemon;
 
 use crate::app::ArahAgentApp;
@@ -18,27 +20,7 @@ use crate::app::ArahAgentApp;
 /// Loads saved API keys from `~/.config/arah-agent/credentials.env` (if present) without
 /// overwriting env vars already exported in the caller's shell.
 pub fn load_saved_credentials() -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let Some(path) = credentials_path() else {
-        return out;
-    };
-    let Ok(text) = fs::read_to_string(path) else {
-        return out;
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim().to_string();
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            if !key.is_empty() && !val.is_empty() {
-                out.insert(key, val);
-            }
-        }
-    }
-    out
+    load_saved_credentials_map()
 }
 
 pub fn credentials_path() -> Option<PathBuf> {
@@ -117,12 +99,16 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
     )?;
     writeln!(
         writer,
-        "  4) Gemini     (https://generativelanguage.googleapis.com/v1beta/openai, gemini-2.5-pro)"
+        "  4) Anthropic  (https://api.anthropic.com/v1, claude-sonnet-4-20250514, native caching)"
     )?;
-    writeln!(writer, "  5) Ollama     (http://127.0.0.1:11434/v1, local)")?;
-    writeln!(writer, "  6) Custom OpenAI-compatible endpoint")?;
+    writeln!(
+        writer,
+        "  5) Gemini     (https://generativelanguage.googleapis.com/v1beta/openai, gemini-2.5-pro)"
+    )?;
+    writeln!(writer, "  6) Ollama     (http://127.0.0.1:11434/v1, local)")?;
+    writeln!(writer, "  7) Custom OpenAI-compatible endpoint")?;
 
-    let choice = prompt_line(reader, writer, "Select provider [1-6] (default 1): ")?;
+    let choice = prompt_line(reader, writer, "Select provider [1-7] (default 1): ")?;
     let (prov_name, default_base, default_model, default_env) = match choice.trim() {
         "2" | "openai" => (
             "openai",
@@ -136,19 +122,25 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
             "deepseek/deepseek-chat-v3",
             "OPENROUTER_API_KEY",
         ),
-        "4" | "gemini" => (
+        "4" | "anthropic" | "claude" => (
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-20250514",
+            "ANTHROPIC_API_KEY",
+        ),
+        "5" | "gemini" => (
             "gemini",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-2.5-pro",
             "GEMINI_API_KEY",
         ),
-        "5" | "ollama" => (
+        "6" | "ollama" => (
             "ollama",
             "http://127.0.0.1:11434/v1",
             "qwen2.5-coder:14b",
             "",
         ),
-        "6" | "custom" => ("custom", "", "", "ARAH_AGENT_API_KEY"),
+        "7" | "custom" => ("custom", "", "", "ARAH_AGENT_API_KEY"),
         _ => (
             "deepseek",
             "https://api.deepseek.com/v1",
@@ -269,11 +261,18 @@ fn print_help<W: Write>(writer: &mut W) -> Result<()> {
         writer,
         "\nCommands:\n\
          \x20 /help                         Show this command summary\n\
-         \x20 /login                        Configure LLM provider (DeepSeek / OpenAI / OpenRouter / Ollama / Custom)\n\
+         \x20 /login                        Configure LLM provider (DeepSeek / OpenAI / OpenRouter / Anthropic / Gemini / Ollama / Custom)\n\
+         \x20 /doctor                       Run full health check (config, venvs, Lean 4, SQLite DAG, Watchdog)\n\
          \x20 /inspect                      Show active profile, plugins, chains, guards, and detected venvs\n\
          \x20 /tools                        List all registered tools\n\
          \x20 /tool <name> [json_args]      Run a tool directly (e.g. /tool arah_mcp_list)\n\
          \x20 /vfs <uri>                    Read a VFS URI (file://, tape://, arah://, demotic://)\n\
+         \x20 /sessions                     List workspace sessions (O(1) 256-byte header scan)\n\
+         \x20 /branch <entry_id>            Branch active session non-destructively to an earlier entry\n\
+         \x20 /compact                      Preview Tape-safe non-destructive compaction & live UIDs\n\
+         \x20 /refine <key> <value>         Commit a verified ContinualHarness rule\n\
+         \x20 /rollback <revision_id>       Roll back a ContinualHarness revision atomically\n\
+         \x20 /subagents                    List parallel child subagents & drain coalesced inbox\n\
          \x20 /goal <objective|clear>       Set or clear an active autonomous goal\n\
          \x20 /profile [name]               Show or switch default profile (core | arah | demotic | arah-demotic)\n\
          \x20 /daemon                       Start the E2EE v2 remote daemon & print pairing token\n\
@@ -380,6 +379,108 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         if line == "/inspect" {
             let summary = app.inspect_summary().await;
             writeln!(writer, "{}", serde_json::to_string_pretty(&summary)?)?;
+            continue;
+        }
+        if line == "/doctor" {
+            let report = app.doctor_report().await;
+            writeln!(writer, "{}", serde_json::to_string_pretty(&report)?)?;
+            continue;
+        }
+        if line == "/sessions" {
+            match SessionStore::list_sessions(app.sessions_dir()) {
+                Ok(list) => writeln!(writer, "{}", serde_json::to_string_pretty(&list)?)?,
+                Err(e) => writeln!(writer, "Sessions error: {e}")?,
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/branch") {
+            let entry_id = rest.trim();
+            if entry_id.is_empty() {
+                writeln!(writer, "Usage: /branch <entry_id>")?;
+                continue;
+            }
+            match app.session.write() {
+                Ok(mut s) => match s.branch_from(entry_id) {
+                    Ok(()) => writeln!(writer, "Branched active session head to '{entry_id}'.")?,
+                    Err(e) => writeln!(writer, "Branch error: {e}")?,
+                },
+                Err(_) => writeln!(writer, "Session lock poisoned")?,
+            }
+            continue;
+        }
+        if line == "/compact" {
+            let hist = app
+                .session
+                .read()
+                .ok()
+                .and_then(|s| s.derive_messages(None).ok())
+                .unwrap_or_default();
+            let live_uids = app
+                .services
+                .tape
+                .read()
+                .map(|t| t.live_drop_uids())
+                .unwrap_or_default();
+            let cm = ContextManager::new(
+                "arah-agent compact check",
+                app.config.loop_cfg.context_token_budget,
+                app.config.loop_cfg.compaction_trigger_ratio,
+            );
+            let built = cm.build_context(&hist, None, &live_uids);
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "history_messages": hist.len(),
+                    "assembled_messages": built.messages.len(),
+                    "estimated_tokens": built.estimated_tokens,
+                    "compacted": built.compacted,
+                    "preserved_tape_uids": built.preserved_tape_uids,
+                }))?
+            )?;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/refine") {
+            let trimmed = rest.trim();
+            let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
+                writeln!(writer, "Usage: /refine <key> <value>")?;
+                continue;
+            };
+            match app.services.continual.write() {
+                Ok(mut c) => match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
+                    Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
+                    Err(e) => writeln!(writer, "Refine error: {e}")?,
+                },
+                Err(_) => writeln!(writer, "Continual lock poisoned")?,
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/rollback") {
+            let rev_id = rest.trim();
+            if rev_id.is_empty() {
+                writeln!(writer, "Usage: /rollback <revision_id>")?;
+                continue;
+            }
+            match app.services.continual.write() {
+                Ok(mut c) => match c.rollback(rev_id) {
+                    Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
+                    Err(e) => writeln!(writer, "Rollback error: {e}")?,
+                },
+                Err(_) => writeln!(writer, "Continual lock poisoned")?,
+            }
+            continue;
+        }
+        if line == "/subagents" {
+            let list = app.services.subagents.list().await;
+            let inbox = app.services.subagents.drain_coalesced_inbox().await;
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "subagents": list,
+                    "inbox": inbox,
+                }))?
+            )?;
             continue;
         }
         if line == "/tools" {
@@ -547,18 +648,5 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
 
 /// Builds a live LLM provider, resolving API keys from shell env OR saved `credentials.env`.
 pub fn build_live_provider(cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
-    if cfg.name == "mock" {
-        return Ok(Arc::new(MockProvider::new(vec![])));
-    }
-    let saved = load_saved_credentials();
-    let api_key = if !cfg.api_key_env.trim().is_empty() {
-        std::env::var(&cfg.api_key_env)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| saved.get(&cfg.api_key_env).cloned())
-    } else {
-        None
-    };
-    let p = OpenAICompatibleProvider::new_with_key(cfg.clone(), api_key)?;
-    Ok(Arc::new(p))
+    Ok(build_provider(cfg, None)?)
 }

@@ -99,6 +99,10 @@ impl ToolStepSnapshot {
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|t| t.spec.clone()).collect()
     }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
 }
 
 pub struct ToolExecutionPipeline {

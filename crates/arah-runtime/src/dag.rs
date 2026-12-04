@@ -218,6 +218,11 @@ impl OrchestrationDAG {
             .lock()
             .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
         conn.execute(
+            "INSERT OR IGNORE INTO runs (run_id, goal, created_ms) VALUES (?1, '', ?2)",
+            params![run_id, now_ms()],
+        )
+        .map_err(|e| ArahError::Orchestration(format!("ensure_run failed: {e}")))?;
+        conn.execute(
             "INSERT INTO tasks (task_id, run_id, title, agent_id, depends_on, status, output_summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
             params![tid, run_id, title, agent_id, deps_json, status.as_str()],
         )
@@ -421,6 +426,11 @@ impl OrchestrationDAG {
             .conn
             .lock()
             .map_err(|_| ArahError::Orchestration("sqlite lock poisoned".into()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO runs (run_id, goal, created_ms) VALUES (?1, '', ?2)",
+            params![run_id, now_ms()],
+        )
+        .map_err(|e| ArahError::Orchestration(format!("ensure_run failed: {e}")))?;
         conn.execute(
             "INSERT INTO decision_gates (gate_id, run_id, prompt, winner, decided_by, decided_ms) VALUES (?1, ?2, ?3, NULL, NULL, NULL)",
             params![gate_id, run_id, prompt],
