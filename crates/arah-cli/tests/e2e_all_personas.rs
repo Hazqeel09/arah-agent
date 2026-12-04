@@ -6278,3 +6278,1187 @@ async fn v05_iter3_live_demotic_v015_98_tools_and_synergy_e2e() {
 
     app.shutdown().await.unwrap();
 }
+
+// ============================================================================
+// v0.5.1 Iteration 3 Real Unix PTY & Live Auto-Refine / Security / Web UI E2E
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v051_iter3_real_unix_pty_streaming_slash_shift_enter_user_box_and_ctrl_o_e2e() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Clone)]
+    struct MockSseState {
+        turns: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
+        release_file: PathBuf,
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = tmp.path().join("ws");
+    let home_dir = tmp.path().join("home");
+    let xdg_dir = tmp.path().join("xdg");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&xdg_dir).unwrap();
+    let release_file = tmp.path().join(".v051_release_stream");
+
+    let state = MockSseState {
+        turns: Arc::new(AtomicUsize::new(0)),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        release_file: release_file.clone(),
+    };
+
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(st): State<MockSseState>, Json(body): Json<serde_json::Value>| async move {
+                    let req_idx = st.turns.fetch_add(1, Ordering::SeqCst);
+                    st.requests.lock().unwrap().push(body);
+
+                    if req_idx == 0 {
+                        // Request 1: trigger POSIX 30-line shell_run output (portable Linux + macOS)
+                        let args_json = serde_json::to_string(&json!({
+                            "command": "i=1; while [ $i -le 30 ]; do echo \"LINE_$i\"; i=$((i+1)); done"
+                        }))
+                        .unwrap();
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_v051_probe_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "shell_run",
+                                            "arguments": args_json
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        let sse = format!(
+                            "data: {chunk}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":64,\"completion_tokens\":16}}}}\n\ndata: [DONE]\n\n"
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
+
+                    if req_idx == 1 {
+                        // Request 2: genuinely stream slow incremental SSE chunks over chunked HTTP
+                        // piped into Axum Body::new(reqwest::Body), giving the real PTY test a
+                        // rock-solid active streaming window on both fast Linux and slower macOS CI.
+                        let pipe_listener =
+                            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let pipe_addr = pipe_listener.local_addr().unwrap();
+                        let release_path = st.release_file.clone();
+
+                        tokio::spawn(async move {
+                            let Ok((mut sock, _)) = pipe_listener.accept().await else {
+                                return;
+                            };
+                            let mut req_buf = [0u8; 512];
+                            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if sock.write_all(hdr.as_bytes()).await.is_err() {
+                                return;
+                            }
+
+                            async fn send_chunk(
+                                sock: &mut tokio::net::TcpStream,
+                                payload: &str,
+                            ) -> bool {
+                                let frame = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                                if sock.write_all(frame.as_bytes()).await.is_err() {
+                                    return false;
+                                }
+                                sock.flush().await.is_ok()
+                            }
+
+                            for k in 1..=140usize {
+                                let piece = format!("Streaming chunk {k} ");
+                                let ev = format!(
+                                    "data: {}\n\n",
+                                    json!({"choices": [{"delta": {"content": piece}}]})
+                                );
+                                if !send_chunk(&mut sock, &ev).await {
+                                    return;
+                                }
+                                if k >= 5 && release_path.exists() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(70)).await;
+                            }
+
+                            let tail = concat!(
+                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":45}}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let _ = send_chunk(&mut sock, tail).await;
+                            let _ = sock.write_all(b"0\r\n\r\n").await;
+                            let _ = sock.flush().await;
+                        });
+
+                        let resp = reqwest::Client::new()
+                            .get(format!("http://{pipe_addr}/stream"))
+                            .send()
+                            .await
+                            .unwrap();
+                        let req_body: reqwest::Body = resp.into();
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::new(req_body))
+                            .unwrap();
+                    }
+
+                    // Request 3+: acknowledge multiline mid-stream [STEERING] prompt
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Multiline steer acknowledged.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":12}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let bin = env!("CARGO_BIN_EXE_arah-agent").to_string();
+    let ws_arg = ws_dir.clone();
+    let home_arg = home_dir.clone();
+    let xdg_arg = xdg_dir.clone();
+    let api_base = format!("http://{addr}/v1");
+    let release_arg = release_file.clone();
+
+    let py_script = r##"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+bin_path, ws_path, home_path, xdg_path, api_base, release_path = sys.argv[1:7]
+
+ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+env = os.environ.copy()
+env["HOME"] = home_path
+env["XDG_CONFIG_HOME"] = xdg_path
+env["TERM"] = "xterm-256color"
+env["OPENAI_API_KEY"] = "sk-v051-dummy-key"
+env.pop("NO_COLOR", None)
+for k in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "KIMI_API_KEY", "TMUX", "STY"):
+    env.pop(k, None)
+
+proc = subprocess.Popen(
+    [
+        bin_path,
+        "--profile", "core",
+        "--workspace", ws_path,
+        "--set", "provider.name=openai",
+        "--set", f"provider.api_base={api_base}",
+        "--set", "provider.model=gpt-4o-mini",
+        "--set", "provider.api_key_env=OPENAI_API_KEY",
+    ],
+    stdin=slave, stdout=slave, stderr=slave,
+    env=env, close_fds=True,
+)
+os.close(slave)
+
+def read_until(needle=None, timeout=8.0, raw_needle=None):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    break
+                buf += chunk
+                if raw_needle is not None and raw_needle in buf:
+                    return buf
+                if needle is not None:
+                    plain = strip_ansi(buf.decode("utf-8", "replace"))
+                    if needle in plain:
+                        return buf
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            break
+    return buf
+
+def drain(duration=0.12):
+    return read_until(None, duration)
+
+def wait_exit_draining(timeout=8.0):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if chunk:
+                    buf += chunk
+            except OSError:
+                pass
+        rc = proc.poll()
+        if rc is not None:
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.05)
+                if not r2:
+                    break
+                try:
+                    chunk = os.read(master, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except OSError:
+                    break
+            return rc, buf
+    proc.kill()
+    raise AssertionError(f"process did not exit within {timeout}s; drained={buf[-1200:]!r}")
+
+try:
+    boot = strip_ansi(read_until("arah-agent v", 10.0).decode("utf-8", "replace"))
+    assert "arah-agent v" in boot, f"missing boot banner: {boot!r}"
+    drain(0.25)
+
+    # (a) Boxed / tinted User Message Card + (b) Compressed 30-line tool output + start streaming
+    os.write(master, b"Run 30 line probe")
+    drain(0.08)
+    os.write(master, b"\r")
+
+    turn_raw = read_until("Streaming chunk", 14.0)
+    turn_plain = strip_ansi(turn_raw.decode("utf-8", "replace"))
+    assert "Streaming chunk" in turn_plain, f"streaming never started: {turn_plain[-1500:]!r}"
+    assert "❯ You #1" in turn_plain, f"missing user message card header '❯ You #1': {turn_plain!r}"
+    assert "Run 30 line probe" in turn_plain, f"missing user prompt text: {turn_plain!r}"
+    for line in turn_plain.splitlines():
+        if "You #1" in line or "Run 30 line probe" in line:
+            assert "│" not in line, f"user message card MUST NOT render side-border '│' glyphs: {line!r}"
+
+    # Verify compressed 30-line tool card shows real multiline tail preview (not escaped 1-line JSON)
+    assert "LINE_30" in turn_plain, f"missing tail preview 'LINE_30' in compressed tool card: {turn_plain!r}"
+    assert "earlier lines" in turn_plain, f"missing 'earlier lines' fold notice: {turn_plain!r}"
+    assert "Ctrl+O" in turn_plain, f"missing 'Ctrl+O' inspect hint: {turn_plain!r}"
+    assert "LINE_1\\nLINE_2" not in turn_plain, f"escaped JSON newline leaked into tool card: {turn_plain!r}"
+    for line in turn_plain.splitlines():
+        if "shell_run" in line:
+            assert "1 line" not in line, f"shell_run 30-line output misreported as 1 line: {line!r}"
+
+    # (c) Live '/' popup, incremental filtering, 2x Esc cascade, uppercase '/THEME oled', and Shift+Enter multiline steer DURING ACTIVE STREAMING!
+    os.write(master, b"/")
+    pop_plain = strip_ansi(read_until("Commands", 4.0).decode("utf-8", "replace"))
+    assert "Commands" in pop_plain, f"live '/' popup did not render during streaming: {pop_plain[-1200:]!r}"
+    assert "/login" in pop_plain and "/model" in pop_plain, (
+        f"live '/' popup missing slash choices: {pop_plain[-1200:]!r}"
+    )
+    os.write(master, b"auto")
+    pop_ar = strip_ansi(read_until("/auto-refine", 4.0).decode("utf-8", "replace"))
+    assert "/auto-refine" in pop_ar, f"live '/' popup filter failed for /auto-refine: {pop_ar[-1200:]!r}"
+
+    # First Esc dismisses popup, second Esc clears '/auto' draft without cancelling active stream!
+    os.write(master, b"\x1b")
+    drain(0.08)
+    os.write(master, b"\x1b")
+    drain(0.08)
+
+    # Uppercase /THEME oled executes immediately mid-stream without aborting the turn!
+    os.write(master, b"/THEME oled")
+    drain(0.08)
+    os.write(master, b"\r")
+    theme_plain = strip_ansi(read_until("Theme switched to oled", 5.0).decode("utf-8", "replace"))
+    assert "Theme switched to oled" in theme_plain, f"uppercase /THEME oled failed mid-stream: {theme_plain[-1200:]!r}"
+
+    # Multiline steer via Kitty Shift+Enter (\x1b[13;2u) mid-stream!
+    os.write(master, b"steer line one")
+    drain(0.08)
+    os.write(master, b"\x1b[13;2u")
+    drain(0.08)
+    os.write(master, b"steer line two")
+    drain(0.08)
+    os.write(master, b"\r")
+    steer_plain = strip_ansi(read_until("steer line two", 5.0).decode("utf-8", "replace"))
+    assert "steer line two" in steer_plain, f"multiline steer card did not commit: {steer_plain[-1200:]!r}"
+    drain(0.10)
+
+    # Release Request 2 stream so AgentLoop drains [STEERING] and runs Request 3!
+    with open(release_path, "w") as f:
+        f.write("go")
+
+    # (d) Wait for Request 3 turn completion
+    ack_plain = strip_ansi(read_until("Multiline steer acknowledged.", 14.0).decode("utf-8", "replace"))
+    assert "Multiline steer acknowledged." in ack_plain, f"missing steer ack: {ack_plain[-1500:]!r}"
+    drain(0.25)
+
+    # (e) Ctrl+O Alt-Screen Full-Output Inspector + search '/LINE_15' + clean exit
+    os.write(master, b"\x0f")
+    insp_raw = read_until("LINE_1", 5.0)
+    if b"\x1b[?1049h" not in insp_raw:
+        insp_raw += drain(0.25)
+    insp_plain = strip_ansi(insp_raw.decode("utf-8", "replace"))
+    assert b"\x1b[?1049h" in insp_raw, f"Ctrl+O did not enter alt-screen (\\x1b[?1049h): {insp_raw[-800:]!r}"
+    assert ("LINE_1" in insp_plain or "LINE_30" in insp_plain or "shell_run" in insp_plain), (
+        f"inspector missing full tool output: {insp_plain!r}"
+    )
+
+    # Search inside inspector for LINE_15
+    os.write(master, b"/LINE_15")
+    drain(0.08)
+    os.write(master, b"\r")
+    search_plain = strip_ansi(read_until("match 1/1", 5.0).decode("utf-8", "replace"))
+    assert "match 1/1" in search_plain and "LINE_15" in search_plain, (
+        f"inspector search '/LINE_15' did not match: {search_plain!r}"
+    )
+
+    # Exit alt-screen cleanly
+    os.write(master, b"q")
+    leave_raw = read_until(None, 4.0, raw_needle=b"\x1b[?1049l")
+    assert b"\x1b[?1049l" in leave_raw, f"inspector did not leave alt-screen (\\x1b[?1049l): {leave_raw[-800:]!r}"
+    drain(0.20)
+
+    # (f) Live /auto-refine on + /auto-refine status + uppercase /QUIT
+    os.write(master, b"/auto-refine on")
+    drain(0.08)
+    os.write(master, b"\r")
+    ar_on = strip_ansi(read_until("Auto-refine enabled", 5.0).decode("utf-8", "replace"))
+    assert "Auto-refine enabled" in ar_on, f"/auto-refine on failed: {ar_on!r}"
+    drain(0.12)
+
+    os.write(master, b"/auto-refine status")
+    drain(0.08)
+    os.write(master, b"\r")
+    ar_st = strip_ansi(read_until("Auto-Refine Configuration", 5.0).decode("utf-8", "replace"))
+    ar_st += strip_ansi(drain(0.15).decode("utf-8", "replace"))
+    assert "Auto-Refine Configuration" in ar_st and "Turn verify" in ar_st and "on" in ar_st, (
+        f"/auto-refine status did not confirm enabled: {ar_st!r}"
+    )
+
+    os.write(master, b"/QUIT")
+    drain(0.08)
+    os.write(master, b"\r")
+    rc, _ = wait_exit_draining(8.0)
+    attrs = termios.tcgetattr(master)
+    os.close(master)
+    assert rc == 0, f"expected clean exit 0 after /QUIT, got {rc}"
+    assert (attrs[3] & termios.ICANON) != 0 and (attrs[3] & termios.ECHO) != 0, (
+        "termios ICANON|ECHO not restored after /QUIT!"
+    )
+    print("PTY_V051_OK")
+except Exception:
+    try:
+        with open(release_path, "w") as f:
+            f.write("go")
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        os.close(master)
+    except Exception:
+        pass
+    raise
+"##;
+
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("python3")
+            .args(["-c", py_script, &bin])
+            .arg(&ws_arg)
+            .arg(&home_arg)
+            .arg(&xdg_arg)
+            .arg(&api_base)
+            .arg(&release_arg)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    srv.abort();
+
+    assert!(
+        out.status.success(),
+        "v0.5.1 real Unix PTY E2E failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PTY_V051_OK"),
+        "missing PTY_V051_OK marker: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Inspect recorded mock server requests:
+    // 1. At least 3 turns executed (tool call -> streaming -> multiline steer ack)
+    // 2. '/THEME oled' NEVER leaked into any LLM request!
+    // 3. Multiline steer ("steer line one\nsteer line two") arrived cleanly as a single [STEERING] prompt!
+    let recorded = state.requests.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 3,
+        "expected >= 3 recorded OpenAI requests, got {}",
+        recorded.len()
+    );
+    for (idx, req) in recorded.iter().enumerate() {
+        let serialized = req.to_string();
+        assert!(
+            !serialized.contains("/THEME oled") && !serialized.contains("/theme oled"),
+            "slash command '/THEME oled' leaked to LLM in request #{idx}: {serialized}"
+        );
+    }
+
+    let req2_tool_has_30_lines = recorded[1]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == json!("tool")
+            && m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("LINE_1") && c.contains("LINE_30"))
+    });
+    assert!(
+        req2_tool_has_30_lines,
+        "request #2 missing 30-line shell_run result: {}",
+        recorded[1]["messages"]
+    );
+
+    let has_multiline_steering = recorded[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == json!("user")
+            && m["content"].as_str().is_some_and(|c| {
+                c.contains("[STEERING]") && c.contains("steer line one\nsteer line two")
+            })
+    });
+    assert!(
+        has_multiline_steering,
+        "request #3 missing single multiline [STEERING] prompt 'steer line one\\nsteer line two': {}",
+        recorded[2]["messages"]
+    );
+}
+
+#[tokio::test]
+async fn v051_iter3_auto_refine_guards_remote_security_and_web_ui_e2e() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arah_core::{GuardVerdict, OpenAICompatibleProvider, StreamEvent};
+    use arah_remote::{MCP_APP_HTML, WEB_CONSOLE_CSS, WEB_CONSOLE_HTML, WEB_CONSOLE_JS};
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    // Short /tmp workspace dir so Unix socket path stays well below macOS 104-byte sun_path limit.
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp_root = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let base_dir = tmp_root.join(format!("ag_v51_{}_{short_uid}", std::process::id()));
+    let _cleanup = CleanupDir(base_dir.clone());
+    let ws_dir = base_dir.join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let sock_path = base_dir.join("d.sock");
+
+    // ------------------------------------------------------------------------
+    // Part A: Live ArahDaemon (`start_daemon_with_options` + `AppRpcHandler`)
+    //         RemoteWs & LocalUnix `refine.configure` defense-in-depth!
+    // ------------------------------------------------------------------------
+    let sec_toml = base_dir.join("security.toml");
+    fs::write(
+        &sec_toml,
+        "[security]\nallow_shell_tool = true\nblocked_shell_patterns = [\"rm -rf\"]\n",
+    )
+    .unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(ws_dir.clone()),
+        config_paths: vec![sec_toml],
+        cli_overrides: vec![
+            "remote.port=0".into(),
+            format!("remote.unix_socket={}", sock_path.display()),
+        ],
+        include_user_global: false,
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(&ws_dir, opts).await.unwrap());
+    let daemon = app.start_remote_daemon().await.unwrap();
+
+    let token = daemon.state.issue_pairing_token(Some(60)).await;
+    let mut remote = RemoteClient::connect(&daemon.ws_url(), &token)
+        .await
+        .unwrap();
+
+    // (A1) RemoteWs calling refine.configure with verifier_commands is REJECTED (ArahError::Security)
+    let remote_cmd_err = remote
+        .rpc(
+            "refine.configure",
+            json!({"turn_verification": true, "verifier_commands": ["echo pwn"]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        remote_cmd_err.contains("security / permission violation")
+            && remote_cmd_err.contains("allow_remote_custom_cmd"),
+        "expected Security rejection for RemoteWs verifier_commands, got: {remote_cmd_err}"
+    );
+
+    // (A2) LocalUnix calling refine.configure with blocked pattern ("rm -rf") is REJECTED (ArahError::Security)
+    #[cfg(unix)]
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let req = json!({
+            "id": "unix_sec_1",
+            "method": "refine.configure",
+            "params": {"verifier_commands": ["rm -rf /tmp/x"]}
+        });
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        wr.write_all(line.as_bytes()).await.unwrap();
+        wr.shutdown().await.unwrap();
+
+        let mut resp_line = String::new();
+        let n = BufReader::new(rd).read_line(&mut resp_line).await.unwrap();
+        assert!(n > 0, "empty response from LocalUnix socket");
+        let resp: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(
+            resp["ok"],
+            json!(false),
+            "expected LocalUnix rejection: {resp}"
+        );
+        let err_str = resp["error"].as_str().unwrap_or_default();
+        assert!(
+            err_str.contains("security / permission violation")
+                && err_str.contains("blocked shell pattern"),
+            "expected Security blocked_shell_patterns rejection over LocalUnix, got: {err_str}"
+        );
+    }
+
+    // (A3) RemoteWs calling refine.configure with out-of-range max_passes is REJECTED (ArahError::Config)
+    let bad_passes_err = remote
+        .rpc("refine.configure", json!({"max_passes": 99}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_passes_err.contains("config error") && bad_passes_err.contains("between 1 and 6"),
+        "expected Config error for max_passes=99, got: {bad_passes_err}"
+    );
+
+    // (A4) RemoteWs toggling turn_verification + valid max_passes + empty verifier_commands SUCCEEDS
+    let cfg_ok = remote
+        .rpc(
+            "refine.configure",
+            json!({"turn_verification": true, "max_passes": 2, "verifier_commands": []}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_ok["turn_verification"], json!(true));
+    assert_eq!(cfg_ok["mode"], json!("self_review"));
+    assert_eq!(cfg_ok["max_passes"], json!(2));
+
+    let status = remote.rpc("refine.status", json!({})).await.unwrap();
+    assert_eq!(status["turn_verification"], json!(true));
+    assert_eq!(status["mode"], json!("self_review"));
+    assert_eq!(status["max_passes"], json!(2));
+
+    // ------------------------------------------------------------------------
+    // Part B: Live Mode 1A Verifier Auto-Refine + Failure-to-Pass Distillation
+    //         + `refine.list` & `refine.rollback` over live E2EE RPC!
+    // ------------------------------------------------------------------------
+    let part_b_calls = Arc::new(AtomicUsize::new(0));
+    let part_b_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(calls): State<Arc<AtomicUsize>>, Json(_body): Json<serde_json::Value>| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let sse = if n == 0 {
+                        // Pass 1: responds without creating verified_v051.txt -> verifier fails!
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Initial pass without creating file.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string()
+                    } else if n == 1 {
+                        // Retry pass: calls write_file("verified_v051.txt", "ok")
+                        let args = serde_json::to_string(&json!({
+                            "path": "verified_v051.txt",
+                            "content": "ok"
+                        }))
+                        .unwrap();
+                        let ev = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_write_verified_v051",
+                                        "type": "function",
+                                        "function": {"name": "write_file", "arguments": args}
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        format!(
+                            "data: {ev}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":80,\"completion_tokens\":20}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        // Final verified response after write_file succeeded
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Created verified_v051.txt and passed verification.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":15}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string()
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&part_b_calls));
+
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let b_srv = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, part_b_router).await;
+    });
+
+    app.set_auto_refine_enabled(true);
+    app.set_auto_refine_max_passes(2);
+    app.set_auto_refine_verifiers(vec!["test -f verified_v051.txt".into()]);
+
+    let mut b_prov_cfg = app.config.provider.clone();
+    b_prov_cfg.name = "openai".into();
+    b_prov_cfg.api_base = format!("http://{b_addr}/v1");
+    b_prov_cfg.model = "gpt-4o-mini".into();
+    let b_provider =
+        Arc::new(OpenAICompatibleProvider::new_with_key(b_prov_cfg, Some("sk-b".into())).unwrap());
+
+    type AutoRefineTrace = (String, usize, bool, Option<String>);
+    let streamed_refine: Arc<Mutex<Vec<AutoRefineTrace>>> = Arc::new(Mutex::new(Vec::new()));
+    let sr_clone = Arc::clone(&streamed_refine);
+
+    let b_out = app
+        .run_prompt_streaming(
+            "Create verified_v051.txt with content ok",
+            None,
+            Some(b_provider),
+            Some(Arc::new(move |ev| {
+                if let StreamEvent::AutoRefine {
+                    phase,
+                    pass,
+                    verifier_passed,
+                    revision_id,
+                    ..
+                } = ev
+                {
+                    sr_clone
+                        .lock()
+                        .unwrap()
+                        .push((phase, pass, verifier_passed, revision_id));
+                }
+            })),
+        )
+        .await
+        .unwrap();
+    b_srv.abort();
+
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("verified_v051.txt")).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        b_out.auto_refine_passes, 1,
+        "expected exactly 1 auto-refine retry pass, got {} (events: {:?})",
+        b_out.auto_refine_passes, b_out.auto_refine_events
+    );
+
+    let evs = streamed_refine.lock().unwrap().clone();
+    let phases: Vec<(&str, usize, bool)> = evs
+        .iter()
+        .map(|(p, pass, ok, _)| (p.as_str(), *pass, *ok))
+        .collect();
+    assert!(
+        phases.contains(&("checking", 1, false))
+            && phases.contains(&("retrying", 1, false))
+            && phases.contains(&("checking", 2, false))
+            && phases.contains(&("passed", 2, true)),
+        "unexpected StreamEvent::AutoRefine lifecycle: {evs:?}"
+    );
+    let distilled_rev_id = evs
+        .iter()
+        .find(|(p, _, ok, rid)| p == "distilled" && *ok && rid.is_some())
+        .and_then(|(_, _, _, rid)| rid.clone())
+        .expect("expected failure-to-pass 'distilled' AutoRefine event with revision_id!");
+
+    // Verify `refine.list` returns the new revision with diff, and `refine.rollback` rolls it back!
+    let listed = remote
+        .rpc("refine.list", json!({"limit": 20}))
+        .await
+        .unwrap();
+    let rev_entry = listed["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["revision_id"] == json!(distilled_rev_id))
+        .expect("distilled revision missing from refine.list!");
+    assert_eq!(rev_entry["rolled_back"], json!(false));
+    assert!(
+        rev_entry["diff"]
+            .as_str()
+            .is_some_and(|d| !d.trim().is_empty()),
+        "refine.list revision missing diff: {rev_entry}"
+    );
+
+    let rolled = remote
+        .rpc("refine.rollback", json!({"revision_id": distilled_rev_id}))
+        .await
+        .unwrap();
+    assert_eq!(rolled["ok"], json!(true));
+    assert_eq!(rolled["rolled_back_revision_id"], json!(distilled_rev_id));
+    let rollback_rev_id = rolled["revision_id"]
+        .as_str()
+        .expect("refine.rollback missing new rollback revision_id")
+        .to_string();
+
+    let listed_after = remote
+        .rpc("refine.list", json!({"limit": 20}))
+        .await
+        .unwrap();
+    let rb_entry = listed_after["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["revision_id"] == json!(rollback_rev_id))
+        .expect("rollback revision missing from refine.list!");
+    assert_eq!(
+        rb_entry["rolled_back"],
+        json!(true),
+        "rollback revision not marked rolled_back: {rb_entry}"
+    );
+    assert!(
+        rb_entry["verifier_note"]
+            .as_str()
+            .is_some_and(|n| n.contains(&distilled_rev_id)),
+        "rollback revision verifier_note missing original revision id: {rb_entry}"
+    );
+    assert!(
+        app.services
+            .continual
+            .read()
+            .unwrap()
+            .entries()
+            .get("auto_refine.recovery")
+            .is_none(),
+        "auto_refine.recovery entry still active after refine.rollback!"
+    );
+
+    // ------------------------------------------------------------------------
+    // Part C: Mode 1A MonotonicGuard Blocking + Mode 1B `[AUTO_REFINE_OK]`
+    //         Stripping & Persisted Internal Metadata
+    // ------------------------------------------------------------------------
+    // (C1) Register MonotonicGuard blocking `shell_run` containing "forbidden_verifier"
+    app.services
+        .pipeline
+        .add_monotonic_guard(
+            "v051.block_forbidden_verifier",
+            Arc::new(|req| {
+                let blocked = req.name == "shell_run"
+                    && req
+                        .arguments
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|c| c.contains("forbidden_verifier"));
+                Box::pin(async move {
+                    if blocked {
+                        Ok(GuardVerdict::Block(
+                            "blocked forbidden_verifier command".into(),
+                        ))
+                    } else {
+                        Ok(GuardVerdict::Allow)
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let c1_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Guard check response.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let c1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c1_addr = c1_listener.local_addr().unwrap();
+    let c1_srv = tokio::spawn(async move {
+        let _ = axum::serve(c1_listener, c1_router).await;
+    });
+
+    app.set_auto_refine_enabled(true);
+    app.set_auto_refine_max_passes(2);
+    app.set_auto_refine_verifiers(vec![
+        "echo forbidden_verifier > forbidden_verifier_ran.txt".into(),
+    ]);
+
+    let mut c1_cfg = app.config.provider.clone();
+    c1_cfg.name = "openai".into();
+    c1_cfg.api_base = format!("http://{c1_addr}/v1");
+    c1_cfg.model = "gpt-4o-mini".into();
+    let c1_provider =
+        Arc::new(OpenAICompatibleProvider::new_with_key(c1_cfg, Some("sk-c1".into())).unwrap());
+
+    let c1_out = app
+        .run_prompt("Run guarded turn", None, Some(c1_provider))
+        .await
+        .unwrap();
+    c1_srv.abort();
+
+    assert!(
+        c1_out
+            .auto_refine_events
+            .iter()
+            .any(|e| e.phase == "stopped" && e.summary.contains("blocked by guard")),
+        "expected MonotonicGuard stopped AutoRefineEvent, got: {:?}",
+        c1_out.auto_refine_events
+    );
+    assert!(
+        !ws_dir.join("forbidden_verifier_ran.txt").exists(),
+        "forbidden_verifier command MUST NEVER execute when blocked by MonotonicGuard!"
+    );
+
+    // (C2) Mode 1B (`verifier_commands: []`): Turn produces substantive "Real answer body",
+    //      self-review returns "[AUTO_REFINE_OK]" -> stripped from final_response & SessionStore,
+    //      and internal "[AUTO-REFINE REVIEW ...]" carries metadata["auto_refine"] == true!
+    let _new_sid = app.switch_session(None).unwrap();
+    app.set_auto_refine_enabled(true);
+    app.set_auto_refine_max_passes(1);
+    app.set_auto_refine_verifiers(Vec::new());
+
+    let c2_calls = Arc::new(AtomicUsize::new(0));
+    let c2_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(calls): State<Arc<AtomicUsize>>, Json(_body): Json<serde_json::Value>| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let sse = if n == 0 {
+                        // Execute a quick read-only tool so did_real_work == true for Mode 1B
+                        let ev = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_glob_mode1b",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "glob_find",
+                                            "arguments": "{\"pattern\":\"*\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        format!(
+                            "data: {ev}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":10}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else if n == 1 {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Real answer body\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":8}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string()
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"[AUTO_REFINE_OK]\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":4}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string()
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&c2_calls));
+
+    let c2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c2_addr = c2_listener.local_addr().unwrap();
+    let c2_srv = tokio::spawn(async move {
+        let _ = axum::serve(c2_listener, c2_router).await;
+    });
+
+    let mut c2_cfg = app.config.provider.clone();
+    c2_cfg.name = "openai".into();
+    c2_cfg.api_base = format!("http://{c2_addr}/v1");
+    c2_cfg.model = "gpt-4o-mini".into();
+    let c2_provider =
+        Arc::new(OpenAICompatibleProvider::new_with_key(c2_cfg, Some("sk-c2".into())).unwrap());
+
+    let c2_out = app
+        .run_prompt(
+            "Check workspace and give substantive answer",
+            None,
+            Some(c2_provider),
+        )
+        .await
+        .unwrap();
+    c2_srv.abort();
+
+    assert_eq!(c2_out.final_response, "Real answer body");
+    assert_eq!(c2_out.auto_refine_passes, 1);
+    assert!(
+        c2_out
+            .auto_refine_events
+            .iter()
+            .any(|e| e.phase == "passed" && e.verifier_passed),
+        "expected Mode 1B self-review passed event: {:?}",
+        c2_out.auto_refine_events
+    );
+
+    {
+        let sess = app.session.read().unwrap();
+        let entries = sess.entries();
+        let assistant_entries: Vec<_> = entries.iter().filter(|e| e.role == "assistant").collect();
+        assert!(!assistant_entries.is_empty());
+        for ae in &assistant_entries {
+            assert!(
+                !ae.content.contains("[AUTO_REFINE_OK]"),
+                "sentinel [AUTO_REFINE_OK] leaked into persisted assistant SessionStore entry: {:?}",
+                ae.content
+            );
+        }
+        let review_entry = entries
+            .iter()
+            .find(|e| e.role == "user" && e.content.starts_with("[AUTO-REFINE REVIEW"))
+            .expect("expected persisted internal [AUTO-REFINE REVIEW ...] entry in SessionStore");
+        assert_eq!(
+            review_entry.metadata.get("auto_refine"),
+            Some(&json!(true)),
+            "internal review entry missing metadata['auto_refine'] == true: {:?}",
+            review_entry.metadata
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part D: Web Console & MCP App v0.5.1 Static, Security & Syntax Checks
+    // ------------------------------------------------------------------------
+    for sym in [
+        "formatToolOutputForDisplay",
+        "isCompactionEntry",
+        "syncAllToolDetailsOpen",
+        "auto_refine",
+        "handleAutoRefineCommand",
+        "refine.list",
+        "refine.rollback",
+    ] {
+        assert!(
+            WEB_CONSOLE_JS.contains(sym),
+            "WEB_CONSOLE_JS missing v0.5.1 symbol '{sym}'"
+        );
+    }
+
+    // Strip both // line comments and /* ... */ block comments from WEB_CONSOLE_JS
+    let mut js_no_comments = String::with_capacity(WEB_CONSOLE_JS.len());
+    let js_bytes = WEB_CONSOLE_JS.as_bytes();
+    let mut i = 0usize;
+    let mut in_block_comment = false;
+    while i < js_bytes.len() {
+        if in_block_comment {
+            if i + 1 < js_bytes.len() && js_bytes[i] == b'*' && js_bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < js_bytes.len() && js_bytes[i] == b'/' && js_bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < js_bytes.len() && js_bytes[i] == b'/' && js_bytes[i + 1] == b'/' {
+            // Skip line comments only when outside strings (line-level check handles leading/inline comments safely)
+            let line_start = js_no_comments.rfind('\n').map_or(0, |p| p + 1);
+            let prefix = &js_no_comments[line_start..];
+            let single_q = prefix.matches('\'').count();
+            let double_q = prefix.matches('"').count();
+            let backticks = prefix.matches('`').count();
+            if single_q.is_multiple_of(2)
+                && double_q.is_multiple_of(2)
+                && backticks.is_multiple_of(2)
+            {
+                while i < js_bytes.len() && js_bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = WEB_CONSOLE_JS[i..].chars().next().unwrap();
+        js_no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+    for sink in [
+        ".innerHTML",
+        ".outerHTML",
+        "insertAdjacentHTML",
+        "document.write(",
+        "eval(",
+    ] {
+        assert!(
+            !js_no_comments.contains(sink),
+            "WEB_CONSOLE_JS contains forbidden XSS sink '{sink}' outside comments!"
+        );
+    }
+
+    // Zero em-dashes in UI copy across Web Console & MCP App
+    assert!(
+        !WEB_CONSOLE_HTML.contains('—'),
+        "WEB_CONSOLE_HTML contains em-dash"
+    );
+    assert!(
+        !WEB_CONSOLE_JS.contains('—'),
+        "WEB_CONSOLE_JS contains em-dash"
+    );
+    assert!(
+        !WEB_CONSOLE_CSS.contains('—'),
+        "WEB_CONSOLE_CSS contains em-dash"
+    );
+    assert!(!MCP_APP_HTML.contains('—'), "MCP_APP_HTML contains em-dash");
+
+    // Zero thick side-stripes (`border-left: [2-9]px` or multi-digit px >= 2)
+    for (label, css_src) in [
+        ("WEB_CONSOLE_CSS", WEB_CONSOLE_CSS),
+        ("MCP_APP_HTML", MCP_APP_HTML),
+    ] {
+        for line in css_src.lines() {
+            if let Some(idx) = line.find("border-left:") {
+                let rest = line[idx + "border-left:".len()..].trim_start();
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(px) = digits.parse::<usize>()
+                    && rest[digits.len()..].starts_with("px")
+                {
+                    assert!(
+                        px <= 1,
+                        "{label} contains forbidden thick side-stripe ({px}px): {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(
+        MCP_APP_HTML.contains("version: '0.5.1'"),
+        "MCP_APP_HTML missing version: '0.5.1'"
+    );
+
+    // Run `node --check` on BOTH WEB_CONSOLE_JS and MCP_APP_HTML's <script> block when node is available
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_node {
+        let wc_js = base_dir.join("v051_web_console.js");
+        fs::write(&wc_js, WEB_CONSOLE_JS).unwrap();
+        let chk_wc = Command::new("node")
+            .arg("--check")
+            .arg(&wc_js)
+            .output()
+            .unwrap();
+        assert!(
+            chk_wc.status.success(),
+            "node --check WEB_CONSOLE_JS failed: {}",
+            String::from_utf8_lossy(&chk_wc.stderr)
+        );
+
+        let script_start = MCP_APP_HTML
+            .find("<script>")
+            .expect("MCP_APP_HTML missing <script>")
+            + "<script>".len();
+        let script_end = MCP_APP_HTML[script_start..]
+            .find("</script>")
+            .expect("MCP_APP_HTML missing </script>")
+            + script_start;
+        let mcp_js = base_dir.join("v051_mcp_app.js");
+        fs::write(&mcp_js, &MCP_APP_HTML[script_start..script_end]).unwrap();
+        let chk_mcp = Command::new("node")
+            .arg("--check")
+            .arg(&mcp_js)
+            .output()
+            .unwrap();
+        assert!(
+            chk_mcp.status.success(),
+            "node --check MCP_APP_HTML <script> failed: {}",
+            String::from_utf8_lossy(&chk_mcp.stderr)
+        );
+    }
+
+    remote.close().await;
+    daemon.stop().await;
+    app.shutdown().await.unwrap();
+}

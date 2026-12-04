@@ -523,6 +523,9 @@ fn is_slash_command_input(trimmed: &str) -> bool {
     let Some(after_slash) = trimmed.strip_prefix('/') else {
         return false;
     };
+    if after_slash.is_empty() || after_slash.starts_with(char::is_whitespace) {
+        return false;
+    }
     let first_tok = after_slash.split_whitespace().next().unwrap_or("");
     !first_tok.is_empty() && !is_path_word(first_tok)
 }
@@ -657,7 +660,13 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
         };
 
         let is_displayable = |e: &arah_core::SessionEntry| -> bool {
-            e.kind == "message" || e.kind == "compaction_summary" || e.kind == "compaction"
+            let is_internal = e
+                .metadata
+                .get("internal")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            !is_internal
+                && (e.kind == "message" || e.kind == "compaction_summary" || e.kind == "compaction")
         };
         let is_compaction_entry = |e: &arah_core::SessionEntry| -> bool {
             e.kind == "compaction_summary"
@@ -1549,6 +1558,33 @@ fn push_deferred_stream_event(deferred: &mut Vec<StreamEvent>, ev: StreamEvent) 
                 let mut buf = String::new();
                 append_bounded_delta(&mut buf, &t, MAX_DEFERRED_DELTA_BYTES);
                 deferred.push(StreamEvent::ThinkingDelta(buf));
+            }
+        }
+        StreamEvent::ToolCallDelta { name: None, .. } => {
+            // No-op during TUI replay; drop immediately so large streaming tool args
+            // cannot saturate `MAX_DEFERRED_EVENTS` and starve real Text/ToolEnd events.
+        }
+        StreamEvent::ToolCallDelta {
+            index,
+            name: Some(name),
+            args_delta,
+        } => {
+            if let Some(StreamEvent::ToolCallDelta {
+                index: prev_idx,
+                name: Some(prev_name),
+                ..
+            }) = deferred.last()
+                && *prev_idx == index
+                && prev_name == &name
+            {
+                return;
+            }
+            if deferred.len() < MAX_DEFERRED_EVENTS {
+                deferred.push(StreamEvent::ToolCallDelta {
+                    index,
+                    name: Some(name),
+                    args_delta,
+                });
             }
         }
         other => {

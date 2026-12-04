@@ -900,13 +900,24 @@ impl AgentLoop {
                     total_usage.estimated_cost_usd, self.config.loop_cfg.max_cost_usd
                 );
                 if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
+                    let has_verifier_cmds = self
+                        .config
+                        .loop_cfg
+                        .auto_refine_verifier_commands
+                        .iter()
+                        .any(|s| !s.trim().is_empty());
+                    let stopped_max_passes = if auto_review_requested && !has_verifier_cmds {
+                        1
+                    } else {
+                        self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6)
+                    };
                     emit_auto_refine(
                         self.stream_sink.as_ref(),
                         &mut auto_refine_events,
                         AutoRefineEvent {
                             phase: "stopped".into(),
                             pass: auto_refine_passes.max(1),
-                            max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+                            max_passes: stopped_max_passes,
                             verifier_passed: false,
                             summary: note.clone(),
                             revision_id: None,
@@ -1782,13 +1793,24 @@ impl AgentLoop {
                 let max_passes = self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6);
                 if !within_cost_budget {
                     if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
+                        let has_verifier_cmds = self
+                            .config
+                            .loop_cfg
+                            .auto_refine_verifier_commands
+                            .iter()
+                            .any(|s| !s.trim().is_empty());
+                        let stopped_max_passes = if auto_review_requested && !has_verifier_cmds {
+                            1
+                        } else {
+                            max_passes
+                        };
                         emit_auto_refine(
                             self.stream_sink.as_ref(),
                             &mut auto_refine_events,
                             AutoRefineEvent {
                                 phase: "stopped".into(),
                                 pass: auto_refine_passes.max(1),
-                                max_passes,
+                                max_passes: stopped_max_passes,
                                 verifier_passed: false,
                                 summary: format!(
                                     "Auto-refine stopped: reached max_cost_usd cap (${:.2} / ${:.2})",
@@ -2256,13 +2278,24 @@ impl AgentLoop {
 
         let note = format!("[harness] stopped: reached max_turns limit ({max_turns})");
         if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
+            let has_verifier_cmds = self
+                .config
+                .loop_cfg
+                .auto_refine_verifier_commands
+                .iter()
+                .any(|s| !s.trim().is_empty());
+            let stopped_max_passes = if auto_review_requested && !has_verifier_cmds {
+                1
+            } else {
+                self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6)
+            };
             emit_auto_refine(
                 self.stream_sink.as_ref(),
                 &mut auto_refine_events,
                 AutoRefineEvent {
                     phase: "stopped".into(),
                     pass: auto_refine_passes.max(1),
-                    max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+                    max_passes: stopped_max_passes,
                     verifier_passed: false,
                     summary: format!("Auto-refine stopped: reached max_turns limit ({max_turns})"),
                     revision_id: None,

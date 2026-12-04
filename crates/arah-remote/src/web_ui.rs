@@ -1617,7 +1617,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const hasMention = /[@$#]/.test(target);
     for (let i = start; i < entries.length; i++) {
       const e = entries[i];
-      if ((e.role || 'assistant') !== 'user' || isCompactionEntry(e)) continue;
+      if ((e.role || 'assistant') !== 'user' || isCompactionEntry(e) || isInternalEntry(e)) continue;
       const eid = (e.id !== undefined && e.id !== null && String(e.id)) ? String(e.id) : ('idx_' + i);
       if (consumedIds && consumedIds.has(eid)) continue;
       const norm = normalizeUserContent(e.content);
@@ -1674,16 +1674,31 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       }
       if (typeof obj.stdout === 'string' && obj.stdout) lines.push(obj.stdout.replace(/\n$/, ''));
       if (typeof obj.stderr === 'string' && obj.stderr) lines.push('stderr:\n' + obj.stderr.replace(/\n$/, ''));
+      if (typeof obj.traceback === 'string' && obj.traceback.trim()) {
+        lines.push('traceback:\n' + obj.traceback.replace(/\n$/, ''));
+      }
+      if (obj.timed_out === true) lines.push('timed_out: true');
       if (typeof obj.exit_code === 'number') lines.push(`exit_code: ${obj.exit_code}`);
       if (lines.length) return { text: lines.join('\n'), ok: false };
       return { text: JSON.stringify(obj, null, 2), ok: false };
     }
 
-    if ('stdout' in obj || 'stderr' in obj || 'exit_code' in obj) {
+    if ('stdout' in obj || 'stderr' in obj || 'exit_code' in obj || 'traceback' in obj || 'timed_out' in obj) {
       const parts = [];
       if (typeof obj.exit_code === 'number') parts.push(`exit_code: ${obj.exit_code}`);
+      if (obj.timed_out === true) parts.push('timed_out: true');
       if (typeof obj.stdout === 'string' && obj.stdout) parts.push(obj.stdout.replace(/\n$/, ''));
       if (typeof obj.stderr === 'string' && obj.stderr) parts.push('stderr:\n' + obj.stderr.replace(/\n$/, ''));
+      if (typeof obj.traceback === 'string' && obj.traceback.trim()) {
+        parts.push('traceback:\n' + obj.traceback.replace(/\n$/, ''));
+      }
+      const resVal = obj.result !== undefined && obj.result !== null
+        ? obj.result
+        : (obj.value !== undefined && obj.value !== null ? obj.value : undefined);
+      if (resVal !== undefined) {
+        const resStr = typeof resVal === 'string' ? resVal : JSON.stringify(resVal, null, 2);
+        if (resStr) parts.push(`result: ${resStr}`);
+      }
       if (typeof obj.full_output_path === 'string' && obj.full_output_path) {
         parts.push(`full_output_path: ${obj.full_output_path}`);
       }
@@ -1728,8 +1743,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     return { text: JSON.stringify(obj, null, 2), ok: parsedOk };
   }
 
+  function isInternalEntry(entry) {
+    return Boolean(entry && typeof entry === 'object' && entry.meta && entry.meta.internal === true);
+  }
+
   function isAutoRefineEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
+    if (isInternalEntry(entry)) return false;
     return entry.role === 'auto_refine' ||
       entry.kind === 'auto_refine' ||
       Boolean(entry.meta && entry.meta.auto_refine);
@@ -2181,6 +2201,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       let userMsgNum = 0;
 
       for (const entry of displayEntries) {
+        if (isInternalEntry(entry)) continue;
         const role = entry.role || 'assistant';
         if (isAutoRefineEntry(entry)) {
           const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};

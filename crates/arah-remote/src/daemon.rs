@@ -1684,35 +1684,44 @@ pub async fn dispatch_rpc_with_origin(
             serde_json::to_value(report).map_err(ArahError::from)
         }
         "refine.configure" => {
-            if let Some(cmds) = params.get("verifier_commands").and_then(Value::as_array)
-                && !cmds.is_empty()
+            if let Some(raw_cmds) = params.get("verifier_commands")
+                && !raw_cmds.is_null()
             {
-                let policy = state.security_policy();
-                if !policy.allow_shell_tool {
-                    return Err(ArahError::Security(
-                        "refine.configure verifier_commands rejected: allow_shell_tool=false"
-                            .into(),
-                    ));
-                }
-                if origin == RpcOrigin::RemoteWs && !policy.allow_remote_custom_cmd {
-                    return Err(ArahError::Security(
-                        "refine.configure verifier_commands rejected over remote WebSocket (allow_remote_custom_cmd=false)".into(),
-                    ));
-                }
-                for item in cmds {
-                    let cmd_str = item.as_str().ok_or_else(|| {
-                        ArahError::Remote(
-                            "refine.configure 'verifier_commands' entries must be strings".into(),
-                        )
-                    })?;
-                    let cmd_lower = cmd_str.trim().to_ascii_lowercase();
-                    for pat in &policy.blocked_shell_patterns {
-                        let trimmed = pat.trim();
-                        if !trimmed.is_empty() && cmd_lower.contains(&trimmed.to_ascii_lowercase())
-                        {
-                            return Err(ArahError::Security(format!(
-                                "refine.configure verifier_commands matches blocked shell pattern '{trimmed}'"
-                            )));
+                let cmds = raw_cmds.as_array().ok_or_else(|| {
+                    ArahError::Remote(
+                        "refine.configure 'verifier_commands' must be an array of strings".into(),
+                    )
+                })?;
+                if !cmds.is_empty() {
+                    let policy = state.security_policy();
+                    if !policy.allow_shell_tool {
+                        return Err(ArahError::Security(
+                            "refine.configure verifier_commands rejected: allow_shell_tool=false"
+                                .into(),
+                        ));
+                    }
+                    if origin == RpcOrigin::RemoteWs && !policy.allow_remote_custom_cmd {
+                        return Err(ArahError::Security(
+                            "refine.configure verifier_commands rejected over remote WebSocket (allow_remote_custom_cmd=false)".into(),
+                        ));
+                    }
+                    for item in cmds {
+                        let cmd_str = item.as_str().ok_or_else(|| {
+                            ArahError::Remote(
+                                "refine.configure 'verifier_commands' entries must be strings"
+                                    .into(),
+                            )
+                        })?;
+                        let cmd_lower = cmd_str.trim().to_ascii_lowercase();
+                        for pat in &policy.blocked_shell_patterns {
+                            let trimmed = pat.trim();
+                            if !trimmed.is_empty()
+                                && cmd_lower.contains(&trimmed.to_ascii_lowercase())
+                            {
+                                return Err(ArahError::Security(format!(
+                                    "refine.configure verifier_commands matches blocked shell pattern '{trimmed}'"
+                                )));
+                            }
                         }
                     }
                 }
