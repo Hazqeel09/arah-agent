@@ -210,7 +210,7 @@ fn byos_writes_allowed() -> bool {
 }
 
 /// Quote-aware command splitter that preserves executable paths containing spaces.
-fn split_cli_command(raw: &str) -> Vec<String> {
+pub fn split_cli_command(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -405,24 +405,31 @@ pub fn format_messages_for_cli_turn(messages: &[ChatMessage]) -> String {
     out
 }
 
-/// Helper: spawns a bounded stderr drain task so child processes never deadlock on full pipe buffers.
+/// Helper: spawns a bounded, non-UTF-8-safe stderr drain task so child processes never deadlock
+/// on full pipe buffers or raw binary stderr output.
 fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     if let Some(err_stream) = stderr {
         let b = Arc::clone(&buf);
         tokio::spawn(async move {
             let mut reader = BufReader::new(err_stream);
-            let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line).await {
+            let mut raw = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut raw).await {
                 if n == 0 {
                     break;
                 }
                 if let Ok(mut g) = b.lock()
                     && g.len() < 4096
                 {
-                    g.push_str(&line);
+                    let lossy = String::from_utf8_lossy(&raw);
+                    for ch in lossy.chars() {
+                        if g.len() + ch.len_utf8() > 4096 {
+                            break;
+                        }
+                        g.push(ch);
+                    }
                 }
-                line.clear();
+                raw.clear();
             }
         });
     }
@@ -570,21 +577,35 @@ impl AcpSubscriptionProvider {
         }
         let tc = &msg["params"]["toolCall"];
         let kind = tc["kind"].as_str().unwrap_or_default().to_ascii_lowercase();
+        // Security invariant (P0-2): NEVER auto-approve mutating ACP kinds regardless of title text!
+        if matches!(kind.as_str(), "edit" | "delete" | "execute" | "move") {
+            return false;
+        }
         if matches!(kind.as_str(), "read" | "search" | "think" | "fetch") {
             return true;
         }
-        let title = tc["title"]
+        // Only match exact read-only MCP tool names after stripping canonical MCP server prefixes
+        let raw_name = tc["name"]
             .as_str()
-            .or_else(|| tc["name"].as_str())
+            .or_else(|| tc["title"].as_str())
             .unwrap_or_default()
+            .trim()
             .to_ascii_lowercase();
-        title.contains("arah-agent")
-            || title.starts_with("arah_")
-            || title.starts_with("demotic_")
-            || matches!(
-                title.as_str(),
-                "vfs_read" | "hashline_read" | "tape_verify_graph" | "watchdog_status"
-            )
+        let tool = raw_name
+            .strip_prefix("mcp__arah-agent__")
+            .or_else(|| raw_name.strip_prefix("arah-agent:"))
+            .or_else(|| raw_name.strip_prefix("arah-agent/"))
+            .unwrap_or(&raw_name);
+        matches!(
+            tool,
+            "vfs_read"
+                | "hashline_read"
+                | "tape_verify_graph"
+                | "watchdog_status"
+                | "arah_console"
+                | "arah_director_rank"
+                | "arah_mcp_list"
+        )
     }
 
     fn handle_acp_server_request(msg: &Value) -> Option<Value> {
@@ -714,7 +735,7 @@ impl LlmProvider for AcpSubscriptionProvider {
                 continue;
             };
             // Always service server-to-client requests FIRST so their IDs never collide with client IDs!
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_acp_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -773,7 +794,7 @@ impl LlmProvider for AcpSubscriptionProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_acp_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -828,7 +849,9 @@ impl LlmProvider for AcpSubscriptionProvider {
                         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                             continue;
                         };
-                        if msg.get("method").is_some() && msg.get("id").is_some() {
+                        if msg.get("method").is_some()
+                            && msg.get("id").is_some_and(|v| !v.is_null())
+                        {
                             if let Some(reply) = Self::handle_acp_server_request(&msg) {
                                 let _ = write_ndjson_line(&mut stdin, &reply).await;
                             }
@@ -874,14 +897,17 @@ impl LlmProvider for AcpSubscriptionProvider {
         loop {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
             else {
-                // Cooperative ACP session/cancel before kill
-                let _ = write_ndjson_line(
-                    &mut stdin,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": {"sessionId": sid}
-                    }),
+                // Cooperative ACP session/cancel before kill (bounded 2s write timeout!)
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    write_ndjson_line(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": sid}
+                        }),
+                    ),
                 )
                 .await;
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -897,7 +923,7 @@ impl LlmProvider for AcpSubscriptionProvider {
                 continue;
             };
             // Server-to-client RPC request (e.g. session/request_permission)
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_acp_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -1214,7 +1240,7 @@ impl LlmProvider for CodexAppServerProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_codex_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -1236,14 +1262,15 @@ impl LlmProvider for CodexAppServerProvider {
         )
         .await;
 
-        // 2. thread/start (explicit approvalPolicy so headless sessions never deadlock)
-        let approval_policy = if byos_writes_allowed() {
-            "never"
+        // 2. thread/start (explicit sandbox + approvalPolicy so headless sessions stay read-only unless opted in!)
+        let (sandbox_mode, approval_policy) = if byos_writes_allowed() {
+            ("workspace-write", "never")
         } else {
-            "on-request"
+            ("read-only", "on-request")
         };
         let mut thread_params = json!({
             "cwd": self.workspace.display().to_string(),
+            "sandbox": sandbox_mode,
             "approvalPolicy": approval_policy
         });
         if !self.config.model.trim().is_empty() && self.config.model != "default" {
@@ -1279,7 +1306,7 @@ impl LlmProvider for CodexAppServerProvider {
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_codex_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -1335,14 +1362,17 @@ impl LlmProvider for CodexAppServerProvider {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
             else {
                 if let Some(t) = &turn_id {
-                    let _ = write_ndjson_line(
-                        &mut stdin,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": 4,
-                            "method": "turn/interrupt",
-                            "params": {"threadId": tid, "turnId": t}
-                        }),
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write_ndjson_line(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": 4,
+                                "method": "turn/interrupt",
+                                "params": {"threadId": tid, "turnId": t}
+                            }),
+                        ),
                     )
                     .await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1359,7 +1389,7 @@ impl LlmProvider for CodexAppServerProvider {
                 continue;
             };
             // Service server-to-client approval / user-input requests FIRST (prevents ID collision & deadlock!)
-            if msg.get("method").is_some() && msg.get("id").is_some() {
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
                 if let Some(reply) = Self::handle_codex_server_request(&msg) {
                     let _ = write_ndjson_line(&mut stdin, &reply).await;
                 }
@@ -1401,7 +1431,10 @@ impl LlmProvider for CodexAppServerProvider {
                     "item/started" => {
                         if let Some(sink) = &on_event
                             && let Some(item) = msg["params"].get("item")
-                            && item["type"].as_str() != Some("agentMessage")
+                            && !matches!(
+                                item["type"].as_str(),
+                                Some("agentMessage" | "reasoning" | "userMessage")
+                            )
                         {
                             let name = item["type"].as_str().unwrap_or("tool").to_string();
                             let call_id = item["id"].as_str().unwrap_or("codex_item").to_string();
@@ -1428,7 +1461,11 @@ impl LlmProvider for CodexAppServerProvider {
                                         sink(StreamEvent::TextDelta(t.to_string()));
                                     }
                                 }
-                            } else if let Some(sink) = &on_event {
+                            } else if !matches!(
+                                item["type"].as_str(),
+                                Some("reasoning" | "userMessage")
+                            ) && let Some(sink) = &on_event
+                            {
                                 let name = item["type"].as_str().unwrap_or("tool").to_string();
                                 let call_id =
                                     item["id"].as_str().unwrap_or("codex_item").to_string();
@@ -1644,27 +1681,35 @@ impl LlmProvider for ClaudeCliProvider {
             ))
         })?;
 
-        if let Some(mut child_stdin) = child.stdin.take() {
-            let _ = child_stdin.write_all(prompt_text.as_bytes()).await;
-            let _ = child_stdin.shutdown().await;
-            drop(child_stdin);
-        }
-
+        // Start draining stderr + writing prompt concurrently so >64 KiB prompts NEVER deadlock!
+        let stderr_buf = spawn_stderr_drain(child.stderr.take());
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| ArahError::Runtime("Claude CLI stdout unavailable".into()))?;
-        let stderr_buf = spawn_stderr_drain(child.stderr.take());
+        let stdin_writer = child.stdin.take().map(|mut child_stdin| {
+            let bytes = prompt_text.into_bytes();
+            tokio::spawn(async move {
+                let _ = child_stdin.write_all(&bytes).await;
+                let _ = child_stdin.shutdown().await;
+                drop(child_stdin);
+            })
+        });
+
         let mut reader = BufReader::new(stdout);
         let timeout = safe_timeout(self.config.timeout_s);
         let mut line = String::new();
         let mut text = String::new();
         let mut thinking = String::new();
-        let mut saw_stream_deltas = false;
+        let mut saw_text_deltas = false;
+        let mut saw_thinking_deltas = false;
 
         loop {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
             else {
+                if let Some(w) = stdin_writer {
+                    w.abort();
+                }
                 kill_child_gracefully(&mut child);
                 return Err(ArahError::Runtime(
                     "Claude CLI turn cancelled by user".into(),
@@ -1685,7 +1730,7 @@ impl LlmProvider for ClaudeCliProvider {
                                 if let Some(t) = inner["delta"]["text"].as_str()
                                     && !t.is_empty()
                                 {
-                                    saw_stream_deltas = true;
+                                    saw_text_deltas = true;
                                     text.push_str(t);
                                     if let Some(sink) = &on_event {
                                         sink(StreamEvent::TextDelta(t.to_string()));
@@ -1696,6 +1741,7 @@ impl LlmProvider for ClaudeCliProvider {
                                 if let Some(t) = inner["delta"]["thinking"].as_str()
                                     && !t.is_empty()
                                 {
+                                    saw_thinking_deltas = true;
                                     thinking.push_str(t);
                                     if let Some(sink) = &on_event {
                                         sink(StreamEvent::ThinkingDelta(t.to_string()));
@@ -1707,10 +1753,10 @@ impl LlmProvider for ClaudeCliProvider {
                     }
                 }
                 "assistant" => {
-                    if !saw_stream_deltas && let Some(blocks) = ev["message"]["content"].as_array()
-                    {
+                    if let Some(blocks) = ev["message"]["content"].as_array() {
                         for b in blocks {
-                            if b["type"].as_str() == Some("text")
+                            if !saw_text_deltas
+                                && b["type"].as_str() == Some("text")
                                 && let Some(t) = b["text"].as_str()
                                 && !t.is_empty()
                             {
@@ -1718,7 +1764,8 @@ impl LlmProvider for ClaudeCliProvider {
                                 if let Some(sink) = &on_event {
                                     sink(StreamEvent::TextDelta(t.to_string()));
                                 }
-                            } else if b["type"].as_str() == Some("thinking")
+                            } else if !saw_thinking_deltas
+                                && b["type"].as_str() == Some("thinking")
                                 && let Some(t) = b["thinking"].as_str()
                                 && !t.is_empty()
                             {
@@ -1745,6 +1792,9 @@ impl LlmProvider for ClaudeCliProvider {
                                 })
                             })
                             .unwrap_or_else(|| "Claude CLI error".to_string());
+                        if let Some(w) = stdin_writer {
+                            w.abort();
+                        }
                         kill_child_gracefully(&mut child);
                         return Err(ArahError::Runtime(format!("Claude CLI failed: {msg}")));
                     }
@@ -1761,7 +1811,23 @@ impl LlmProvider for ClaudeCliProvider {
             }
         }
 
-        let status = child.wait().await?;
+        if let Some(w) = stdin_writer {
+            w.abort();
+        }
+        let status = match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                kill_child_gracefully(&mut child);
+                return Err(ArahError::Runtime(format!("Claude CLI wait failed: {e}")));
+            }
+            Err(_) => {
+                kill_child_gracefully(&mut child);
+                let _ = child.wait().await;
+                return Err(ArahError::Runtime(
+                    "Claude CLI hung after closing stdout; terminated cleanly".into(),
+                ));
+            }
+        };
         if !status.success() {
             let err_tail = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             return Err(ArahError::Runtime(format!(

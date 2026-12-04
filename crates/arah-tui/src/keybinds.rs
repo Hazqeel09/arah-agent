@@ -183,4 +183,16 @@ impl KeybindRouter {
             .map(|(seq, act)| (seq.join(">"), act.clone()))
             .collect()
     }
+
+    /// Returns `true` if any active binding (other than bare `ctrl+c`) begins with `token`,
+    /// allowing custom non-leader `[tui.keybinds]` chords to trigger cleanly.
+    pub fn has_binding_starting_with(&self, token: &str) -> bool {
+        let norm = token.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "ctrl+c" {
+            return false;
+        }
+        self.bindings
+            .keys()
+            .any(|seq| seq.first().is_some_and(|first| first == &norm))
+    }
 }

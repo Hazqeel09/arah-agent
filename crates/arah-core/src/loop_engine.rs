@@ -668,6 +668,19 @@ impl AgentLoop {
                 continue;
             }
 
+            // P1-2 Fix: Drain live mid-turn steering BEFORE concluding direct-text / BYOS turns
+            // so user steering notes queued during streaming are NEVER silently dropped!
+            if let Some(ls) = &self.live_steering
+                && let Ok(mut q) = ls.lock()
+            {
+                while let Some(m) = q.pop_front() {
+                    self.steering_queue.push_back(m);
+                }
+            }
+            if !self.steering_queue.is_empty() {
+                continue;
+            }
+
             if let Some(lf) = &self.live_followup
                 && let Ok(mut q) = lf.lock()
             {

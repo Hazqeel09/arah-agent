@@ -27,7 +27,7 @@ use arah_runtime::{ComputeWatchdog, FleetRegistry, MultiVenvKernelPool, Orchestr
 use arah_tape::{
     LeanVerifierBackend, ProofCarryingBundle, TapeGraphIR, TapeStore, verify_tape_graph,
 };
-use arah_tui::{is_currency_amount_query, is_path_word};
+use arah_tui::is_currency_amount_query;
 use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
 /// Shared `(steering_queue, followup_queue)` pair for live mid-turn interactive steering.
@@ -229,14 +229,11 @@ impl ArahAgentApp {
         let cur_provider = self.current_provider();
         let cred_configured = if let Some(kind) = ByosKind::from_provider_name(&cur_provider.name) {
             if !cur_provider.cli_binary.trim().is_empty() {
-                arah_core::find_executable_in_path(
-                    cur_provider
-                        .cli_binary
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default(),
-                )
-                .is_some()
+                let parts = arah_core::split_cli_command(&cur_provider.cli_binary);
+                parts
+                    .first()
+                    .and_then(|bin| arah_core::find_executable_in_path(bin))
+                    .is_some()
             } else {
                 arah_core::probe_byos_cli(kind).installed
             }
@@ -537,9 +534,19 @@ impl ArahAgentApp {
     }
 
     /// Expands `@file`, `$skill`, and `#anchor` mentions cleanly for TUI, REPL, and Web Console.
-    /// Respects path/currency guards (never expands emails, `/usr/bin`, or `$100`).
+    /// Respects path/currency guards (never expands emails, `/usr/bin`, `..`, or `$100`).
     pub async fn expand_prompt_mentions(&self, prompt: &str) -> String {
+        self.expand_prompt_mentions_with_meta(prompt).await.0
+    }
+
+    /// Single canonical mention expander returning `(expanded_prompt, attached_files)` so TUI
+    /// attachment banners and prompt content are ALWAYS 100% in sync!
+    pub async fn expand_prompt_mentions_with_meta(
+        &self,
+        prompt: &str,
+    ) -> (String, Vec<(String, usize)>) {
         let mut attached_sections: Vec<String> = Vec::new();
+        let mut attached_files: Vec<(String, usize)> = Vec::new();
         let mut seen_files: BTreeSet<String> = BTreeSet::new();
         let mut seen_skills: BTreeSet<String> = BTreeSet::new();
         let mut seen_anchors: BTreeSet<String> = BTreeSet::new();
@@ -554,13 +561,16 @@ impl ArahAgentApp {
             if let Some(rel) = tok.strip_prefix('@') {
                 if rel.is_empty()
                     || rel.contains('@')
-                    || is_path_word(tok)
+                    || rel.starts_with('/')
+                    || rel.contains("..")
                     || seen_files.len() >= 4
                     || !seen_files.insert(rel.to_string())
                 {
                     continue;
                 }
                 if let Ok(content) = self.services.vfs.read(&format!("file://{rel}")).await {
+                    let line_count = content.lines().count();
+                    attached_files.push((rel.to_string(), line_count));
                     let snippet: String = content.chars().take(12_000).collect();
                     let truncated = if content.chars().count() > 12_000 {
                         "\n... [truncated]"
@@ -598,29 +608,33 @@ impl ArahAgentApp {
             }
         }
 
-        if attached_sections.is_empty() {
+        let expanded = if attached_sections.is_empty() {
             prompt.to_string()
         } else {
             format!("{prompt}\n\n{}", attached_sections.join("\n\n"))
-        }
+        };
+        (expanded, attached_files)
     }
 
     fn resolve_skill_body(&self, skill: &str) -> Option<String> {
         let builtin = match skill {
-            "arah-paradigm" | "arah" => Some(
+            "arah-director" | "director-rank" => Some(
+                "Invoke the Arah Director ranking flow (`arah_director_rank`) and preserve OS-isolated Author/Verifier execution; score candidates strictly on verified objective receipts rather than heuristics.",
+            ),
+            "arah-training-free" | "arah-paradigm" | "arah" => Some(
                 "Operate strictly under the Arah training-free verification paradigm: prefer OS-isolated Author/Verifier execution, rank candidates with the Arah Director, never fall back to conventional fine-tuning or donor vendoring, and verify structural claims against TapeStore and arah-pce-v1 receipts.",
             ),
-            "demotic-paradigm" | "demotic" => Some(
+            "demotic-preflight" | "demotic-paradigm" | "demotic" => Some(
                 "Operate strictly under Demotic scientific verification discipline: pass preflight unit checks, require multi-draw stability confirmation, and audit every quantitative claim against SHA-256 oracle receipts.",
             ),
-            "director-rank" => Some(
-                "Invoke the Arah Director ranking flow to score candidate models/plans strictly on verified objective receipts rather than heuristics.",
+            "proof-bundle" | "audit-proof" => Some(
+                "Require and audit offline-verifiable `arah-pce-v1` cryptographic proof bundles; distinguish `structural` vs `certified` verification receipts honestly.",
+            ),
+            "continual-refine" => Some(
+                "Capture verified failure learnings and domain invariants into `ContinualHarness` via `continual_refine` only after deterministic verification passes.",
             ),
             "verify-tape" => Some(
                 "Verify TapeGraphIR topology, acyclicity, and drop integrity via `tape_verify_graph` before executing or certifying results.",
-            ),
-            "audit-proof" => Some(
-                "Audit sealed `arah-pce-v1` proof bundles offline and distinguish `structural` vs `certified` verification receipts honestly.",
             ),
             "watchdog-check" => Some(
                 "Inspect live GPU/RAM/CPU telemetry via `watchdog_status` before launching heavy compute or multi-venv experiments.",

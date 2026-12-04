@@ -815,10 +815,11 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 Event::Key(k)
                     if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                 {
-                    // Ghostty chord KeybindRouter check (active leader default: `ctrl+x`)
+                    // Ghostty chord KeybindRouter check (active leader + any custom non-leader `[tui.keybinds]`)
                     if let Some(tok) = key_event_to_chord_token(k.code, k.modifiers)
                         && (pending_chord_prefix.is_some()
-                            || tok == active_leader_key.to_ascii_lowercase())
+                            || tok == active_leader_key.trim().to_ascii_lowercase()
+                            || keybinds.has_binding_starting_with(&tok))
                     {
                         if k.code == KeyCode::Esc {
                             pending_chord_prefix = None;
@@ -2857,11 +2858,10 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
-        // Standard prompt turn with REAL `@file` / `$skill` / `#anchor` expansion + live steering + cancel!
+        // Single canonical `@file` / `$skill` / `#anchor` expansion (banners always match payload 100%!)
         dock.commit_above(&mut stdout, &render_user_message(&theme, line))?;
 
-        let (_, attached_files) = expand_at_file_mentions(&app.workspace, line);
-        let augmented_prompt = app.expand_prompt_mentions(line).await;
+        let (augmented_prompt, attached_files) = app.expand_prompt_mentions_with_meta(line).await;
         for (path, lines_n) in &attached_files {
             dock.commit_above(
                 &mut stdout,
@@ -2946,7 +2946,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             let (w, _) = terminal_size_clamped();
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
-                    StreamEvent::TurnStart { .. } => {
+                    StreamEvent::TurnStart { turn } => {
+                        // Flush any trailing partial text from the previous turn before resetting buffers!
+                        if turn > 1 {
+                            if !live_line_buf.trim().is_empty() {
+                                block_buf.push_str(&std::mem::take(&mut live_line_buf));
+                            }
+                            if !block_buf.trim().is_empty() {
+                                let rem = std::mem::take(&mut block_buf);
+                                dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
+                            }
+                            committed_any_stream_lines = false;
+                        }
                         live_line_buf.clear();
                         block_buf.clear();
                         in_fence = false;

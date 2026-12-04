@@ -565,8 +565,10 @@ kbd {
 }
 .md-quote {
   margin: 6px 0;
-  padding: 4px 10px;
-  border-left: 2px solid var(--accent);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
   color: var(--muted);
 }
 .md-code-wrap {
@@ -1152,7 +1154,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
               this.lastRecvSeq = raw.seq;
               const msg = JSON.parse(TD.decode(new Uint8Array(ptBuf)));
               if (msg.event) {
-                this.handlers.onEvent(msg);
+                // Isolate UI event callbacks so a DOM bug NEVER tears down the E2EE transport!
+                try { this.handlers.onEvent(msg); } catch (_) {}
               } else if (msg.id !== undefined && this.pending.has(String(msg.id))) {
                 const entry = this.pending.get(String(msg.id));
                 this.pending.delete(String(msg.id));
@@ -1167,10 +1170,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         });
 
         ws.addEventListener('close', () => {
-          for (const [, p] of this.pending) p.reject(new Error('Connection closed'));
-          this.pending.clear();
-          if (!handshook) failHandshake(new Error('WebSocket closed during handshake'));
-          else this.handlers.onClose(this.closedByUser);
+          // Wait for any already-received frames queued in recvChain before rejecting pending RPCs!
+          this.recvChain.finally(() => {
+            for (const [, p] of this.pending) p.reject(new Error('Connection closed'));
+            this.pending.clear();
+            if (!handshook) failHandshake(new Error('WebSocket closed during handshake'));
+            else this.handlers.onClose(this.closedByUser);
+          });
         });
 
         ws.addEventListener('error', () => {
@@ -1358,6 +1364,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       { id: 'act:proofs', name: 'Open Proofs Tab', desc: 'Audit arah-pce-v1 bundles & monotonic guards', run: () => selectTab('proofs') },
       { id: 'act:byos', name: 'Open BYOS Subscriptions', desc: 'Antigravity, Codex, Kimi, Claude CLI status', run: () => selectTab('byos') },
       { id: 'act:theme', name: 'Toggle Theme', desc: 'Switch between OKLCH Dark and Light', run: () => toggleTheme() },
+      ...(s.sessions || []).map((sess) => ({
+        id: 'sess:' + sess.session_id,
+        name: 'session ' + (sess.title || sess.session_id),
+        desc: `Switch thread (${String(sess.session_id).slice(0, 12)})`,
+        run: () => switchToSession(sess.session_id),
+      })),
       ...RPCS.map(([m, p, d]) => ({
         id: 'rpc:' + m,
         name: 'rpc ' + m,
@@ -1413,7 +1425,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function renderMarkdownDom(raw) {
     const frag = document.createDocumentFragment();
-    const lines = String(raw || '').split('\n');
+    const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -1528,7 +1540,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         continue;
       }
 
-      // Paragraph
+      // Paragraph (stops cleanly before adjacent headings, fences, lists, quotes, or GFM tables)
       const pLines = [];
       while (
         i < lines.length &&
@@ -1537,7 +1549,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         !/^(#{1,3})\s+/.test(lines[i].trim()) &&
         !/^[-*+]\s+/.test(lines[i].trim()) &&
         !/^\d+\.\s+/.test(lines[i].trim()) &&
-        !lines[i].trim().startsWith('> ')
+        !lines[i].trim().startsWith('> ') &&
+        !(lines[i].trim().includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
       ) {
         pLines.push(lines[i]);
         i++;
@@ -1736,7 +1749,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       const activeModel = (s.provider && s.provider.model) || 'default';
       if (changed(s, prev, ['models', 'provider'])) {
         clearNode(mSel);
-        const list = (s.models && s.models.length) ? s.models : [activeModel];
+        const list = (s.models && s.models.length) ? s.models.slice() : [];
+        if (activeModel && !list.includes(activeModel)) list.unshift(activeModel);
+        if (!list.length) list.push('default');
         for (const m of list) {
           const opt = document.createElement('option');
           opt.value = m;
@@ -2064,7 +2079,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
-  // Persistent streaming leaf (updates textContent / tool list without rebuilding DOM!)
+  // Persistent streaming leaf (updates text/thinking/tool cards in-place without collapsing <details>!)
   function ensureStreamLeaf() {
     if (streamLeafNodes) return streamLeafNodes;
     const leaf = el('stream-leaf');
@@ -2082,7 +2097,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     leaf.appendChild(thinkDet);
     leaf.appendChild(toolsWrap);
     leaf.appendChild(body);
-    streamLeafNodes = { leaf, thinkDet, thinkSum, thinkPre, toolsWrap, body };
+    streamLeafNodes = { leaf, thinkDet, thinkSum, thinkPre, toolsWrap, body, toolNodes: new Map() };
     return streamLeafNodes;
   }
 
@@ -2096,33 +2111,47 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   }
 
-  function renderStreamLeaf() {
+  function upsertStreamToolCard(t) {
+    const nodes = ensureStreamLeaf();
+    nodes.leaf.hidden = false;
+    el('empty-state').hidden = true;
+    let entry = nodes.toolNodes.get(t.call_id);
+    if (!entry) {
+      const det = mk('details', 'tool-details');
+      const sum = document.createElement('summary');
+      const left = mk('span', '', '');
+      const right = mk('span', 'mono', '');
+      sum.appendChild(left);
+      sum.appendChild(right);
+      const pre = mk('pre', 'code-pre', '');
+      pre.hidden = true;
+      det.appendChild(sum);
+      det.appendChild(pre);
+      nodes.toolsWrap.appendChild(det);
+      entry = { det, left, right, pre };
+      nodes.toolNodes.set(t.call_id, entry);
+    }
+    const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
+    entry.left.className = !t.done ? 't-run' : (t.ok ? 't-ok' : 't-err');
+    entry.left.textContent = icon + t.name;
+    entry.right.textContent = t.done ? `${t.elapsed_ms || 0}ms` : 'running';
+    const detailText = [t.args_preview, t.summary, t.output_preview].filter(Boolean).join('\n');
+    entry.pre.hidden = !detailText;
+    entry.pre.textContent = detailText;
+    scrollTimelineIfPinned();
+  }
+
+  function renderStreamTextLeaf() {
     const nodes = ensureStreamLeaf();
     const hasContent = Boolean(activeStreamText || activeThinkingText || activeTools.length);
     nodes.leaf.hidden = !hasContent;
     if (!hasContent) return;
     el('empty-state').hidden = true;
-
     nodes.thinkDet.hidden = !activeThinkingText;
     if (activeThinkingText) {
       nodes.thinkSum.textContent = `Thinking (${activeThinkingText.length} chars)`;
       nodes.thinkPre.textContent = activeThinkingText;
     }
-
-    clearNode(nodes.toolsWrap);
-    for (const t of activeTools) {
-      const det = mk('details', 'tool-details');
-      const sum = document.createElement('summary');
-      const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
-      const cls = !t.done ? 't-run' : (t.ok ? 't-ok' : 't-err');
-      sum.appendChild(mk('span', cls, icon + t.name));
-      sum.appendChild(mk('span', 'mono', t.done ? `${t.elapsed_ms || 0}ms` : 'running'));
-      det.appendChild(sum);
-      const detailText = [t.args_preview, t.summary, t.output_preview].filter(Boolean).join('\n');
-      if (detailText) det.appendChild(mk('pre', 'code-pre', detailText));
-      nodes.toolsWrap.appendChild(det);
-    }
-
     nodes.body.textContent = activeStreamText;
     scrollTimelineIfPinned();
   }
@@ -2131,7 +2160,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     activeStreamText = '';
     activeThinkingText = '';
     activeTools = [];
-    renderStreamLeaf();
+    if (streamLeafNodes) {
+      streamLeafNodes.toolNodes.clear();
+      clearNode(streamLeafNodes.toolsWrap);
+    }
+    renderStreamTextLeaf();
   }
 
   store.subscribe(render);
@@ -2183,12 +2216,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const p = ev.payload || {};
     if (topic === 'turn.delta' && p.text) {
       activeStreamText += String(p.text);
-      renderStreamLeaf();
+      renderStreamTextLeaf();
     } else if (topic === 'turn.thinking' && p.text) {
       activeThinkingText += String(p.text);
-      renderStreamLeaf();
+      renderStreamTextLeaf();
     } else if (topic === 'tool.start') {
-      activeTools.push({
+      const item = {
         call_id: p.call_id || String(activeTools.length),
         name: p.name || 'tool',
         args_preview: p.args_preview || '',
@@ -2197,10 +2230,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         elapsed_ms: 0,
         summary: '',
         output_preview: '',
-      });
-      renderStreamLeaf();
+      };
+      activeTools.push(item);
+      upsertStreamToolCard(item);
     } else if (topic === 'tool.end') {
-      const found = activeTools.find((t) => t.call_id === p.call_id && !t.done);
+      let found = activeTools.find((t) => t.call_id === p.call_id && !t.done);
       if (found) {
         found.done = true;
         found.ok = p.ok !== false;
@@ -2208,7 +2242,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         found.summary = p.summary || '';
         found.output_preview = p.output_preview || '';
       } else {
-        activeTools.push({
+        found = {
           call_id: p.call_id || String(activeTools.length),
           name: p.name || 'tool',
           args_preview: '',
@@ -2217,15 +2251,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           elapsed_ms: p.elapsed_ms || 0,
           summary: p.summary || '',
           output_preview: p.output_preview || '',
-        });
+        };
+        activeTools.push(found);
       }
-      renderStreamLeaf();
+      upsertStreamToolCard(found);
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
     } else if (topic === 'peer.connected' || topic === 'peer.disconnected') {
       pollHealthOnce();
     } else if (topic === 'stream.lagged') {
-      store.update({ noticeBanner: `Event stream skipped ${p.dropped || 0} messages under load. Synced latest state.` });
+      const dropped = p.skipped ?? p.dropped ?? 0;
+      store.update({ noticeBanner: `Event stream skipped ${dropped} messages under load. Synced latest state.` });
       syncAllData();
     } else if (topic === 'provider.updated') {
       syncAllData();
@@ -2613,6 +2649,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
   });
   composerEl.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     const s = store.getSnapshot();
     if (s.slashOpen && s.slashItems.length) {
       if (e.key === 'ArrowDown') { e.preventDefault(); store.update({ slashIdx: (s.slashIdx + 1) % s.slashItems.length }); return; }
@@ -2642,6 +2679,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   el('palette-backdrop').addEventListener('click', (e) => { if (e.target === el('palette-backdrop')) closePalette(); });
   el('palette-input').addEventListener('input', (e) => store.update({ paletteQuery: e.target.value, paletteIdx: 0 }));
   el('palette-input').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     const s = store.getSnapshot();
     const matches = derivePaletteItems(s);
     if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
@@ -2763,25 +2801,46 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         });
       }
       function applyHostVariables(ctx) {
-        const vars = ctx && ctx.styles && ctx.styles.variables;
-        if (!vars || typeof vars !== 'object') return;
+        if (!ctx || typeof ctx !== 'object') return;
         const root = document.documentElement.style;
+        if (ctx.theme === 'light') {
+          root.setProperty('--bg', 'oklch(0.985 0.004 245)');
+          root.setProperty('--surface', 'oklch(0.955 0.006 245)');
+          root.setProperty('--border', 'oklch(0.20 0.015 250 / 0.14)');
+          root.setProperty('--fg', 'oklch(0.18 0.015 250)');
+          root.setProperty('--muted', 'oklch(0.42 0.018 250)');
+          root.setProperty('--accent', 'oklch(0.45 0.17 245)');
+        }
+        const vars = ctx.styles && ctx.styles.variables;
+        if (!vars || typeof vars !== 'object') return;
         for (const [k, v] of Object.entries(vars)) {
-          if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+          if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string' && !/url\s*\(/i.test(v)) {
             root.setProperty(k, v);
           }
         }
+      }
+      function notifySize() {
+        const h = Math.ceil(document.documentElement.scrollHeight || document.body.scrollHeight || 240);
+        const w = Math.ceil(document.documentElement.scrollWidth || document.body.scrollWidth || 320);
+        window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { width: w, height: h } }, '*');
+      }
+      if (typeof ResizeObserver === 'function') {
+        new ResizeObserver(() => notifySize()).observe(document.body);
       }
       window.addEventListener('message', (ev) => {
         if (ev.source !== window.parent) return;
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
-        if (msg.method === 'ui/resource-teardown' && msg.id !== undefined) {
-          window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
-          return;
-        }
-        if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
-          applyHostVariables(msg.params.hostContext || msg.params);
+        // Handle host-originated requests/notifications FIRST so host IDs never collide with pending client IDs!
+        if (msg.method !== undefined) {
+          if (msg.method === 'ui/resource-teardown' && msg.id !== undefined) {
+            window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+          } else if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
+            applyHostVariables(msg.params.hostContext || msg.params);
+          } else if (msg.method === 'ui/notifications/tool-result' && msg.params) {
+            lastResult = JSON.stringify(msg.params, null, 2);
+            document.getElementById('out').textContent = lastResult;
+          }
           return;
         }
         if (msg.id !== undefined && pending.has(msg.id)) {
@@ -2789,11 +2848,6 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
           pending.delete(msg.id);
           if (msg.error) h.reject(new Error(msg.error.message || 'MCP App RPC error'));
           else h.resolve(msg.result);
-          return;
-        }
-        if (msg.method === 'ui/notifications/tool-result' && msg.params) {
-          lastResult = JSON.stringify(msg.params, null, 2);
-          document.getElementById('out').textContent = lastResult;
         }
       });
       postRpc('ui/initialize', {
@@ -2804,6 +2858,7 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         if (res && res.hostContext) applyHostVariables(res.hostContext);
         window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
         document.getElementById('mcp-status').textContent = 'connected';
+        notifySize();
       }).catch(() => {});
 
       document.querySelectorAll('button[data-tool]').forEach((btn) => {
@@ -2823,13 +2878,18 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         });
       });
       document.getElementById('attach-btn').addEventListener('click', async () => {
-        if (!lastResult) return;
+        if (!lastResult) {
+          document.getElementById('mcp-status').textContent = 'run an action first';
+          return;
+        }
         try {
           await postRpc('ui/update-model-context', {
             content: [{ type: 'text', text: 'arah-agent live telemetry:\n' + lastResult.slice(0, 3000) }]
           });
           document.getElementById('mcp-status').textContent = 'attached to context';
-        } catch (_) {}
+        } catch (e) {
+          document.getElementById('mcp-status').textContent = 'attach error: ' + String(e.message || e);
+        }
       });
     })();
   </script>

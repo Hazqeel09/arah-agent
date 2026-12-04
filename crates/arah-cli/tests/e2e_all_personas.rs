@@ -3008,3 +3008,853 @@ print("PTY_OK")
         assert!(String::from_utf8_lossy(&out.stdout).contains("PTY_OK"));
     }
 }
+
+#[tokio::test]
+async fn v04_iter3_live_mcp_stdio_server_and_setup_mcp_conformance() {
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_arah-agent-bare");
+
+    // 1. Live MCP 2025-03-26 JSON-RPC 2.0 stdio server conformance
+    let py_mcp = r#"
+import json, subprocess, sys
+
+bin_path, ws_path = sys.argv[1], sys.argv[2]
+proc = subprocess.Popen(
+    [bin_path, "--workspace", ws_path, "mcp"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    text=True
+)
+
+def send(obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+
+def recv():
+    line = proc.stdout.readline()
+    assert line, f"unexpected EOF from mcp server; stderr={proc.stderr.read()}"
+    return json.loads(line)
+
+# initialize
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}})
+init = recv()
+assert init["id"] == 1
+assert init["result"]["protocolVersion"] == "2025-03-26"
+assert "io.modelcontextprotocol/ui" in init["result"]["capabilities"]["extensions"]
+
+# notification (MUST produce zero output!)
+send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+# ping
+send({"jsonrpc": "2.0", "id": "p1", "method": "ping"})
+pong = recv()
+assert pong["id"] == "p1" and pong["result"] == {}
+
+# tools/list -> verify arah_console Antigravity MCP App metadata
+send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+tlist = recv()["result"]["tools"]
+console_tool = next(t for t in tlist if t["name"] == "arah_console")
+assert console_tool["_meta"]["ui"]["resourceUri"] == "ui://arah-agent/console.html"
+eps = [e["type"] for e in console_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]]
+assert "aux_pane" in eps and "global" in eps
+
+# tools/call valid + unknown tool (-32602) + non-object args (-32602)
+send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "watchdog_status", "arguments": {}}})
+wd = recv()["result"]
+assert wd["isError"] is False
+
+send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}})
+err_unknown = recv()
+assert err_unknown["error"]["code"] == -32602
+
+send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "watchdog_status", "arguments": "not-an-object"}})
+err_args = recv()
+assert err_args["error"]["code"] == -32602
+
+# resources/list, resources/templates/list, resources/read (MCP App HTML & tape://list)
+send({"jsonrpc": "2.0", "id": 6, "method": "resources/list"})
+rlist = recv()["result"]["resources"]
+uris = [r["uri"] for r in rlist]
+assert "ui://arah-agent/console.html" in uris and "tape://list" in uris
+# Bare profile has no 'arah' VFS scheme, so arah://bundles must NOT be advertised
+assert "arah://bundles" not in uris
+
+send({"jsonrpc": "2.0", "id": 7, "method": "resources/templates/list"})
+tplates = recv()["result"]["resourceTemplates"]
+assert any(t["uriTemplate"] == "tape://{uid}" for t in tplates)
+
+send({"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "ui://arah-agent/console.html"}})
+ui_res = recv()["result"]["contents"][0]
+assert ui_res["mimeType"] == "text/html;profile=mcp-app"
+assert "ui/resource-teardown" in ui_res["text"]
+assert "ev.source !== window.parent" in ui_res["text"]
+
+send({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": "tape://list"}})
+tape_res = recv()["result"]["contents"][0]
+assert tape_res["mimeType"] == "application/json"
+
+# prompts/list & prompts/get
+send({"jsonrpc": "2.0", "id": 10, "method": "prompts/get", "params": {"name": "arah-paradigm"}})
+pr = recv()["result"]
+assert "Arah" in pr["messages"][0]["content"]["text"]
+
+# JSON-RPC batch array
+send([{"jsonrpc": "2.0", "id": 11, "method": "ping"}, {"jsonrpc": "2.0", "id": 12, "method": "missing/method"}])
+batch = recv()
+assert isinstance(batch, list) and len(batch) == 2
+assert batch[0]["result"] == {} and batch[1]["error"]["code"] == -32601
+
+proc.stdin.close()
+assert proc.wait(timeout=5) == 0
+print("MCP_STDIO_OK")
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py_mcp, bin])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "MCP stdio test failed!\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("MCP_STDIO_OK"));
+
+    // 2. `setup-mcp` atomic merge preserves existing servers across all 4 harnesses & rejects malformed configs!
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join(".agents")).unwrap();
+    fs::create_dir_all(ws.path().join(".codex")).unwrap();
+    fs::create_dir_all(ws.path().join(".kimi")).unwrap();
+    fs::write(
+        ws.path().join(".agents/mcp_config.json"),
+        r#"{"mcpServers":{"existing":{"command":"foo"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".mcp.json"),
+        r#"{"mcpServers":{"existing":{"command":"bar"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".kimi/mcp.json"),
+        r#"{"mcpServers":{"existing":{"command":"baz"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".codex/config.toml"),
+        "model = \"gpt-5\"\n[mcp_servers.other]\ncommand = \"qux\"\n",
+    )
+    .unwrap();
+
+    for target in ["antigravity", "claude", "codex", "kimi"] {
+        let r = Command::new(bin)
+            .arg("--workspace")
+            .arg(ws.path())
+            .args(["setup-mcp", target])
+            .output()
+            .unwrap();
+        assert!(
+            r.status.success(),
+            "setup-mcp {target} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+    let agy_cfg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ws.path().join(".agents/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(agy_cfg["mcpServers"]["existing"]["command"], json!("foo"));
+    assert!(agy_cfg["mcpServers"]["arah-agent"]["command"].is_string());
+
+    let claude_cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ws.path().join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_cfg["mcpServers"]["existing"]["command"],
+        json!("bar")
+    );
+    assert!(claude_cfg["mcpServers"]["arah-agent"]["command"].is_string());
+
+    let codex_cfg: toml::Value =
+        toml::from_str(&fs::read_to_string(ws.path().join(".codex/config.toml")).unwrap()).unwrap();
+    assert_eq!(codex_cfg["model"].as_str(), Some("gpt-5"));
+    assert_eq!(
+        codex_cfg["mcp_servers"]["other"]["command"].as_str(),
+        Some("qux")
+    );
+    assert!(codex_cfg["mcp_servers"]["arah_agent"]["command"].is_str());
+
+    assert!(
+        ws.path()
+            .join(".agents/skills/arah-agent/SKILL.md")
+            .is_file()
+    );
+
+    // Malformed existing JSON must NOT be silently wiped!
+    let bad_ws = TempDir::new().unwrap();
+    fs::create_dir_all(bad_ws.path().join(".agents")).unwrap();
+    fs::write(
+        bad_ws.path().join(".agents/mcp_config.json"),
+        "{ broken json !!!",
+    )
+    .unwrap();
+    let bad_res = Command::new(bin)
+        .arg("--workspace")
+        .arg(bad_ws.path())
+        .args(["setup-mcp", "antigravity"])
+        .output()
+        .unwrap();
+    assert!(!bad_res.status.success());
+    assert_eq!(
+        fs::read_to_string(bad_ws.path().join(".agents/mcp_config.json")).unwrap(),
+        "{ broken json !!!"
+    );
+}
+
+#[tokio::test]
+async fn v04_iter3_live_byos_acp_codex_claude_mock_subprocesses_and_adversarial_edge_cases() {
+    use arah_config::ProviderConfig;
+    use arah_core::{
+        AcpSubscriptionProvider, ByosKind, ChatMessage, ClaudeCliProvider, CodexAppServerProvider,
+        LlmProvider, StreamEvent,
+    };
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Mock ACP subprocess (Antigravity / Kimi):
+    //    - sends colliding server request id=1 during initialize
+    //    - tests permission refusal on destructive shell_run AND allow_once on read-only arah_director_rank
+    //    - tests set_config_option reply, thinking/tool/text deltas, premature EOF, and cancel!
+    let acp_py = tmp.path().join("mock_acp.py");
+    fs::write(
+        &acp_py,
+        r#"
+import json, sys, time
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        # Colliding server request id=1 MUST be handled as request, not initialize response!
+        send({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}})
+        ping_reply = json.loads(sys.stdin.readline())
+        assert ping_reply["id"] == 1 and "result" in ping_reply
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp_s1"}})
+    elif m == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif m == "session/prompt":
+        if mode == "eof":
+            sys.stderr.write("mock_acp_crash_stderr\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        if mode == "cancel":
+            # Sleep until cancelled
+            time.sleep(10)
+            sys.exit(0)
+        # Destructive write permission whose title mentions "arah-agent" (P0-2 bypass test!) -> MUST reject_once!
+        send({
+            "jsonrpc": "2.0", "id": 99, "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind": "execute", "title": "rm -rf ~/Documents/arah-agent"},
+                "options": [
+                    {"optionId": "opt_always", "kind": "allow_always"},
+                    {"optionId": "opt_once", "kind": "allow_once"},
+                    {"optionId": "opt_reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        rep_bad = json.loads(sys.stdin.readline())
+        assert rep_bad["result"]["outcome"]["optionId"] == "opt_reject", f"expected reject_once, got {rep_bad}"
+        # Read-only arah-agent tool -> MUST allow_once
+        send({
+            "jsonrpc": "2.0", "id": 100, "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind": "read", "title": "mcp__arah-agent__arah_director_rank"},
+                "options": [
+                    {"optionId": "opt_always", "kind": "allow_always"},
+                    {"optionId": "opt_once", "kind": "allow_once"}
+                ]
+            }
+        })
+        rep_ok = json.loads(sys.stdin.readline())
+        assert rep_ok["result"]["outcome"]["optionId"] == "opt_once", f"expected allow_once, got {rep_ok}"
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "plan step"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "vfs_read", "rawInput": {"uri": "tape://list"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "title": "vfs_read", "status": "completed"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "ACP verified!"}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        break
+"#,
+    )
+    .unwrap();
+
+    let make_acp_cfg = |mode: &str| ProviderConfig {
+        name: "sub:antigravity".into(),
+        model: "gemini-3-pro".into(),
+        reasoning_effort: "high".into(),
+        cli_binary: format!("python3 {} {mode}", acp_py.display()),
+        timeout_s: 15.0,
+        ..Default::default()
+    };
+    let evs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let evs_c = Arc::clone(&evs);
+    let sink: arah_core::StreamSink = Arc::new(move |e| match e {
+        StreamEvent::ThinkingDelta(t) => evs_c.lock().unwrap().push(format!("think:{t}")),
+        StreamEvent::ToolStart {
+            name, args_preview, ..
+        } => evs_c
+            .lock()
+            .unwrap()
+            .push(format!("tstart:{name}:{args_preview}")),
+        StreamEvent::ToolEnd { name, ok, .. } => {
+            evs_c.lock().unwrap().push(format!("tend:{name}:{ok}"));
+        }
+        StreamEvent::TextDelta(t) => evs_c.lock().unwrap().push(format!("text:{t}")),
+        _ => {}
+    });
+    let acp = AcpSubscriptionProvider::new(ByosKind::Antigravity, make_acp_cfg("ok"))
+        .with_workspace(tmp.path().to_path_buf())
+        .with_mcp_injection(None);
+    let resp = acp
+        .complete_streaming(
+            &[ChatMessage::simple("user", "verify")],
+            &[],
+            Some(sink),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.content, "ACP verified!");
+    assert_eq!(resp.reasoning_content.as_deref(), Some("plan step"));
+    let log = evs.lock().unwrap().clone();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("tstart:vfs_read:{\"uri\":\"tape://list\"}"))
+    );
+    assert!(log.iter().any(|l| l == "tend:vfs_read:true"));
+
+    // Premature EOF must return Err with stderr!
+    let acp_eof = AcpSubscriptionProvider::new(ByosKind::Antigravity, make_acp_cfg("eof"))
+        .with_workspace(tmp.path().to_path_buf())
+        .with_mcp_injection(None);
+    let eof_err = acp_eof
+        .complete(&[ChatMessage::simple("user", "hi")], &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(eof_err.contains("mock_acp_crash_stderr"), "got: {eof_err}");
+
+    // Cooperative AbortSignal cancels quickly!
+    let (atx, arx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = atx.send(true);
+    });
+    let acp_cancel = AcpSubscriptionProvider::new(ByosKind::Kimi, make_acp_cfg("cancel"))
+        .with_workspace(tmp.path().to_path_buf())
+        .with_mcp_injection(None);
+    let cancel_err = acp_cancel
+        .complete_streaming(&[ChatMessage::simple("user", "hi")], &[], None, Some(arx))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(cancel_err.contains("cancelled"), "got: {cancel_err}");
+
+    // 2. Mock Codex `app-server`: colliding server approval id=3 + `"effort": "xhigh"` + failed status check
+    let codex_py = tmp.path().join("mock_codex.py");
+    fs::write(
+        &codex_py,
+        r#"
+import json, sys
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif m == "thread/start":
+        assert msg["params"]["approvalPolicy"] == "on-request"
+        assert msg["params"]["sandbox"] == "read-only"
+        send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr_42"}}})
+    elif m == "turn/start":
+        assert msg["params"].get("effort") == "xhigh", f"expected xhigh, got {msg['params']}"
+        assert "reasoningEffort" not in msg["params"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "trn_7"}}})
+        # Server-to-client approval request with COLLIDING id=3!
+        send({"jsonrpc": "2.0", "id": 3, "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf /"}})
+        rep = json.loads(sys.stdin.readline())
+        assert rep["id"] == 3 and rep["result"]["decision"] == "decline", f"bad approval reply: {rep}"
+        send({"jsonrpc": "2.0", "method": "item/reasoning/delta", "params": {"delta": "codex thought"}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": "Codex OK!"}})
+        if mode == "fail":
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "trn_7", "status": "failed", "error": "rate_limit"}}})
+        else:
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "trn_7", "status": "completed"}}})
+        break
+"#,
+    )
+    .unwrap();
+
+    let codex_ok = CodexAppServerProvider::new(ProviderConfig {
+        name: "sub:codex".into(),
+        model: "gpt-5.3-codex".into(),
+        reasoning_effort: "max".into(),
+        cli_binary: format!("python3 {} ok", codex_py.display()),
+        timeout_s: 15.0,
+        ..Default::default()
+    })
+    .with_workspace(tmp.path().to_path_buf())
+    .with_mcp_injection(None);
+    let c_resp = codex_ok
+        .complete(&[ChatMessage::simple("user", "check codex")], &[])
+        .await
+        .unwrap();
+    assert_eq!(c_resp.content, "Codex OK!");
+    assert_eq!(c_resp.reasoning_content.as_deref(), Some("codex thought"));
+
+    let codex_fail = CodexAppServerProvider::new(ProviderConfig {
+        name: "sub:codex".into(),
+        reasoning_effort: "max".into(),
+        cli_binary: format!("python3 {} fail", codex_py.display()),
+        timeout_s: 15.0,
+        ..Default::default()
+    })
+    .with_workspace(tmp.path().to_path_buf())
+    .with_mcp_injection(None);
+    assert!(
+        codex_fail
+            .complete(&[ChatMessage::simple("user", "hi")], &[])
+            .await
+            .is_err()
+    );
+
+    // 3. Mock Claude `stream-json`: reads prompt from stdin, checks CLAUDECODE scrubbed, fails on non-zero exit
+    let claude_py = tmp.path().join("mock_claude.py");
+    fs::write(
+        &claude_py,
+        r#"
+import json, os, sys
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+assert "CLAUDECODE" not in os.environ, "CLAUDECODE env must be scrubbed!"
+prompt = sys.stdin.read()
+assert "secret prompt via stdin" in prompt
+print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "c-think"}}}))
+print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Claude OK!"}}}))
+if mode == "nonzero":
+    sys.stderr.write("claude_nonzero_boom\n")
+    sys.exit(2)
+print(json.dumps({"type": "result", "is_error": False, "result": "Claude OK!"}))
+"#,
+    )
+    .unwrap();
+
+    let claude_ok = ClaudeCliProvider::new(ProviderConfig {
+        name: "sub:claude".into(),
+        cli_binary: format!("python3 {} ok", claude_py.display()),
+        timeout_s: 15.0,
+        ..Default::default()
+    })
+    .with_workspace(tmp.path().to_path_buf())
+    .with_mcp_injection(None);
+    let cl_resp = claude_ok
+        .complete(
+            &[ChatMessage::simple(
+                "user",
+                format!("secret prompt via stdin {}", "X".repeat(80_000)),
+            )],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cl_resp.content, "Claude OK!");
+    assert_eq!(cl_resp.reasoning_content.as_deref(), Some("c-think"));
+
+    // 4. Verify live_steering works on direct-text turns (P1-2) AND nested @sub/file + $arah-director expand (P0-1, P1-1)!
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("sub/dir")).unwrap();
+    fs::write(
+        ws.path().join("sub/dir/mod.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
+    let app = ArahAgentApp::boot(
+        ws.path(),
+        LoadOptions {
+            profile: Some("core".into()),
+            workspace: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (expanded, files) = app
+        .expand_prompt_mentions_with_meta(
+            "inspect @sub/dir/mod.rs and @../escape with $arah-director and $100 #guards",
+        )
+        .await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "sub/dir/mod.rs");
+    assert!(expanded.contains("pub fn ok() -> bool { true }"));
+    assert!(expanded.contains("arah_director_rank"));
+    assert!(expanded.contains("Active monotonic guards"));
+    assert!(!expanded.contains("[Active Skill: $100]"));
+
+    // Mid-turn live steering: inject steering note WHILE turn 1 is streaming (inside stream_sink!)
+    let steer_q = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    let follow_q = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    let steer_push = Arc::clone(&steer_q);
+    let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let injected_c = Arc::clone(&injected);
+    let steer_sink: arah_core::StreamSink = Arc::new(move |ev| {
+        if matches!(ev, StreamEvent::TextDelta(_))
+            && !injected_c.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            steer_push
+                .lock()
+                .unwrap()
+                .push_back("switch to rigorous mode".to_string());
+        }
+    });
+    let mock = Arc::new(arah_core::MockProvider::new(vec![
+        arah_core::ModelResponse::text_only("first draft"),
+        arah_core::ModelResponse::text_only("steered final"),
+    ]));
+    let out = app
+        .run_prompt_streaming_full(
+            "start",
+            None,
+            Some(mock),
+            Some(steer_sink),
+            None,
+            Some((steer_q, follow_q)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.turns_executed, 2);
+    assert_eq!(out.final_response, "steered final");
+    app.shutdown().await.unwrap();
+
+    let claude_nz = ClaudeCliProvider::new(ProviderConfig {
+        name: "sub:claude".into(),
+        cli_binary: format!("python3 {} nonzero", claude_py.display()),
+        timeout_s: 15.0,
+        ..Default::default()
+    })
+    .with_workspace(tmp.path().to_path_buf())
+    .with_mcp_injection(None);
+    let nz_err = claude_nz
+        .complete(
+            &[ChatMessage::simple("user", "secret prompt via stdin")],
+            &[],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(nz_err.contains("claude_nonzero_boom"), "got: {nz_err}");
+}
+
+#[tokio::test]
+async fn v04_iter3_live_node_webcrypto_e2ee_js_client_against_rust_daemon() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("hello.rs"), "fn main() {}\n").unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        cli_overrides: vec!["remote.port=0".into()],
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(tmp.path(), opts).await.unwrap());
+    let daemon = app.start_remote_daemon().await.unwrap();
+    let token = daemon.state.issue_pairing_token(Some(60)).await;
+
+    // 1. Verify strict CSP & static asset routes over HTTP
+    let http = reqwest::Client::new();
+    let idx = http.get(daemon.http_url()).send().await.unwrap();
+    assert_eq!(idx.status().as_u16(), 200);
+    let csp = idx
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self'"));
+    let js_resp = http
+        .get(format!("{}/app.js", daemon.http_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status().as_u16(), 200);
+    let js_body = js_resp.text().await.unwrap();
+    assert!(!js_body.contains(".innerHTML"));
+    assert!(!js_body.contains('—'));
+
+    // 2. Verify cross-origin `/ws` upgrade is REJECTED with 403 Forbidden!
+    let evil_ws = http
+        .get(format!("{}/ws", daemon.http_url()))
+        .header("Origin", "https://evil.example")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_ws.status().as_u16(), 403);
+
+    // 3. Run the REAL browser `ArahE2eeClient` JS implementation inside Node.js WebCrypto
+    //    against the LIVE Rust `ArahDaemon`!
+    let node_ok = Command::new("node")
+        .arg("-e")
+        .arg("process.exit(typeof WebSocket === 'function' && !!globalThis.crypto?.subtle ? 0 : 1)")
+        .status()
+        .is_ok_and(|s| s.success());
+    if node_ok {
+        let js_file = tmp.path().join("app.js");
+        fs::write(&js_file, arah_remote::WEB_CONSOLE_JS).unwrap();
+        let runner = tmp.path().join("e2e_client.mjs");
+        fs::write(
+            &runner,
+            r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const [jsPath, wsUrl, token] = process.argv.slice(2);
+globalThis.__ARAH_EXPORT_E2EE_CLIENT__ = true;
+vm.runInThisContext(fs.readFileSync(jsPath, 'utf8'));
+const ArahE2eeClient = globalThis.__ARAH_E2EE_CLIENT_CLASS__;
+if (!ArahE2eeClient) throw new Error('failed to export ArahE2eeClient');
+
+const events = [];
+const client = new ArahE2eeClient(wsUrl, token, {
+  onEvent: (ev) => events.push(ev),
+  onClose: () => {},
+});
+
+const sid = await client.connect();
+if (!sid) throw new Error('empty E2EE session id');
+await client.call('subscribe_events', {});
+
+// 9-way concurrent Promise.all RPC blast (proves serialized sendChain + recvChain!)
+const [doc, sessions, gates, guards, diffRes, bundles, byos, models, files] = await Promise.all([
+  client.call('doctor', {}),
+  client.call('list_sessions', {}),
+  client.call('list_gates', {}),
+  client.call('list_guards', {}),
+  client.call('workspace_diff', {}),
+  client.call('list_proof_bundles', {}),
+  client.call('byos_status', {}),
+  client.call('list_models', {}),
+  client.call('list_files', { limit: 50 }),
+]);
+if (!doc.ok) throw new Error('doctor failed');
+if (!Array.isArray(sessions)) throw new Error('list_sessions not array');
+if (!Array.isArray(gates)) throw new Error('list_gates not array');
+if (!Array.isArray(guards.guards)) throw new Error('list_guards invalid');
+if (typeof diffRes.diff !== 'string') throw new Error('workspace_diff invalid');
+if (!Array.isArray(bundles.bundles)) throw new Error('list_proof_bundles invalid');
+if (!Array.isArray(byos) || byos.length !== 4) throw new Error('byos_status invalid');
+if (!Array.isArray(models.models)) throw new Error('list_models invalid');
+if (!files.files.includes('hello.rs')) throw new Error('list_files missed hello.rs');
+
+// Open + decide gate and verify live push events arrived over E2EE!
+await client.call('open_gate', { gate_id: 'g_node_1', prompt: 'Approve node test?' });
+const dec = await client.call('decide_gate', { gate_id: 'g_node_1', decision: 'approve', decider: 'node_e2e' });
+if (!dec.won || dec.winner !== 'approve') throw new Error('decide_gate failed');
+
+await new Promise((r) => setTimeout(r, 120));
+const topics = events.map((e) => e.event);
+if (!topics.includes('gate.opened') || !topics.includes('gate.decided')) {
+  throw new Error('missing push gate events: ' + JSON.stringify(topics));
+}
+
+// Security: path traversal session_id MUST fail cleanly!
+let traversalBlocked = false;
+try {
+  await client.call('get_session_entries', { session_id: '../../etc/passwd' });
+} catch (_) {
+  traversalBlocked = true;
+}
+if (!traversalBlocked) throw new Error('path traversal session_id was NOT blocked!');
+
+// Security: nonexistent session_id MUST fail read-only without creating files!
+let missingBlocked = false;
+try {
+  await client.call('get_session_entries', { session_id: 'ghost_session_999' });
+} catch (_) {
+  missingBlocked = true;
+}
+if (!missingBlocked) throw new Error('nonexistent session_id should fail read-only!');
+
+client.close();
+console.log('NODE_WEBCRYPTO_E2EE_OK');
+"#,
+        )
+        .unwrap();
+
+        let ws_url = daemon.ws_url();
+        let node_out = tokio::task::spawn_blocking(move || {
+            Command::new("node")
+                .arg(&runner)
+                .arg(&js_file)
+                .arg(&ws_url)
+                .arg(&token)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            node_out.status.success(),
+            "Node WebCrypto E2EE test failed!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&node_out.stdout),
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&node_out.stdout).contains("NODE_WEBCRYPTO_E2EE_OK"));
+        assert!(
+            !tmp.path()
+                .join(".arah-agent/sessions/ghost_session_999.jsonl")
+                .exists()
+        );
+    }
+
+    // Verify clean fenced daemon shutdown completes promptly (< 3s)
+    tokio::time::timeout(std::time::Duration::from_secs(3), daemon.stop())
+        .await
+        .expect("daemon.stop() deadlocked!");
+    app.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn v04_iter3_real_unix_pty_chords_mentions_effort_draft_preserve_and_sigterm() {
+    let tmp = TempDir::new().unwrap();
+    let empty_xdg = tmp.path().join("xdg");
+    fs::create_dir_all(&empty_xdg).unwrap();
+    let bin = env!("CARGO_BIN_EXE_arah-agent-bare");
+
+    let py_script = r##"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+bin_path, ws_path, xdg_path = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+env = os.environ.copy()
+env["XDG_CONFIG_HOME"] = xdg_path
+env["TERM"] = "xterm-256color"
+env["NO_COLOR"] = "1"
+# Scrub exported API keys so unconfigured draft preservation is deterministic
+for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "KIMI_API_KEY"):
+    env.pop(k, None)
+
+proc = subprocess.Popen(
+    [bin_path, "--workspace", ws_path],
+    stdin=slave, stdout=slave, stderr=slave,
+    env=env, close_fds=True
+)
+os.close(slave)
+
+def read_until(needle, timeout=5.0):
+    buf = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.04)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    break
+                buf += chunk
+                if needle and needle.encode() in buf:
+                    return buf.decode("utf-8", "replace")
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            break
+    return buf.decode("utf-8", "replace")
+
+boot = read_until("arah-agent v", 8.0)
+assert "arah-agent v" in boot, f"missing header: {boot!r}"
+time.sleep(0.25)
+
+# 1. `$` opens live Skills popup (`$arah-director`)
+os.write(master, b"$")
+sk = read_until("arah-director", 4.0)
+assert "arah-director" in sk, f"$ skill popup missing: {sk!r}"
+os.write(master, b"\x15") # Ctrl+U clear
+time.sleep(0.1)
+
+# 2. `#` opens live Anchors popup (`tape://list`)
+os.write(master, b"#")
+anc = read_until("tape://list", 4.0)
+assert "tape://list" in anc, f"# anchor popup missing: {anc!r}"
+os.write(master, b"\x15")
+time.sleep(0.1)
+
+# 3. Ctrl+X chord banner + Shift+R triggers `/reload`!
+os.write(master, b"\x18") # Ctrl+X
+ch = read_until("CHORD", 4.0)
+assert "CHORD" in ch, f"Ctrl+X chord banner missing: {ch!r}"
+os.write(master, b"R") # Shift+R -> reload_config!
+rel = read_until("Reloaded config", 4.0)
+assert "Reloaded config" in rel, f"Ctrl+X Shift+R did not reload: {rel!r}"
+
+# 4. Ctrl+O cycles detail view, Shift+Tab cycles reasoning effort
+os.write(master, b"\x0f") # Ctrl+O
+det = read_until("Detail view:", 4.0)
+assert "Detail view:" in det, f"Ctrl+O did not toggle detail view: {det!r}"
+os.write(master, b"\x1b[Z") # Shift+Tab (BackTab)
+eff = read_until("Reasoning effort:", 4.0)
+assert "Reasoning effort:" in eff, f"Shift+Tab did not cycle effort: {eff!r}"
+
+# 5. Draft preservation when submitting unconfigured
+os.write(master, b"keep my draft\r")
+pres = read_until("draft preserved", 4.0)
+assert "draft preserved" in pres, f"draft was not preserved: {pres!r}"
+
+# Clear draft (Ctrl+U) and run /hotkeys then /quit
+os.write(master, b"\x15/hotkeys\r")
+hk = read_until("Ghostty Chord Bindings", 4.0)
+assert "Ghostty Chord Bindings" in hk, f"/hotkeys failed: {hk!r}"
+
+os.write(master, b"/quit\r")
+rc = proc.wait(timeout=5.0)
+_ = read_until(None, 0.25)
+attrs = termios.tcgetattr(master)
+os.close(master)
+assert rc == 0, f"expected rc 0, got {rc}"
+assert (attrs[3] & termios.ICANON) != 0 and (attrs[3] & termios.ECHO) != 0
+print("PTY_V04_OK")
+"##;
+    let out = Command::new("python3")
+        .args(["-c", py_script, bin])
+        .arg(tmp.path())
+        .arg(&empty_xdg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "v0.4 PTY test failed!\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PTY_V04_OK"));
+}

@@ -45,9 +45,19 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
     let jsonrpc_ok = msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let method_opt = msg.get("method").and_then(Value::as_str);
 
-    // JSON-RPC 2.0 notifications have no `id` key and MUST NOT receive a response.
+    // Only silence valid JSON-RPC 2.0 notifications (`jsonrpc == "2.0"` & non-empty `method`, no `id`);
+    // malformed objects with no `id` (e.g. `{"foo":"bar"}`) MUST return `-32600`!
     let req_id = match id_field {
-        None => return None,
+        None => {
+            if jsonrpc_ok && method_opt.is_some_and(|m| !m.is_empty()) {
+                return None;
+            }
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected jsonrpc '2.0' and non-empty 'method'" }
+            }));
+        }
         Some(v) if is_valid_jsonrpc_id(v) => v.clone(),
         Some(_) => {
             return Some(json!({
@@ -146,6 +156,7 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
                 Err((-32602, "tools/call requires non-empty 'name'".into()))
             } else if let Some(av) = args_val
                 && !av.is_object()
+                && !av.is_null()
             {
                 Err((
                     -32602,
@@ -168,7 +179,10 @@ pub async fn handle_mcp_request(app: &ArahAgentApp, msg: &Value) -> Option<Value
             {
                 Err((-32602, format!("unknown tool '{name}'")))
             } else {
-                let args = args_val.cloned().unwrap_or_else(|| json!({}));
+                let args = args_val
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let res = app.call_tool(name, args).await;
                 let text = if res.ok {
                     serde_json::to_string_pretty(&res.output).unwrap_or_else(|_| "ok".into())
@@ -387,6 +401,8 @@ pub async fn run_mcp_stdio_server(app: Arc<ArahAgentApp>) -> Result<()> {
     let mut in_flight: JoinSet<()> = JoinSet::new();
 
     loop {
+        // Reap finished request tasks so long-running MCP stdio sessions never leak JoinSet handles!
+        while in_flight.try_join_next().is_some() {}
         line.clear();
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
@@ -440,11 +456,16 @@ pub struct McpSetupOutcome {
     pub next_step: String,
 }
 
-fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+fn atomic_write_file(path: &Path, content: &str, private_0600: bool) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot write file without parent: {}", path.display()))?;
     fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode()
+    });
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -454,15 +475,32 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
         std::process::id(),
         Uuid::new_v4().simple()
     ));
-    let mut f = File::create(&tmp)?;
-    f.write_all(content.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let write_res = (|| -> Result<()> {
+        let mut f = File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = existing_mode.unwrap_or(if private_0600 { 0o600 } else { 0o644 });
+            let _ = f.set_permissions(fs::Permissions::from_mode(mode & 0o777));
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
-fn merge_json_mcp_server(path: &Path, server_key: &str, entry: Value) -> Result<()> {
+fn merge_json_mcp_server(
+    path: &Path,
+    server_key: &str,
+    entry: Value,
+    private_0600: bool,
+) -> Result<()> {
     let mut root: Value = if path.exists() {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -496,7 +534,7 @@ fn merge_json_mcp_server(path: &Path, server_key: &str, entry: Value) -> Result<
     };
     servers_map.insert(server_key.to_string(), entry);
     let formatted = serde_json::to_string_pretty(&root)? + "\n";
-    atomic_write_file(path, &formatted)
+    atomic_write_file(path, &formatted, private_0600)
 }
 
 fn arah_paradigm_skill_markdown(profile: &str) -> String {
@@ -584,8 +622,9 @@ pub fn install_mcp_bridge(
                     "args": args,
                     "timeoutSeconds": 300
                 }),
+                global,
             )?;
-            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile))?;
+            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile), false)?;
             Ok(McpSetupOutcome {
                 target: "antigravity".into(),
                 config_path: cfg_path,
@@ -596,7 +635,7 @@ pub fn install_mcp_bridge(
         "claude" | "claude-code" => {
             let cfg_path = if global {
                 if let Some(cdir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
-                    cdir.join("claude.json")
+                    cdir.join(".claude.json")
                 } else {
                     let h = home.ok_or_else(|| anyhow::anyhow!("HOME not set for --global"))?;
                     h.join(".claude.json")
@@ -611,8 +650,9 @@ pub fn install_mcp_bridge(
                     "command": exe,
                     "args": args
                 }),
+                global,
             )?;
-            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile))?;
+            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile), false)?;
             Ok(McpSetupOutcome {
                 target: "claude".into(),
                 config_path: cfg_path,
@@ -637,8 +677,9 @@ pub fn install_mcp_bridge(
                     "command": exe,
                     "args": args
                 }),
+                global,
             )?;
-            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile))?;
+            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile), false)?;
             Ok(McpSetupOutcome {
                 target: "kimi".into(),
                 config_path: cfg_path,
@@ -690,8 +731,8 @@ pub fn install_mcp_bridge(
                 toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
             );
             mcp_map.insert("arah_agent".to_string(), toml::Value::Table(srv));
-            atomic_write_file(&cfg_path, &toml::to_string_pretty(&doc)?)?;
-            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile))?;
+            atomic_write_file(&cfg_path, &toml::to_string_pretty(&doc)?, global)?;
+            atomic_write_file(&skill_path, &arah_paradigm_skill_markdown(profile), false)?;
             Ok(McpSetupOutcome {
                 target: "codex".into(),
                 config_path: cfg_path,

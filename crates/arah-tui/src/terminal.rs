@@ -493,15 +493,16 @@ pub fn highlight_composer_row(
         let lead = &tok[..lead_len];
         let trail = &tok[trail_start..];
 
-        if at_line_start && tok.starts_with('/') && !is_path_word(tok) {
+        if at_line_start && tok.starts_with('/') && tok.len() > 1 && !is_path_word(&tok[1..]) {
             out.push_str(&format!(
                 "{}{}{tok}{}{}",
                 theme.accent_sgr, theme.bold_sgr, theme.reset_sgr, theme.surface_bg_sgr
             ));
-        } else if core.starts_with('@')
-            && core.len() > 1
-            && !core[1..].contains('@')
-            && !is_path_word(core)
+        } else if let Some(rel) = core.strip_prefix('@')
+            && !rel.is_empty()
+            && !rel.contains('@')
+            && !rel.starts_with('/')
+            && !rel.contains("..")
         {
             if !lead.is_empty() {
                 out.push_str(&format!("{}{lead}", theme.fg_sgr));

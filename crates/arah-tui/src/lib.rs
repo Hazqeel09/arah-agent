@@ -415,4 +415,168 @@ mod tests {
         assert!(diff.contains("+1") && diff.contains("-1"));
         assert!(diff.contains("    new"));
     }
+
+    fn parse_rgb_sgr(sgr: &str) -> (u8, u8, u8) {
+        let body = sgr
+            .trim_start_matches("\x1b[38;2;")
+            .trim_start_matches("\x1b[48;2;")
+            .trim_end_matches('m');
+        let parts: Vec<u8> = body.split(';').map(|s| s.parse().unwrap()).collect();
+        (parts[0], parts[1], parts[2])
+    }
+
+    #[test]
+    fn iter3_wcag_aa_contrast_all_themes_and_osc52_base64_and_oled_plain() {
+        for name in ["dark", "oled", "light", "solarized-dark"] {
+            let th = ResolvedTheme::resolve(name);
+            let surface = parse_rgb_sgr(&th.surface_bg_sgr);
+            let sel = parse_rgb_sgr(&th.selection_bg_sgr);
+            for (tok_name, sgr) in [
+                ("fg", &th.fg_sgr),
+                ("muted", &th.muted_sgr),
+                ("dim", &th.dim_sgr),
+                ("accent", &th.accent_sgr),
+                ("ok", &th.ok_sgr),
+                ("warn", &th.warn_sgr),
+                ("error", &th.error_sgr),
+                ("ins", &th.ins_sgr),
+                ("del", &th.del_sgr),
+            ] {
+                let fg = parse_rgb_sgr(sgr);
+                let r_surf = wcag_contrast_ratio(fg, surface);
+                let r_sel = wcag_contrast_ratio(fg, sel);
+                assert!(
+                    r_surf >= 4.5,
+                    "theme '{name}' token '{tok_name}' failed WCAG AA on surface: {r_surf:.2}:1"
+                );
+                assert!(
+                    r_sel >= 4.5,
+                    "theme '{name}' token '{tok_name}' failed WCAG AA on selection: {r_sel:.2}:1"
+                );
+            }
+        }
+        assert_eq!(
+            ResolvedTheme::resolve_for_capability("oled", ColorCapability::None).name,
+            "oled"
+        );
+        assert_eq!(
+            osc52_clipboard_text("hello world"),
+            "\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\"
+        );
+        // Oversized multi-byte UTF-8 safely truncates on char boundary within OSC 52 limit
+        let big_utf8 = "量子".repeat(20_000);
+        let osc = osc52_clipboard_text(&big_utf8);
+        assert!(osc.starts_with("\x1b]52;c;") && osc.ends_with("\x1b\\"));
+        assert!(osc.len() < 105_000);
+    }
+
+    #[test]
+    fn iter3_visual_cursor_wrapping_ascii_cjk_paste_undo_stash_and_rust_lifetime_highlight() {
+        // 1. ASCII exact-boundary soft wrap: "abcdef" at width 3 -> ["abc", "def"]
+        let mut comp = ComposerState::new();
+        comp.set_text("abcdef");
+        comp.move_left();
+        comp.move_left();
+        comp.move_left(); // cursor_char == 3 ('d')
+        assert_eq!(comp.cursor_char(), 3);
+        assert_eq!(comp.cursor_visual_position(3), (1, 0));
+        comp.move_up_visual_or_history(3);
+        assert_eq!(comp.cursor_visual_position(3), (0, 0));
+        comp.move_down_visual_or_history(3);
+        assert_eq!(comp.cursor_visual_position(3), (1, 0));
+
+        // 2. CJK double-width soft wrap: "中文a" at width 3 -> ["中", "文a"]
+        let mut cjk = ComposerState::new();
+        cjk.set_text("中文a");
+        assert_eq!(cjk.wrapped_lines(3), vec!["中", "文a"]);
+        cjk.move_left(); // char 2 ('a')
+        cjk.move_left(); // char 1 ('文')
+        assert_eq!(cjk.cursor_char(), 1);
+        assert_eq!(cjk.cursor_visual_position(3), (1, 0));
+        cjk.move_up_visual_or_history(3);
+        assert_eq!(cjk.cursor_char(), 0);
+        assert_eq!(cjk.cursor_visual_position(3), (0, 0));
+        cjk.move_down_visual_or_history(3);
+        assert_eq!(cjk.cursor_char(), 1);
+        assert_eq!(cjk.cursor_visual_position(3), (1, 0));
+
+        // 3. Large paste chips preserved across stash AND undo!
+        let big = (1..=12)
+            .map(|i| format!("payload_line_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut pc = ComposerState::new();
+        pc.handle_paste(&big);
+        assert!(pc.text().contains("[paste #1"));
+        assert_eq!(pc.toggle_stash(), Some(true));
+        assert!(pc.is_empty());
+        assert_eq!(pc.toggle_stash(), Some(false));
+        assert_eq!(pc.submit(), big);
+
+        pc.handle_paste(&big);
+        pc.backspace();
+        assert!(pc.is_empty());
+        assert!(pc.undo());
+        assert_eq!(pc.submit(), big);
+
+        // 4. Composer highlighting respects path/currency guards & outer punctuation
+        let theme = ResolvedTheme::resolve("dark");
+        let slash_row = highlight_composer_row(&theme, "/login openrouter", true);
+        assert!(slash_row.contains(&theme.accent_sgr));
+        let path_row = highlight_composer_row(&theme, "/usr/bin/env $100.50", true);
+        assert!(!path_row.contains(&theme.accent_sgr));
+        assert!(!path_row.contains(&theme.warn_sgr));
+        let usr_row = highlight_composer_row(&theme, "/usr", true);
+        assert!(!usr_row.contains(&theme.accent_sgr));
+        let mention_row = highlight_composer_row(
+            &theme,
+            "check (@src/lib.rs), $arah-paradigm and #tape://list",
+            false,
+        );
+        assert!(mention_row.contains(&theme.ok_sgr));
+        assert!(mention_row.contains(&theme.warn_sgr));
+
+        // 5. Rust lifetimes ('a, 'static) do NOT hijack code highlighting as unclosed strings
+        let rust_md = render_markdown(
+            &theme,
+            "```rust\nfn foo<'a>(s: &'a str) -> char { 'x' }\n```",
+            80,
+        );
+        assert!(rust_md.contains("'a"));
+        assert!(rust_md.contains(&format!("{}'x'", theme.ok_sgr)));
+        assert!(!rust_md.contains(&format!("{}'a>(s", theme.ok_sgr)));
+
+        // 6. Fused popup + scrolled composer top border stays seamlessly joined (`├`..`┤`)
+        let popup_lines = vec![
+            theme.paint(&theme.border_sgr, &format!("╭{}╮", "─".repeat(38))),
+            format!(
+                "{}{}{}",
+                theme.paint(&theme.border_sgr, "│"),
+                " /login".to_string() + &" ".repeat(31),
+                theme.paint(&theme.border_sgr, "│")
+            ),
+        ];
+        let many_lines: Vec<String> = (0..12).map(|i| format!("row {i}")).collect();
+        let frame = build_composer_dock_frame_rich(
+            40,
+            24,
+            &theme,
+            &many_lines,
+            10,
+            2,
+            false,
+            "",
+            None,
+            &popup_lines,
+            &[],
+            &[FooterSegment::new("core", SemanticTone::Muted, 0)],
+            &[],
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|l| l.contains("├") && l.contains("↑") && l.contains("┤"))
+        );
+    }
 }

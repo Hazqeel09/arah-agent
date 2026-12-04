@@ -577,7 +577,11 @@ pub fn provider_is_ready(cfg: &ProviderConfig) -> bool {
     }
     if let Some(kind) = ByosKind::from_provider_name(&cfg.name) {
         if !cfg.cli_binary.trim().is_empty() {
-            return true;
+            let parts = arah_core::split_cli_command(&cfg.cli_binary);
+            return parts
+                .first()
+                .and_then(|bin| arah_core::find_executable_in_path(bin))
+                .is_some();
         }
         return probe_byos_cli(kind).installed;
     }

@@ -206,10 +206,13 @@ impl DaemonState {
         let ttl = ttl_s.unwrap_or(self.config.pairing_token_ttl_s.max(5));
         let mut map = self.tokens.lock().await;
         Self::prune_tokens(&mut map);
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(ttl))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         map.insert(
             tok.clone(),
             TokenRecord {
-                expires_at: Instant::now() + Duration::from_secs(ttl),
+                expires_at,
                 revoked: false,
                 single_use: false,
                 used: false,
@@ -499,31 +502,53 @@ fn check_ws_origin(headers: &HeaderMap, allow_public: bool) -> std::result::Resu
     let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return Err(StatusCode::FORBIDDEN);
     };
-    let origin_host_port = trimmed
+    let Some(rest) = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    // RFC 6454 Origin has NO path, query, fragment, or userinfo!
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let origin_host_port = rest;
     if origin_host_port.eq_ignore_ascii_case(host_val.trim()) {
         return Ok(());
     }
-    fn split_hp(hp: &str) -> (&str, Option<&str>) {
-        if let Some(rest) = hp.strip_prefix('[')
-            && let Some(end) = rest.find(']')
-        {
+    fn split_hp(hp: &str) -> Option<(&str, Option<&str>)> {
+        if let Some(rest) = hp.strip_prefix('[') {
+            let end = rest.find(']')?;
             let h = &rest[..end];
-            let p = rest[end + 1..].strip_prefix(':');
-            return (h, p);
+            let tail = &rest[end + 1..];
+            if tail.is_empty() {
+                return Some((h, None));
+            }
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return Some((h, Some(port)));
         }
         match hp.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (hp, None),
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                Some((h, Some(p)))
+            }
+            Some(_) => None,
+            None => Some((hp, None)),
         }
     }
     let is_loopback_host =
         |h: &str| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
-    let (oh, op) = split_hp(origin_host_port);
-    let (hh, hp) = split_hp(host_val.trim());
+    let (Some((oh, op)), Some((hh, hp))) = (split_hp(origin_host_port), split_hp(host_val.trim()))
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
     if is_loopback_host(oh) && is_loopback_host(hh) && op == hp {
         return Ok(());
     }

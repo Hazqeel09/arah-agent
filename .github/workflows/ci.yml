@@ -56,6 +56,10 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_completion
           cargo test --package arah-cli --test e2e_all_personas uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_abort_and_live_rpcs
           cargo test --package arah-cli --test e2e_all_personas uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_security
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_mcp_stdio_server_and_setup_mcp_conformance
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_byos_acp_codex_claude_mock_subprocesses_and_adversarial_edge_cases
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_node_webcrypto_e2ee_js_client_against_rust_daemon
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_real_unix_pty_chords_mentions_effort_draft_preserve_and_sigterm
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -98,5 +102,9 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_completion
           cargo test --package arah-cli --test e2e_all_personas uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_abort_and_live_rpcs
           cargo test --package arah-cli --test e2e_all_personas uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_security
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_mcp_stdio_server_and_setup_mcp_conformance
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_byos_acp_codex_claude_mock_subprocesses_and_adversarial_edge_cases
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_live_node_webcrypto_e2ee_js_client_against_rust_daemon
+          cargo test --package arah-cli --test e2e_all_personas v04_iter3_real_unix_pty_chords_mentions_effort_draft_preserve_and_sigterm
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh
