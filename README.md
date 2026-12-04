@@ -60,10 +60,11 @@ curl -fsSL https://raw.githubusercontent.com/Hazqeel09/arah-agent/main/scripts/i
 
 ## Why arah-agent
 
-- **Native Rust core, multi-venv Python workers:** fast startup, safe concurrency, and persistent isolated Python workers across separate virtual environments (`core`, `arah`, `demotic`, or custom toolchains).
-- **OS-isolated Author / Verifier separation:** sealed Arah claims, holdouts, and `ReportGuard` objects live in a separate OS process with recursive leak blocking before data crosses back to the author.
-- **Verification by construction:** append-only monotonic security guards, stale-anchor-proof Hashline edits, linear-time mid-stream TTSR rules, taped dataflow verification, and Lean 4 `#print axioms` auditing.
-- **Built for real remote compute:** private-by-default X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon, zero-build Web/Mobile console, host/GPU stall watchdog, MooseFS-safe RunPod sync, and SQLite WAL fleet orchestration.
+- **Native Rust core, multi-venv Python workers:** fast startup, `#![forbid(unsafe_code)]`, secret-scrubbed isolated workers across separate virtual environments (`core`, `arah`, `demotic`, or custom toolchains), plus crash-recoverable JSONL sessions & SHA-256-verified spill blobs.
+- **Native streaming providers & context discipline:** first-class Anthropic (`/v1/messages`, 3-breakpoint prompt caching, signed `thinking` replay) and OpenAI/DeepSeek/OpenRouter/Gemini/Ollama SSE streaming (`reasoning_content` replay, 429 `Retry-After` backoff, 413 auto-compaction retry, pre-compaction observation masking, and mid-stream TTSR abort).
+- **OS-isolated Author / Verifier separation:** sealed Arah claims, holdouts, and `ReportGuard` objects live in a separate OS process with recursive leak blocking across return values, stdout, stderr, and tracebacks before data crosses back to the author.
+- **Verification by construction & Proof-Carrying Execution (`arah-pce-v1`):** append-only monotonic security guards (`require_director`, `ban_donor_vendoring`, `strict_training_free`, `preflight_gate`), stale-anchor-proof Hashline edits, wave-parallel taped dataflow execution, Lean 4 anti-spoofed `#print axioms` auditing, and offline-verifiable hash-chained proof bundles.
+- **Built for real remote compute:** private-by-default X25519 + HKDF-SHA256 + AES-256-GCM E2EE v2 daemon with bounded event-ring cursor replay, peer presence, TTL-safe decision gates, zero-build Web/Mobile console, host/GPU stall watchdog, MooseFS-safe RunPod sync, and SQLite WAL fleet orchestration.
 - **Zero-lock-in plugin ecosystem:** every domain integration is a composable plugin; third-party plugins run over a language-agnostic JSON-RPC protocol in Python, TypeScript, or Rust.
 
 ## Profiles
@@ -72,10 +73,10 @@ Install ships five native entrypoints — pick the exact scope you want:
 
 | Command | Profile | Included Capabilities |
 | :--- | :--- | :--- |
-| `arah-agent-bare` | `core` | Standalone harness: Hashline edits, Internal VFS, persistent Python REPL, TapeStore, Watchdog, Continual `/refine`, SQLite fleet DAG, E2EE v2 daemon. |
-| `arah-agent-arah` | `arah` | Adds OS-isolated Author/Verifier sandbox, 24-tool `ArahMCPServer` bridge, live `ProcedureLibrary` Director, sealed `ReportGuard`, donor symlink & anti-vendoring auditors. |
-| `arah-agent-demotic` | `demotic` | Adds persistent Demotic venv worker, 85-tool `AgentToolbox`, 10 deterministic SHA-256 oracles, preflight GPU gate, unit-discipline TTSR, anti-duplication audit. |
-| `arah-agent-science` | `arah-demotic` | Runs Arah and Demotic simultaneously across separate venvs with cross-venv taped oracle-to-`ReportGuard` sealing. |
+| `arah-agent-bare` | `core` | Standalone harness: native workspace tools (`hashline_edit`, `write_file`, `batch_read`, `grep_search`, `glob_find`), Internal VFS, persistent Python REPL, bounded subagents, TapeExecutor, Watchdog, Continual `/refine`, SQLite fleet DAG, E2EE v2 daemon. |
+| `arah-agent-arah` | `arah` | Adds OS-isolated Author/Verifier sandbox, 24-tool `ArahMCPServer` bridge, live `ProcedureLibrary` Director, sealed `ReportGuard`, protocol certifier, anytime-valid `EProcess`, `UCB1EditPrior`, e-process regression bisection, and monotonic Arah guards. |
+| `arah-agent-demotic` | `demotic` | Adds persistent Demotic venv worker, 85-tool `AgentToolbox`, 10 deterministic SHA-256 oracles, 38 live formal theorem certifiers, fragility/predictor discovery, VoI/USD planner, preflight GPU gate, and unit-discipline TTSR. |
+| `arah-agent-science` | `arah-demotic` | Runs Arah and Demotic simultaneously across separate venvs with cross-venv Proof-Carrying Scientific Execution (`arah-pce-v1`) linking Demotic oracles & theorems, Arah protocol/e-process/`ReportGuard`, and Lean 4 formal proofs into offline-auditable bundles. |
 | `arah-agent` | configurable | Auto-uses workspace config or `--profile <core\|arah\|demotic\|arah-demotic>`. |
 
 ## Getting Started
@@ -88,18 +89,25 @@ arah-agent
 ```
 
 Inside the interactive prompt:
-- Run `/login` once to connect DeepSeek, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible endpoint (API keys are saved in `~/.config/arah-agent/credentials.env` with `0600` permissions).
-- Type natural-language tasks, or run slash commands directly: `/inspect`, `/tools`, `/tool <name> [json]`, `/vfs <uri>`, `/goal <text>`, `/profile <name>`, `/daemon`, `/quit`.
+- Run `/login` once to connect Anthropic, DeepSeek, OpenAI, OpenRouter, Gemini, Ollama, or any OpenAI-compatible endpoint (API keys are saved atomically in `~/.config/arah-agent/credentials.env` with `0600` permissions).
+- Type natural-language tasks with live token streaming, or run slash commands directly: `/inspect`, `/doctor`, `/tools`, `/tool <name> [json]`, `/vfs <uri>`, `/sessions`, `/branch [id]`, `/compact`, `/refine`, `/rollback`, `/subagents`, `/reload`, `/goal <text>`, `/profile <name>`, `/daemon`, `/quit`.
 
 Useful one-shot CLI commands:
 
 ```sh
 arah-agent login                        # Guided provider & API key setup
+arah-agent doctor                       # Verify config, sessions, Lean 4 & Arah/Demotic venvs
 arah-agent inspect                      # Inspect profile, plugins, tools, guards & detected venvs
-arah-agent +validate-config             # Validate merged configuration
+arah-agent --resume <session-id>        # Resume a persisted JSONL session
+arah-agent +validate-config             # Validate merged configuration (supports config_files includes)
 arah-agent +explain-config              # Show provenance of every config key
+arah-agent +list-actions                # List all TUI keybind actions
+arah-agent +list-themes                 # List built-in TUI themes
+arah-agent +list-keybinds               # List active keybindings and chords
+arah-agent completions zsh              # Generate shell completions (bash | zsh | fish)
 arah-agent-arah tool arah_mcp_list      # Invoke any registered tool directly
-arah-agent-demotic tool demotic_list_tools
+arah-agent-demotic tool demotic_list_theorems
+arah-agent tape verify-bundle <bundle.json>   # Offline cryptographic audit of an arah-pce-v1 proof bundle
 arah-agent run -p "Audit the workspace and summarize findings"
 ```
 
