@@ -148,6 +148,31 @@ impl ToolExecutionResult {
     pub fn to_json_text(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{\"ok\":false}".to_string())
     }
+
+    /// Compact model-facing JSON omitting fields already carried by the provider's
+    /// `tool_call_id` / `tool_name` envelope (saves ~15-25% tool-result tokens per turn).
+    pub fn to_compact_model_text(&self) -> String {
+        if self.ok && self.error.is_none() && self.blocked_by.is_none() {
+            match &self.output {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => "{\"ok\":true}".to_string(),
+                other => serde_json::to_string(other).unwrap_or_else(|_| "{\"ok\":true}".into()),
+            }
+        } else {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), serde_json::Value::Bool(self.ok));
+            if let Some(b) = &self.blocked_by {
+                obj.insert("blocked_by".into(), serde_json::Value::String(b.clone()));
+            }
+            if let Some(e) = &self.error {
+                obj.insert("error".into(), serde_json::Value::String(e.clone()));
+            }
+            if !self.output.is_null() {
+                obj.insert("output".into(), self.output.clone());
+            }
+            serde_json::Value::Object(obj).to_string()
+        }
+    }
 }
 
 #[cfg(test)]

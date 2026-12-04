@@ -1,7 +1,7 @@
 # Demotic-specialized harness profile.
 [profile]
 name = "demotic"
-description = "Demotic-specialized macromolecular modeling harness with persistent AgentWorkspace handle bridge, 85-tool phase router, Three-Strata Lean-4 preflight gate, and anti-duplication TTSR."
+description = "Demotic v0.15.0 macromolecular modeling harness with persistent AgentWorkspace bridge, 98-tool toolbox, 14 SHA-256 oracles, 56 Lean-4 proofs, CellGemma co-design, orthogonal reranker, and pre-registered parity guard."
 plugins = ["core", "demotic"]
 
 [loop]

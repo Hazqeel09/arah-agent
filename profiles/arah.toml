@@ -1,7 +1,7 @@
 # Arah-specialized harness profile.
 [profile]
 name = "arah"
-description = "Arah-specialized native harness with isolated Verifier OS process, live-sealed HoldoutGuard/ReportGuard, ArahDirector (VoI/Smith/UCB1), TapeStore handles, and 24-tool MCP bridge."
+description = "Arah v1.2.0 native harness with isolated Verifier OS process, live-sealed HoldoutGuard/ReportGuard, 36-tool MCP bridge, zero-SGD solvers, formal tensor-kernel verifier, PredictionCache, and taped pebbling."
 plugins = ["core", "arah"]
 
 [loop]

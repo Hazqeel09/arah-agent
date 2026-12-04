@@ -95,13 +95,70 @@ pub struct ToolStepSnapshot {
     guards: Vec<GuardEntry>,
 }
 
+/// Rock-stable minimal core tools advertised in `frontier` progressive-disclosure mode.
+/// Keeping this list fixed and small (~10 schemas vs 45-150) cuts per-turn schema tokens by ~75-85%
+/// AND keeps `tools[]` byte-identical across turns for 90%+ KV-cache hit rates!
+/// Every remaining tool (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) stays 100%
+/// discoverable via `tool_search` and callable via `tool_invoke` (through the same monotonic guards!).
+pub const FRONTIER_CORE_TOOLS: &[&str] = &[
+    "shell_run",
+    "hashline_read",
+    "hashline_edit",
+    "write_file",
+    "grep_search",
+    "glob_find",
+    "vfs_read",
+    "python_repl",
+    "tool_search",
+    "tool_invoke",
+    "context_manage",
+];
+
 impl ToolStepSnapshot {
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|t| t.spec.clone()).collect()
     }
 
+    /// Returns either the full registered catalog (`progressive == false`) or the rock-stable
+    /// minimal frontier core subset (`progressive == true` when `tool_search` + `tool_invoke` exist).
+    pub fn active_specs(&self, progressive: bool) -> Vec<ToolSpec> {
+        if !progressive
+            || !self.tools.contains_key("tool_search")
+            || !self.tools.contains_key("tool_invoke")
+        {
+            return self.specs();
+        }
+        let filtered: Vec<ToolSpec> = self
+            .tools
+            .values()
+            .filter(|t| FRONTIER_CORE_TOOLS.contains(&t.spec.name.as_str()))
+            .map(|t| t.spec.clone())
+            .collect();
+        if filtered.is_empty() {
+            self.specs()
+        } else {
+            filtered
+        }
+    }
+
+    /// Conservative token estimate for the serialized tool catalog included in LLM requests.
+    pub fn estimate_schema_tokens(specs: &[ToolSpec]) -> usize {
+        specs
+            .iter()
+            .map(|t| {
+                let bytes =
+                    t.name.len() + t.description.len() + t.parameters.to_string().len() + 48;
+                bytes.div_ceil(4)
+            })
+            .sum()
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    pub fn get_spec(&self, name: &str) -> Option<&ToolSpec> {
+        self.tools.get(name).map(|t| &t.spec)
     }
 }
 
@@ -189,6 +246,52 @@ impl ToolExecutionPipeline {
             .read()
             .ok()
             .and_then(|m| m.get(tool_name).map(|t| t.spec.format_cli_help()))
+    }
+
+    /// Keyword/prefix/owner search over all registered tools for zero-prefix-bust `tool_search`.
+    pub fn search_specs(&self, query: &str, owner: Option<&str>, limit: usize) -> Vec<ToolSpec> {
+        let q = query.trim().to_ascii_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let owner_lc = owner.map(|o| o.trim().to_ascii_lowercase());
+        let cap = limit.clamp(1, 100);
+        let Ok(map) = self.tools.read() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(i32, ToolSpec)> = map
+            .values()
+            .filter_map(|rt| {
+                let spec = &rt.spec;
+                if let Some(ref o) = owner_lc
+                    && !o.is_empty()
+                    && !spec.owner_plugin.eq_ignore_ascii_case(o)
+                {
+                    return None;
+                }
+                if terms.is_empty() {
+                    return Some((1, spec.clone()));
+                }
+                let name_lc = spec.name.to_ascii_lowercase();
+                let desc_lc = spec.description.to_ascii_lowercase();
+                let owner_l = spec.owner_plugin.to_ascii_lowercase();
+                let mut score = 0i32;
+                for term in &terms {
+                    if name_lc == *term {
+                        score += 100;
+                    } else if name_lc.contains(term) {
+                        score += 40;
+                    } else if owner_l == *term {
+                        score += 25;
+                    } else if desc_lc.contains(term) {
+                        score += 15;
+                    } else {
+                        return None;
+                    }
+                }
+                Some((score, spec.clone()))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored.into_iter().take(cap).map(|(_, s)| s).collect()
     }
 
     /// Pins tools + guards for one atomic agent step.

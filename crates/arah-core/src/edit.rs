@@ -94,6 +94,17 @@ impl HashlineEditor {
         &self.workspace_root
     }
 
+    /// Records a line+tag already observed via `grep_search` so subsequent `hashline_edit` calls
+    /// succeed in 1 turn without forcing a redundant `hashline_read` round-trip.
+    pub fn record_seen_line(&mut self, raw_path: &str, line: usize, tag: &str) -> Result<()> {
+        let resolved = self.resolve_safe_path(raw_path, true)?;
+        self.seen_lines
+            .entry(resolved)
+            .or_default()
+            .insert(line, tag.to_string());
+        Ok(())
+    }
+
     /// Resolves `raw_path` under `workspace_root`, rejecting `..` or symlink escapes outside root.
     pub fn resolve_safe_path(&self, raw_path: &str, must_exist: bool) -> Result<PathBuf> {
         let p = Path::new(raw_path);

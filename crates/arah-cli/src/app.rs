@@ -427,15 +427,45 @@ impl ArahAgentApp {
         };
         let mut loop_cfg = self.config.clone();
         loop_cfg.provider = cur_provider;
-        let prefix = format!(
-            "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts and monotonic guards.",
-            self.config.profile.name, self.config.profile.description
+        let effective_tier = arah_config::resolve_harness_tier(
+            &loop_cfg.loop_cfg.mode,
+            &loop_cfg.loop_cfg.harness_tier,
+            &loop_cfg.provider.name,
+            &loop_cfg.provider.model,
         );
-        let ctx_mgr = ContextManager::new(
+        let is_frontier = effective_tier == "frontier";
+        let prefix = if is_frontier {
+            // FreeHand-inspired (~180 words) lean, zero-micromanagement frontier environment prompt:
+            // Freedom for the Author, ironclad cryptographic/sandbox verification outside the prompt!
+            let plugins = self.config.profile.plugins.join(", ");
+            format!(
+                "You are arah-agent running profile '{}' (plugins: {plugins}) in workspace '{}'.\n\
+                You run inside a high-efficiency verified loop. How you plan, explore, and solve the task is yours to decide; work directly and efficiently.\n\
+                Core tools are attached directly (`shell_run`, `hashline_read`/`edit`, `write_file`, `grep_search`, `glob_find`, `vfs_read`, `python_repl`, `context_manage`). \
+                Specialized domain tools (Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) are loaded on demand via `tool_search` and executed via `tool_invoke` so your prompt cache stays compact.\n\
+                Manage context proactively with `context_manage` (or edit your session's `working_context.json`); live non-Markov Tape UIDs and monotonic security guards are enforced deterministically outside the prompt. \
+                After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. \
+                Reply without tool calls when finished and cite verified receipts/paths.",
+                self.config.profile.name,
+                self.workspace.display()
+            )
+        } else {
+            format!(
+                "You are arah-agent running profile '{}' ({}). Follow all verified tool receipts, stale-anchor Hashline edits, and monotonic guards. Use `tool_search`/`tool_invoke` or registered domain tools for Arah/Demotic verification before reporting claims.",
+                self.config.profile.name, self.config.profile.description
+            )
+        };
+        let mut ctx_mgr = ContextManager::new(
             prefix,
             self.config.loop_cfg.context_token_budget,
             self.config.loop_cfg.compaction_trigger_ratio,
-        );
+        )
+        .with_auto_compact(!is_frontier || loop_cfg.loop_cfg.auto_compact_in_frontier);
+        if loop_cfg.provider.enable_prompt_cache {
+            ctx_mgr = ctx_mgr
+                .with_masking_policy(arah_core::MaskingPolicy::CheckpointOnly)
+                .with_cache_stable_tail(true);
+        }
         let mut agent = AgentLoop::new(
             loop_cfg,
             provider,
@@ -485,6 +515,21 @@ impl ArahAgentApp {
                         .with_mcp_injection(mcp_inj),
                 )),
             };
+        }
+        if matches!(
+            cfg.name.trim().to_ascii_lowercase().as_str(),
+            "openai" | "deepseek" | "openrouter" | "gemini" | "kimi" | "ollama" | "custom"
+        ) {
+            let sid = self
+                .session
+                .read()
+                .ok()
+                .map(|s| s.session_id().to_string())
+                .unwrap_or_else(|| self.config.profile.name.clone());
+            return Ok(Arc::new(
+                arah_core::OpenAICompatibleProvider::new(cfg.clone())?
+                    .with_prompt_cache_key(format!("arah-{sid}")),
+            ));
         }
         build_provider(cfg, None)
     }

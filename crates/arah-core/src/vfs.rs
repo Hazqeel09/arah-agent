@@ -43,6 +43,14 @@ impl InternalVFS {
         }
     }
 
+    /// Returns the most recently attached active `SessionStore`, if any.
+    pub fn primary_session(&self) -> Option<Arc<RwLock<SessionStore>>> {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|m| m.values().last().cloned())
+    }
+
     /// Registers a dynamic plugin URI scheme (e.g. `arah://`, `demotic://`, `metrics://`).
     pub fn register_scheme(&self, scheme: impl Into<String>, handler: SchemeHandler) -> Result<()> {
         let scheme = scheme.into().to_ascii_lowercase();

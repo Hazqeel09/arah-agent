@@ -262,6 +262,32 @@ impl SessionStore {
         &self.path
     }
 
+    pub fn session_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Persists a Tape-safe compaction checkpoint entry so future `derive_model_messages` calls
+    /// stop walking older ancestors at this boundary (keeping post-compaction KV cache 100% warm
+    /// while preserving full immutable history on disk!).
+    pub fn append_compaction_checkpoint(
+        &mut self,
+        summary: impl Into<String>,
+        live_drop_uids: &[String],
+    ) -> Result<SessionEntry> {
+        let mut meta = BTreeMap::new();
+        meta.insert("is_checkpoint".to_string(), serde_json::Value::Bool(true));
+        if !live_drop_uids.is_empty() {
+            meta.insert(
+                "preserved_tape_uids".to_string(),
+                serde_json::to_value(live_drop_uids)?,
+            );
+        }
+        self.append("compaction_summary", "user", summary, None, meta)
+    }
+
     pub fn head_id(&self) -> Option<&str> {
         self.head_id.as_deref()
     }
@@ -531,7 +557,8 @@ impl SessionStore {
                 break;
             };
             let entry = &self.entries[idx];
-            if entry.kind == "message" || entry.kind == "compaction_summary" {
+            let is_compaction = entry.kind == "compaction_summary" || entry.kind == "compaction";
+            if entry.kind == "message" || is_compaction {
                 let content = if hydrate_blobs {
                     self.resolve_content(entry)?
                 } else {
@@ -563,7 +590,11 @@ impl SessionStore {
                     .and_then(serde_json::Value::as_str)
                     .map(ToString::to_string);
                 chain.push(ChatMessage {
-                    role: entry.role.clone(),
+                    role: if is_compaction && entry.role == "system" {
+                        "user".to_string()
+                    } else {
+                        entry.role.clone()
+                    },
                     content,
                     entry_id: Some(entry.id.clone()),
                     tool_calls,
@@ -572,6 +603,19 @@ impl SessionStore {
                     reasoning_content,
                     thinking_signature,
                 });
+                // In budgeted model projections (`!hydrate_blobs`), stop walking older ancestors
+                // at a persisted compaction checkpoint so `/compact` and model-initiated compactions
+                // genuinely cut context AND keep the post-compaction prefix byte-stable for KV cache!
+                if !hydrate_blobs
+                    && is_compaction
+                    && entry
+                        .metadata
+                        .get("is_checkpoint")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(entry.kind == "compaction")
+                {
+                    break;
+                }
             }
             cur = entry.parent_id.clone();
         }

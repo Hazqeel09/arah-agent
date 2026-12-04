@@ -2621,15 +2621,23 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             );
             let before = cm.build_context(&hist, None, &live_uids);
             let compacted = cm.build_context_forced_compact(&hist, None, &live_uids);
-            let summary_text = format!(
-                "[COMPACTION CHECKPOINT] Masked {} tool observations; reduced {} -> {} est tokens; preserved {} Tape UIDs.",
-                compacted.masked_observations,
-                before.estimated_tokens,
-                compacted.estimated_tokens,
-                compacted.preserved_tape_uids.len()
-            );
+            let condensed_body = compacted
+                .messages
+                .iter()
+                .find(|m| m.content.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"))
+                .map(|m| m.content.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "[COMPACTION CHECKPOINT] Masked {} tool observations; reduced {} -> {} est tokens; preserved {} Tape UIDs.",
+                        compacted.masked_observations,
+                        before.estimated_tokens,
+                        compacted.estimated_tokens,
+                        compacted.preserved_tape_uids.len()
+                    )
+                });
             if let Ok(mut s) = app.session.write() {
-                let _ = s.append("compaction", "system", &summary_text, None, BTreeMap::new());
+                let _ =
+                    s.append_compaction_checkpoint(&condensed_body, &compacted.preserved_tape_uids);
             }
             last_used_tokens = compacted.estimated_tokens;
             dock.commit_above(

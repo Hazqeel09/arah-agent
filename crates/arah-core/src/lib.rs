@@ -1,6 +1,7 @@
 //! `arah-core`: Native inner-loop engine for `arah-agent`.
 
 pub mod byos;
+pub mod calltrace;
 pub mod context_mgr;
 pub mod continual;
 pub mod edit;
@@ -18,7 +19,10 @@ pub use byos::{
     format_messages_for_cli_turn, is_byos_provider_name, probe_all_byos_clis, probe_byos_cli,
     split_cli_command,
 };
-pub use context_mgr::{ContextBuildResult, ContextManager};
+pub use calltrace::{CallTrace, CallTraceBlob, CallTraceRecord, CallTraceVerifyReport};
+pub use context_mgr::{
+    ContextBuildResult, ContextEditOutcome, ContextManager, MaskingPolicy, WorkingContextBridge,
+};
 pub use continual::{ContinualHarness, EntryKind, EntryScope, HarnessRevision};
 pub use edit::{
     HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
@@ -26,12 +30,13 @@ pub use edit::{
 };
 pub use loop_engine::{AgentLoop, LoopTurnOutcome, redact_operations_only};
 pub use pipeline::{
-    GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler, ToolSpec, ToolStepSnapshot,
+    FRONTIER_CORE_TOOLS, GuardVerdict, MonotonicGuard, ToolExecutionPipeline, ToolHandler,
+    ToolSpec, ToolStepSnapshot,
 };
 pub use providers::{
-    AbortSignal, AnthropicProvider, LlmProvider, MockProvider, ModelResponse,
+    AbortSignal, AnthropicProvider, LlmProvider, MockProvider, ModelPricing, ModelResponse,
     OpenAICompatibleProvider, SseDecoder, SseEvent, StreamEvent, StreamSink, TokenUsage,
-    build_provider, is_context_overflow_error, load_saved_credentials_map,
+    build_provider, is_context_overflow_error, load_saved_credentials_map, lookup_model_pricing,
     parse_tool_arguments_recoverably, resolve_api_key,
 };
 pub use session::{ChatMessage, HEADER_SLOT_BYTES, SessionEntry, SessionHeader, SessionStore};

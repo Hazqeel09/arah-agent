@@ -43,6 +43,181 @@ pub struct TokenUsage {
     pub estimated_cost_usd: f64,
 }
 
+/// Model pricing & context-window catalog (per 1M tokens, USD) with optional long-context tier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_m: f64,
+    pub cached_input_per_m: f64,
+    pub cache_write_per_m: f64,
+    pub output_per_m: f64,
+    pub long_context_above: Option<u64>,
+    pub long_input_per_m: Option<f64>,
+    pub long_output_per_m: Option<f64>,
+    pub context_window: usize,
+}
+
+/// Looks up accurate per-model pricing & context window (returns `None` for unknown custom models
+/// so resource meters never print misleading `$0.00`).
+pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPricing> {
+    let p = provider_name.trim().to_ascii_lowercase();
+    if p == "ollama" || p == "mock" || p.starts_with("sub:") {
+        return None;
+    }
+    let m = model
+        .trim()
+        .to_ascii_lowercase()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if m.contains("claude-opus-4-6") || m.contains("claude-opus-4-5") || m.contains("claude-opus-5")
+    {
+        return Some(ModelPricing {
+            input_per_m: 5.0,
+            cached_input_per_m: 0.50,
+            cache_write_per_m: 6.25,
+            output_per_m: 25.0,
+            long_context_above: Some(200_000),
+            long_input_per_m: Some(10.0),
+            long_output_per_m: Some(37.5),
+            context_window: 1_000_000,
+        });
+    }
+    if m.contains("claude-opus") {
+        return Some(ModelPricing {
+            input_per_m: 15.0,
+            cached_input_per_m: 1.50,
+            cache_write_per_m: 18.75,
+            output_per_m: 75.0,
+            long_context_above: Some(200_000),
+            long_input_per_m: Some(30.0),
+            long_output_per_m: Some(112.5),
+            context_window: 200_000,
+        });
+    }
+    if m.contains("claude-sonnet") {
+        return Some(ModelPricing {
+            input_per_m: 3.0,
+            cached_input_per_m: 0.30,
+            cache_write_per_m: 3.75,
+            output_per_m: 15.0,
+            long_context_above: Some(200_000),
+            long_input_per_m: Some(6.0),
+            long_output_per_m: Some(22.5),
+            context_window: 200_000,
+        });
+    }
+    if m.contains("claude-haiku") {
+        return Some(ModelPricing {
+            input_per_m: 0.80,
+            cached_input_per_m: 0.08,
+            cache_write_per_m: 1.00,
+            output_per_m: 4.0,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 200_000,
+        });
+    }
+    if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+        return Some(ModelPricing {
+            input_per_m: 0.55,
+            cached_input_per_m: 0.14,
+            cache_write_per_m: 0.55,
+            output_per_m: 2.19,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 128_000,
+        });
+    }
+    if m.contains("deepseek") {
+        return Some(ModelPricing {
+            input_per_m: 0.27,
+            cached_input_per_m: 0.07,
+            cache_write_per_m: 0.27,
+            output_per_m: 1.10,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 128_000,
+        });
+    }
+    if m.contains("gpt-5") || m.contains("gpt-6") {
+        return Some(ModelPricing {
+            input_per_m: 1.25,
+            cached_input_per_m: 0.125,
+            cache_write_per_m: 1.25,
+            output_per_m: 10.0,
+            long_context_above: Some(272_000),
+            long_input_per_m: Some(2.50),
+            long_output_per_m: Some(15.0),
+            context_window: 400_000,
+        });
+    }
+    if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") || m.contains("o4-mini") {
+        return Some(ModelPricing {
+            input_per_m: 0.40,
+            cached_input_per_m: 0.10,
+            cache_write_per_m: 0.40,
+            output_per_m: 1.60,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 200_000,
+        });
+    }
+    if m.contains("gpt-4") || m.starts_with("o3") {
+        return Some(ModelPricing {
+            input_per_m: 2.0,
+            cached_input_per_m: 0.50,
+            cache_write_per_m: 2.0,
+            output_per_m: 8.0,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 200_000,
+        });
+    }
+    if m.contains("gemini-2.5-pro") || m.contains("gemini-3") || m.contains("gemini-4") {
+        return Some(ModelPricing {
+            input_per_m: 1.25,
+            cached_input_per_m: 0.31,
+            cache_write_per_m: 1.25,
+            output_per_m: 10.0,
+            long_context_above: Some(200_000),
+            long_input_per_m: Some(2.50),
+            long_output_per_m: Some(15.0),
+            context_window: 1_000_000,
+        });
+    }
+    if m.contains("gemini") {
+        return Some(ModelPricing {
+            input_per_m: 0.15,
+            cached_input_per_m: 0.0375,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.60,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 1_000_000,
+        });
+    }
+    if m.contains("kimi") || m.contains("moonshot") {
+        return Some(ModelPricing {
+            input_per_m: 0.60,
+            cached_input_per_m: 0.15,
+            cache_write_per_m: 0.60,
+            output_per_m: 2.50,
+            long_context_above: None,
+            long_input_per_m: None,
+            long_output_per_m: None,
+            context_window: 256_000,
+        });
+    }
+    None
+}
+
 impl TokenUsage {
     pub fn accumulate(&mut self, other: &TokenUsage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
@@ -56,7 +231,7 @@ impl TokenUsage {
         self.estimated_cost_usd += other.estimated_cost_usd;
     }
 
-    /// Estimates USD cost using blended standard + cache-read (`0.1x`) / cache-write (`1.25x`) rates.
+    /// Estimates USD cost for Anthropic-style usage where `input_tokens` excludes cached tokens.
     pub fn estimate_cost(
         input_tokens: u64,
         output_tokens: u64,
@@ -71,6 +246,49 @@ impl TokenUsage {
         let cr = (cache_read_tokens as f64 / m) * (input_per_million * 0.1);
         let cw = (cache_write_tokens as f64 / m) * (input_per_million * 1.25);
         inp + out + cr + cw
+    }
+
+    /// Accurate USD cost honoring long-context tier switching AND zero double-counting for
+    /// OpenAI/DeepSeek/OpenRouter (where `prompt_tokens` already includes `cached_tokens`).
+    pub fn estimate_cost_with_pricing(
+        pricing: &ModelPricing,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        input_includes_cached: bool,
+    ) -> f64 {
+        let total_ctx = if input_includes_cached {
+            input_tokens
+        } else {
+            input_tokens
+                .saturating_add(cache_read_tokens)
+                .saturating_add(cache_write_tokens)
+        };
+        let long_tier = pricing
+            .long_context_above
+            .is_some_and(|lim| total_ctx > lim);
+        let inp_rate = if long_tier {
+            pricing.long_input_per_m.unwrap_or(pricing.input_per_m)
+        } else {
+            pricing.input_per_m
+        };
+        let out_rate = if long_tier {
+            pricing.long_output_per_m.unwrap_or(pricing.output_per_m)
+        } else {
+            pricing.output_per_m
+        };
+        let uncached_input = if input_includes_cached {
+            input_tokens.saturating_sub(cache_read_tokens)
+        } else {
+            input_tokens
+        };
+        let m = 1_000_000.0;
+        let inp = (uncached_input as f64 / m) * inp_rate;
+        let cr = (cache_read_tokens as f64 / m) * pricing.cached_input_per_m;
+        let cw = (cache_write_tokens as f64 / m) * pricing.cache_write_per_m;
+        let out = (output_tokens as f64 / m) * out_rate;
+        inp + cr + cw + out
     }
 }
 
@@ -613,6 +831,7 @@ pub struct OpenAICompatibleProvider {
     client: reqwest::Client,
     config: ProviderConfig,
     explicit_api_key: Option<String>,
+    prompt_cache_key: Option<String>,
     max_retries: usize,
     retry_base_ms: u64,
 }
@@ -631,9 +850,18 @@ impl OpenAICompatibleProvider {
             client,
             config,
             explicit_api_key,
+            prompt_cache_key: None,
             max_retries: 3,
             retry_base_ms: 250,
         })
+    }
+
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        let k = key.into();
+        if !k.trim().is_empty() {
+            self.prompt_cache_key = Some(k);
+        }
+        self
     }
 
     pub fn with_retry_policy(mut self, max_retries: usize, retry_base_ms: u64) -> Self {
@@ -648,9 +876,18 @@ impl OpenAICompatibleProvider {
         tools: &[ToolSpec],
         stream: bool,
     ) -> Value {
-        let msgs_json: Vec<Value> = messages
+        let prov_lc = self.config.name.trim().to_ascii_lowercase();
+        let is_openrouter_anthropic = prov_lc == "openrouter"
+            && (self.config.model.to_ascii_lowercase().contains("claude")
+                || self.config.model.to_ascii_lowercase().contains("gemini"));
+        let mut seen_non_system = false;
+        let mut msgs_json: Vec<Value> = messages
             .iter()
             .map(|m| {
+                let is_leading_system = m.role == "system" && !seen_non_system;
+                if m.role != "system" {
+                    seen_non_system = true;
+                }
                 if m.role == "assistant" && !m.tool_calls.is_empty() {
                     let tcs: Vec<Value> = m
                         .tool_calls
@@ -692,6 +929,22 @@ impl OpenAICompatibleProvider {
                         obj["name"] = Value::String(name.clone());
                     }
                     obj
+                } else if m.role == "system" && !is_leading_system {
+                    // Keep mid-conversation reminders (TTSR / compaction / meter) in chronological
+                    // order as `user` messages so leading prefix KV cache stays untouched.
+                    json!({"role": "user", "content": m.content})
+                } else if is_leading_system
+                    && self.config.enable_prompt_cache
+                    && is_openrouter_anthropic
+                {
+                    json!({
+                        "role": "system",
+                        "content": [{
+                            "type": "text",
+                            "text": m.content,
+                            "cache_control": {"type": "ephemeral"}
+                        }]
+                    })
                 } else {
                     let mut obj = json!({"role": m.role, "content": m.content});
                     if m.role == "assistant"
@@ -703,6 +956,23 @@ impl OpenAICompatibleProvider {
                 }
             })
             .collect();
+
+        // OpenRouter Claude/Gemini prompt cache rolling tail breakpoint
+        if self.config.enable_prompt_cache
+            && is_openrouter_anthropic
+            && let Some(last_user) = msgs_json
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+            && let Some(text) = last_user["content"].as_str().map(ToString::to_string)
+        {
+            last_user["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        }
+
         let tools_json: Vec<Value> = tools
             .iter()
             .map(|t| {
@@ -726,6 +996,13 @@ impl OpenAICompatibleProvider {
         if !tools_json.is_empty() {
             body["tools"] = Value::Array(tools_json);
         }
+        // OpenAI / compatible prompt cache routing key (FreeHand: boosts KV cache hits up to 98%)
+        if self.config.enable_prompt_cache
+            && prov_lc == "openai"
+            && let Some(key) = &self.prompt_cache_key
+        {
+            body["prompt_cache_key"] = Value::String(key.clone());
+        }
         let effort = self.config.reasoning_effort.trim().to_ascii_lowercase();
         if matches!(effort.as_str(), "low" | "medium" | "high" | "max") {
             let api_effort = if effort == "max" {
@@ -737,17 +1014,18 @@ impl OpenAICompatibleProvider {
         }
         if stream {
             body["stream"] = Value::Bool(true);
-            if matches!(
-                self.config.name.to_ascii_lowercase().as_str(),
-                "openai" | "deepseek" | "openrouter"
-            ) {
+            if matches!(prov_lc.as_str(), "openai" | "deepseek" | "openrouter") {
                 body["stream_options"] = json!({"include_usage": true});
             }
         }
         body
     }
 
-    fn parse_openai_usage(u: &Value) -> TokenUsage {
+    fn parse_openai_usage_for(&self, u: &Value) -> TokenUsage {
+        Self::parse_openai_usage_with_model(&self.config.name, &self.config.model, u)
+    }
+
+    fn parse_openai_usage_with_model(provider_name: &str, model: &str, u: &Value) -> TokenUsage {
         if !u.is_object() {
             return TokenUsage::default();
         }
@@ -757,8 +1035,26 @@ impl OpenAICompatibleProvider {
             .as_u64()
             .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_u64())
             .unwrap_or(0);
-        let estimated_cost_usd =
-            TokenUsage::estimate_cost(input_tokens, output_tokens, cache_read_tokens, 0, 1.0, 4.0);
+        let estimated_cost_usd = u["cost"]
+            .as_f64()
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .or_else(|| {
+                lookup_model_pricing(provider_name, model).map(|p| {
+                    TokenUsage::estimate_cost_with_pricing(
+                        &p,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        0,
+                        true,
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                // Fallback neutral estimate without double-counting cached input tokens
+                let uncached = input_tokens.saturating_sub(cache_read_tokens);
+                TokenUsage::estimate_cost(uncached, output_tokens, cache_read_tokens, 0, 1.0, 4.0)
+            });
         TokenUsage {
             input_tokens,
             output_tokens,
@@ -768,7 +1064,7 @@ impl OpenAICompatibleProvider {
         }
     }
 
-    fn parse_non_streaming_payload(payload: &Value) -> Result<ModelResponse> {
+    fn parse_non_streaming_payload(&self, payload: &Value) -> Result<ModelResponse> {
         if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
             return Err(ArahError::Runtime(format!("provider error payload: {err}")));
         }
@@ -821,7 +1117,7 @@ impl OpenAICompatibleProvider {
             finish_reason,
             reasoning_content,
             thinking_signature: None,
-            usage: Self::parse_openai_usage(usage_v),
+            usage: self.parse_openai_usage_for(usage_v),
         })
     }
 }
@@ -863,6 +1159,12 @@ impl LlmProvider for OpenAICompatibleProvider {
                 if !api_key.is_empty() {
                     req = req.bearer_auth(&api_key);
                 }
+                if self.config.enable_prompt_cache
+                    && self.config.name.eq_ignore_ascii_case("openai")
+                    && let Some(key) = &self.prompt_cache_key
+                {
+                    req = req.header("session_id", key);
+                }
                 req
             })
             .await?;
@@ -895,7 +1197,7 @@ impl LlmProvider for OpenAICompatibleProvider {
                     ArahError::Runtime(format!("invalid provider JSON ({status}): {e}"))
                 })?
             };
-            let parsed = Self::parse_non_streaming_payload(&payload)?;
+            let parsed = self.parse_non_streaming_payload(&payload)?;
             if let Some(sink) = &on_event {
                 if let Some(r) = &parsed.reasoning_content {
                     sink(StreamEvent::ThinkingDelta(r.clone()));
@@ -941,11 +1243,11 @@ impl LlmProvider for OpenAICompatibleProvider {
                 )));
             }
             if ev["usage"].is_object() {
-                *usage = Self::parse_openai_usage(&ev["usage"]);
+                *usage = self.parse_openai_usage_for(&ev["usage"]);
             }
             if let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) {
                 if choice["usage"].is_object() {
-                    *usage = Self::parse_openai_usage(&choice["usage"]);
+                    *usage = self.parse_openai_usage_for(&choice["usage"]);
                 }
                 if let Some(fr) = choice["finish_reason"].as_str()
                     && !fr.is_empty()
@@ -1104,6 +1406,9 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     config: ProviderConfig,
     explicit_api_key: Option<String>,
+    /// FreeHand-style rolling window of prior user-message end indices (`request_ends[-2:]`)
+    /// so near-tail context edits still hit warm Anthropic KV-cache breakpoints.
+    recent_request_ends: Mutex<VecDeque<usize>>,
     max_retries: usize,
     retry_base_ms: u64,
 }
@@ -1118,6 +1423,7 @@ impl AnthropicProvider {
             client,
             config,
             explicit_api_key,
+            recent_request_ends: Mutex::new(VecDeque::with_capacity(4)),
             max_retries: 3,
             retry_base_ms: 250,
         })
@@ -1218,13 +1524,40 @@ impl AnthropicProvider {
             }
         }
 
-        // Cache Breakpoint #3: Rolling last user/tool_result content block
-        if self.config.enable_prompt_cache
-            && let Some((_, last_blocks)) = api_messages.iter_mut().rev().find(|(r, _)| r == "user")
-            && let Some(last_block) = last_blocks.last_mut()
-            && let Some(obj) = last_block.as_object_mut()
-        {
-            obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        // Rolling Anthropic cache breakpoints (FreeHand `request_ends[-2:]` + current tail, max 4 total
+        // across system + tools.last() + rolling user blocks so near-tail context edits keep cache hits!)
+        if self.config.enable_prompt_cache {
+            let mut marked_indices = Vec::new();
+            if let Some((last_idx, _)) = api_messages
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (r, _))| r == "user")
+            {
+                marked_indices.push(last_idx);
+                if let Ok(mut ends) = self.recent_request_ends.lock() {
+                    // Add up to 1 earlier anchor (leaving room for system + tools + tail = 4 max)
+                    if let Some(&prev_idx) = ends.iter().rev().find(|&&i| {
+                        i < last_idx && api_messages.get(i).is_some_and(|(r, _)| r == "user")
+                    }) {
+                        marked_indices.push(prev_idx);
+                    }
+                    if ends.back().copied() != Some(last_idx) {
+                        ends.push_back(last_idx);
+                        while ends.len() > 3 {
+                            ends.pop_front();
+                        }
+                    }
+                }
+            }
+            for idx in marked_indices {
+                if let Some((_, blocks)) = api_messages.get_mut(idx)
+                    && let Some(last_block) = blocks.last_mut()
+                    && let Some(obj) = last_block.as_object_mut()
+                {
+                    obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
         }
 
         let api_messages_json: Vec<Value> = api_messages
@@ -1297,7 +1630,7 @@ impl AnthropicProvider {
         body
     }
 
-    fn parse_non_streaming_payload(payload: &Value) -> Result<ModelResponse> {
+    fn parse_non_streaming_payload(&self, payload: &Value) -> Result<ModelResponse> {
         if payload["type"] == "error" || payload.get("error").is_some_and(|v| !v.is_null()) {
             return Err(ArahError::Runtime(format!(
                 "Anthropic provider error: {payload}"
@@ -1347,14 +1680,27 @@ impl AnthropicProvider {
             let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
             let cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
             let cache_write_tokens = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-            let estimated_cost_usd = TokenUsage::estimate_cost(
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                3.0,
-                15.0,
-            );
+            let estimated_cost_usd = lookup_model_pricing("anthropic", &self.config.model)
+                .map(|p| {
+                    TokenUsage::estimate_cost_with_pricing(
+                        &p,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        false,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    TokenUsage::estimate_cost(
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        3.0,
+                        15.0,
+                    )
+                });
             TokenUsage {
                 input_tokens,
                 output_tokens,
@@ -1451,7 +1797,7 @@ impl LlmProvider for AnthropicProvider {
                     ArahError::Runtime(format!("invalid Anthropic JSON ({status}): {e}"))
                 })?
             };
-            let parsed = Self::parse_non_streaming_payload(&payload)?;
+            let parsed = self.parse_non_streaming_payload(&payload)?;
             if let Some(sink) = &on_event {
                 if let Some(r) = &parsed.reasoning_content {
                     sink(StreamEvent::ThinkingDelta(r.clone()));
@@ -1699,14 +2045,27 @@ impl LlmProvider for AnthropicProvider {
             )));
         }
 
-        usage.estimated_cost_usd = TokenUsage::estimate_cost(
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            3.0,
-            15.0,
-        );
+        usage.estimated_cost_usd = lookup_model_pricing("anthropic", &self.config.model)
+            .map(|p| {
+                TokenUsage::estimate_cost_with_pricing(
+                    &p,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    false,
+                )
+            })
+            .unwrap_or_else(|| {
+                TokenUsage::estimate_cost(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    3.0,
+                    15.0,
+                )
+            });
 
         let tool_calls: Vec<ToolCallRequest> = tool_blocks
             .into_values()

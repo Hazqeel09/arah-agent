@@ -9,20 +9,23 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Instant;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use arah_config::Config;
+use arah_config::{Config, resolve_harness_tier};
 use arah_tape::{TapeStore, arah_canonical_dumps};
 use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
 
-use crate::context_mgr::ContextManager;
+use crate::calltrace::CallTrace;
+use crate::context_mgr::{ContextEditOutcome, ContextManager, WorkingContextBridge};
 use crate::continual::{ContinualHarness, EntryKind, EntryScope};
-use crate::pipeline::ToolExecutionPipeline;
+use crate::pipeline::{ToolExecutionPipeline, ToolStepSnapshot};
 use crate::providers::{
     AbortSignal, LlmProvider, StreamEvent, StreamSink, TokenUsage, is_context_overflow_error,
+    lookup_model_pricing,
 };
 use crate::session::SessionStore;
 use crate::ttsr::{TtsrEngine, TtsrMatch, TtsrSeverity};
@@ -220,8 +223,64 @@ impl AgentLoop {
         let mut final_response = String::new();
         let mut loop_guard = ToolCallLoopGuard::default();
         let max_turns = self.config.loop_cfg.max_turns.max(1);
+        let run_started = Instant::now();
+
+        let effective_tier = resolve_harness_tier(
+            &self.config.loop_cfg.mode,
+            &self.config.loop_cfg.harness_tier,
+            &self.config.provider.name,
+            &self.config.provider.model,
+        );
+        let is_frontier = effective_tier == "frontier";
+        let use_progressive_tools = is_frontier && self.config.loop_cfg.progressive_tool_disclosure;
+
+        // FreeHand-inspired cryptographically guarded working context projection + out-of-band CallTrace
+        let (sess_dir, sess_id) = {
+            let s = self
+                .session
+                .read()
+                .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+            (s.session_dir(), s.session_id().to_string())
+        };
+        let mut working_ctx = if self.config.loop_cfg.enable_self_editable_context {
+            Some(WorkingContextBridge::new(&sess_dir, &sess_id))
+        } else {
+            None
+        };
+        let mut call_trace = if self.config.loop_cfg.enable_call_trace {
+            CallTrace::open(CallTrace::default_dir_for_session(&sess_id)).ok()
+        } else {
+            None
+        };
+        let mut edited_history_override: Option<Vec<crate::session::ChatMessage>> = None;
+        let mut last_context_tokens: usize = 0;
+        let pricing_opt =
+            lookup_model_pricing(&self.config.provider.name, &self.config.provider.model);
 
         for turn in 1..=max_turns {
+            // Hard spend cap guard (`loop.max_cost_usd`)
+            if self.config.loop_cfg.max_cost_usd > 0.0
+                && total_usage.estimated_cost_usd >= self.config.loop_cfg.max_cost_usd
+            {
+                let note = format!(
+                    "[harness] stopped: reached max_cost_usd cap (${:.2} / ${:.2})",
+                    total_usage.estimated_cost_usd, self.config.loop_cfg.max_cost_usd
+                );
+                if final_response.is_empty() {
+                    final_response = note;
+                }
+                return Ok(LoopTurnOutcome {
+                    final_response,
+                    turns_executed: turn.saturating_sub(1),
+                    tool_results: all_tool_results,
+                    ttsr_triggers: all_ttsr,
+                    anti_defeatism_nudges,
+                    compacted: any_compacted,
+                    overflow_recoveries,
+                    loop_guard_breaks,
+                    usage: total_usage,
+                });
+            }
             if self.is_externally_aborted() {
                 if let Ok(mut s) = self.session.write() {
                     let _ = s.repair_dangling_tool_calls();
@@ -262,7 +321,7 @@ impl AgentLoop {
 
             // Use budgeted model projection (`derive_model_messages`) so spilled multi-MB blobs
             // stay as compact head+tail stubs with `session://blob/<sha256>` recovery URIs!
-            let history = {
+            let base_history = {
                 let s = self
                     .session
                     .read()
@@ -274,6 +333,65 @@ impl AgentLoop {
                 .read()
                 .map(|t| t.live_drop_uids())
                 .unwrap_or_default();
+
+            // Detect model edits to `working_context.json` (SHA-256) and enforce 4 invariants!
+            let mut context_edited_by_model = false;
+            let mut working_edit_note: Option<String> = None;
+            let history = if let Some(ref mut wc) = working_ctx {
+                let src = edited_history_override.as_deref().unwrap_or(&base_history);
+                let (next_hist, outcome) = wc.load_if_edited(src, &live_drops);
+                match outcome {
+                    ContextEditOutcome::Unchanged => {
+                        if let Some(ov) = edited_history_override.as_ref() {
+                            // Merge any newly appended base messages onto existing edited context
+                            let merged = next_hist;
+                            if base_history.len() > ov.len() {
+                                let _ = wc.save_snapshot(&base_history, false);
+                                edited_history_override = None;
+                                base_history
+                            } else {
+                                merged
+                            }
+                        } else {
+                            let _ = wc.save_snapshot(&base_history, turn == 1);
+                            base_history
+                        }
+                    }
+                    ContextEditOutcome::Applied {
+                        before_len,
+                        after_len,
+                        repinned_uids,
+                        repaired_pairs,
+                    } => {
+                        context_edited_by_model = true;
+                        let mut note = format!(
+                            "[harness] applied working_context.json edit ({before_len} -> {after_len} msgs"
+                        );
+                        if !repinned_uids.is_empty() {
+                            note.push_str(&format!(
+                                "; re-pinned {} live tape UID(s)",
+                                repinned_uids.len()
+                            ));
+                        }
+                        if repaired_pairs > 0 {
+                            note.push_str(&format!("; repaired {repaired_pairs} tool pair(s)"));
+                        }
+                        note.push(')');
+                        working_edit_note = Some(note);
+                        edited_history_override = Some(next_hist.clone());
+                        next_hist
+                    }
+                    ContextEditOutcome::Malformed(err_msg) => {
+                        working_edit_note = Some(format!(
+                            "[harness] working_context.json ignored ({err_msg}); keeping previous context"
+                        ));
+                        src.to_vec()
+                    }
+                }
+            } else {
+                base_history
+            };
+
             let digest = if self.config.loop_cfg.enable_continual_refine {
                 self.continual.as_ref().and_then(|c| {
                     c.read()
@@ -284,9 +402,73 @@ impl AgentLoop {
                 None
             };
 
-            let mut ctx_res =
-                self.context_mgr
-                    .build_context(&history, digest.as_deref(), &live_drops);
+            let snapshot = self.pipeline.snapshot();
+            let specs = snapshot.active_specs(use_progressive_tools);
+            let tool_schema_tokens = ToolStepSnapshot::estimate_schema_tokens(&specs);
+
+            // FreeHand per-turn trailing resource/cache/cost/tape meter (emitted from turn 2+ at tail)
+            let tail_meter: Option<String> = if self.config.loop_cfg.emit_resource_meter
+                && (turn > 1 || working_edit_note.is_some())
+            {
+                let mut lines = Vec::new();
+                if let Some(n) = working_edit_note.take() {
+                    lines.push(n);
+                }
+                if turn > 1 {
+                    let ctx_win = pricing_opt
+                        .map(|p| p.context_window)
+                        .unwrap_or(self.context_mgr.token_budget());
+                    let pct = last_context_tokens
+                        .saturating_mul(100)
+                        .checked_div(ctx_win)
+                        .unwrap_or(0);
+                    let total_in = total_usage
+                        .input_tokens
+                        .saturating_add(total_usage.cache_read_tokens);
+                    let cache_pct = total_usage
+                        .cache_read_tokens
+                        .saturating_mul(100)
+                        .checked_div(total_in)
+                        .unwrap_or(0);
+                    let cost_seg = if pricing_opt.is_some() || total_usage.estimated_cost_usd > 0.0
+                    {
+                        format!(" | ${:.3}", total_usage.estimated_cost_usd)
+                    } else {
+                        String::new()
+                    };
+                    let hidden_tools = snapshot.specs().len().saturating_sub(specs.len());
+                    let disc_seg = if hidden_tools > 0 {
+                        format!(" | tools={}(+{hidden_tools} via tool_search)", specs.len())
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "[harness] turn {turn}/{max_turns} | ctx ~{last_context_tokens}/{ctx_win} ({pct}%) | in {} (cached {}, {cache_pct}%) out {}{cost_seg} | {:.1}s | tape {} | tier={effective_tier}{disc_seg}",
+                        total_usage.input_tokens,
+                        total_usage.cache_read_tokens,
+                        total_usage.output_tokens,
+                        run_started.elapsed().as_secs_f64(),
+                        live_drops.len()
+                    ));
+                }
+                if lines.is_empty() {
+                    None
+                } else {
+                    Some(lines.join("\n"))
+                }
+            } else {
+                None
+            };
+
+            let mut ctx_res = self.context_mgr.build_context_full(
+                &history,
+                digest.as_deref(),
+                &live_drops,
+                tool_schema_tokens,
+                tail_meter.as_deref(),
+                false,
+            );
+            last_context_tokens = ctx_res.estimated_tokens;
             if ctx_res.compacted {
                 any_compacted = true;
                 // Wire `loop.auto_refine_after_compaction` cleanly: distill verified live tape/goal anchor once
@@ -317,11 +499,9 @@ impl AgentLoop {
                 }
             }
 
-            let snapshot = self.pipeline.snapshot();
-            let specs = snapshot.specs();
-
             // True mid-stream TTSR interceptor + cooperative AbortSignal!
             let mut overflow_retried = false;
+            let mut edit_rollback_retried = false;
             let (resp, stream_ttsr_hits) = loop {
                 let (abort_tx, abort_rx) = watch::channel(self.is_externally_aborted());
                 // Forward external UI cancel signal into this turn's provider abort channel!
@@ -399,6 +579,9 @@ impl AgentLoop {
                 }
                 match stream_res {
                     Ok(r) => {
+                        if let Some(ref mut wc) = working_ctx {
+                            let _ = wc.mark_api_accepted(&history);
+                        }
                         let hits = stream_hits.lock().map(|g| g.clone()).unwrap_or_default();
                         break (r, hits);
                     }
@@ -414,14 +597,45 @@ impl AgentLoop {
                             // Aborted mid-stream specifically by a TTSR Interrupt rule!
                             break (crate::providers::ModelResponse::text_only(""), hits);
                         }
-                        if !overflow_retried && is_context_overflow_error(&err.to_string()) {
+                        let err_s = err.to_string();
+                        // FreeHand safety net: if model edited working_context.json and provider
+                        // rejected with HTTP 400/422/unpaired, automatically roll back to `.last_good`!
+                        if !edit_rollback_retried
+                            && working_ctx.as_ref().is_some_and(|w| w.is_edited_pending())
+                            && (err_s.contains("400")
+                                || err_s.contains("422")
+                                || err_s.to_ascii_lowercase().contains("tool_call")
+                                || err_s.to_ascii_lowercase().contains("tool_use"))
+                            && let Some(ref mut wc) = working_ctx
+                            && let Ok(Some(rolled)) = wc.rollback_to_last_good()
+                        {
+                            edit_rollback_retried = true;
+                            edited_history_override = None;
+                            let rb_note = format!(
+                                "[harness] working_context.json edit rejected by provider ({}); rolled back to last good snapshot.",
+                                err_s.chars().take(240).collect::<String>()
+                            );
+                            ctx_res = self.context_mgr.build_context_full(
+                                &rolled,
+                                digest.as_deref(),
+                                &live_drops,
+                                tool_schema_tokens,
+                                Some(&rb_note),
+                                false,
+                            );
+                            continue;
+                        }
+                        if !overflow_retried && is_context_overflow_error(&err_s) {
                             overflow_retried = true;
                             overflow_recoveries += 1;
                             any_compacted = true;
-                            ctx_res = self.context_mgr.build_context_forced_compact(
+                            ctx_res = self.context_mgr.build_context_full(
                                 &history,
                                 digest.as_deref(),
                                 &live_drops,
+                                tool_schema_tokens,
+                                tail_meter.as_deref(),
+                                true,
                             );
                             continue;
                         }
@@ -431,6 +645,26 @@ impl AgentLoop {
             };
 
             total_usage.accumulate(&resp.usage);
+            if resp.usage.input_tokens > 0 {
+                last_context_tokens =
+                    resp.usage
+                        .input_tokens
+                        .saturating_add(resp.usage.cache_read_tokens)
+                        .saturating_add(resp.usage.cache_write_tokens) as usize;
+            }
+            if let Some(ref mut ct) = call_trace {
+                let _ = ct.record_request(
+                    turn,
+                    &self.config.provider.name,
+                    &self.config.provider.model,
+                    effective_tier,
+                    specs.len(),
+                    &ctx_res.messages,
+                    context_edited_by_model,
+                    ctx_res.compacted,
+                    &resp.usage,
+                );
+            }
 
             // Combine mid-stream TTSR hits + post-response scan over finalized tool calls
             let mut hits = stream_ttsr_hits;
@@ -510,7 +744,16 @@ impl AgentLoop {
                 .collect();
 
             // Cross-turn ToolCallLoopGuard: break identical repeated tool loops cleanly!
-            if loop_guard.record_and_check(&limited_calls, 3) && turn < max_turns {
+            // Give read-only polling tools a looser threshold (5) vs mutating tools (3) so frontier
+            // models polling background compute/subagents aren't caged prematurely.
+            let all_read_only = !limited_calls.is_empty()
+                && limited_calls.iter().all(|c| {
+                    snapshot
+                        .get_spec(&c.name)
+                        .is_some_and(|s| s.concurrency_safe)
+                });
+            let repeat_threshold = if is_frontier && all_read_only { 5 } else { 3 };
+            if loop_guard.record_and_check(&limited_calls, repeat_threshold) && turn < max_turns {
                 loop_guard_breaks += 1;
                 let mut s = self
                     .session
@@ -519,7 +762,7 @@ impl AgentLoop {
                 s.append(
                     "message",
                     "user",
-                    "[LOOP GUARD] You have repeated the exact same tool call 3 consecutive times. Change strategy, inspect diagnostics, or conclude with verified findings.",
+                    format!("[LOOP GUARD] You have repeated the exact same tool call {repeat_threshold} consecutive times. Change strategy, inspect diagnostics, or conclude with verified findings."),
                     None,
                     BTreeMap::new(),
                 )?;
@@ -648,7 +891,8 @@ impl AgentLoop {
                             "tool_name".to_string(),
                             serde_json::Value::String(tr.name.clone()),
                         );
-                        s.append("message", "tool", tr.to_json_text(), None, meta)?;
+                        // Store compact model-facing JSON (saves ~15-25% tokens on every tool turn!)
+                        s.append("message", "tool", tr.to_compact_model_text(), None, meta)?;
                     }
                 }
                 all_tool_results.extend(batch_results);

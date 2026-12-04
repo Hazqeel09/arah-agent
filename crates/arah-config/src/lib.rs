@@ -149,6 +149,9 @@ impl Default for ProviderConfig {
 #[serde(default)]
 pub struct LoopConfig {
     pub mode: String,
+    /// Adaptive harness tier (`auto` | `frontier` | `guided`).
+    /// `frontier` uses FreeHand-grade lean prompt + progressive tool disclosure + self-editable context.
+    pub harness_tier: String,
     pub max_turns: usize,
     pub max_tool_calls_per_turn: usize,
     pub max_subagent_depth: usize,
@@ -158,12 +161,26 @@ pub struct LoopConfig {
     pub enable_ttsr: bool,
     pub enable_continual_refine: bool,
     pub auto_refine_after_compaction: bool,
+    /// Keep `tools[]` prefix tiny & byte-identical in `frontier` tier via `tool_search` + `tool_invoke`.
+    pub progressive_tool_disclosure: bool,
+    /// Append compact FreeHand-style per-turn resource/cache/cost/tape meter at tail.
+    pub emit_resource_meter: bool,
+    /// Expose cryptographically guarded `working_context.json` + `.last_good.json` rollback.
+    pub enable_self_editable_context: bool,
+    /// Persist out-of-band SHA-256 content-addressed `CallTrace` outside workspace.
+    pub enable_call_trace: bool,
+    /// Hard cumulative USD spend cap per run (`0.0` = unlimited).
+    pub max_cost_usd: f64,
+    /// Whether automatic threshold compaction runs in `frontier` tier (FreeHand recommends `false`,
+    /// letting frontier models self-manage context unless HTTP 413 overflow forces compaction).
+    pub auto_compact_in_frontier: bool,
 }
 
 impl Default for LoopConfig {
     fn default() -> Self {
         Self {
             mode: "hybrid".to_string(),
+            harness_tier: "auto".to_string(),
             max_turns: 64,
             max_tool_calls_per_turn: 32,
             max_subagent_depth: 3,
@@ -173,8 +190,73 @@ impl Default for LoopConfig {
             enable_ttsr: true,
             enable_continual_refine: true,
             auto_refine_after_compaction: true,
+            progressive_tool_disclosure: true,
+            emit_resource_meter: true,
+            enable_self_editable_context: true,
+            enable_call_trace: true,
+            max_cost_usd: 0.0,
+            auto_compact_in_frontier: false,
         }
     }
+}
+
+/// Resolves effective harness tier (`"frontier"` or `"guided"`) from `loop.mode`,
+/// `loop.harness_tier`, provider name, and model identifier.
+pub fn resolve_harness_tier(
+    mode: &str,
+    tier_cfg: &str,
+    provider: &str,
+    model: &str,
+) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "freehand" | "frontier" => return "frontier",
+        "guided" | "structured" => return "guided",
+        _ => {}
+    }
+    match tier_cfg.trim().to_ascii_lowercase().as_str() {
+        "frontier" | "freehand" => return "frontier",
+        "guided" | "structured" => return "guided",
+        _ => {}
+    }
+    let p = provider.trim().to_ascii_lowercase();
+    if p.starts_with("sub:") {
+        return "frontier";
+    }
+    if p == "ollama" || p == "mock" {
+        return "guided";
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("haiku")
+        || m.contains("mini")
+        || m.contains("nano")
+        || m.contains("flash")
+        || m.contains("small")
+        || m.contains("7b")
+        || m.contains("8b")
+        || m.contains("14b")
+        || m.contains("32b")
+    {
+        return "guided";
+    }
+    if m.contains("opus")
+        || m.contains("sonnet-4")
+        || m.contains("sonnet-5")
+        || m.contains("gpt-5")
+        || m.contains("gpt-6")
+        || m.contains("o3")
+        || m.contains("o4")
+        || m.contains("gemini-2.5-pro")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+        || m.contains("deepseek-r1")
+        || m.contains("deepseek-reasoner")
+        || m.contains("deepseek-v3.2")
+        || m.contains("deepseek-v4")
+        || m.contains("kimi-k2")
+    {
+        return "frontier";
+    }
+    "guided"
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,6 +388,12 @@ pub struct ArahConfig {
     pub strict_training_free: bool,
     pub max_epoch_brief_chars: usize,
     pub lean_toolchain: String,
+    /// Workspace-relative directory for Arah v1.2.0 `PredictionCache`.
+    pub prediction_cache_dir: String,
+    /// Recommended Arah v1.2.0 `Donor.open(..., digest_mode=...)` (`eager` | `parallel` | `on_access`).
+    pub donor_digest_mode: String,
+    /// Require `arah_plan_experiment` / `arah_plan_next_experiment` before correlated compute launches.
+    pub require_experiment_plan_for_compute: bool,
 }
 
 impl Default for ArahConfig {
@@ -319,6 +407,9 @@ impl Default for ArahConfig {
             strict_training_free: true,
             max_epoch_brief_chars: 8000,
             lean_toolchain: "v4.36.0".to_string(),
+            prediction_cache_dir: ".arah-agent/prediction_cache".to_string(),
+            donor_digest_mode: "on_access".to_string(),
+            require_experiment_plan_for_compute: true,
         }
     }
 }
@@ -872,6 +963,47 @@ pub fn validate_config(cfg: &Config, existing: Vec<Diagnostic>) -> Vec<Diagnosti
             DiagnosticSeverity::Error,
             "loop.max_subagent_depth",
             "must be <= 16",
+            "<validate>",
+        ));
+    }
+    let tier_norm = cfg.loop_cfg.harness_tier.trim().to_ascii_lowercase();
+    if !matches!(
+        tier_norm.as_str(),
+        "auto" | "frontier" | "freehand" | "guided" | "structured"
+    ) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.harness_tier",
+            "must be one of 'auto', 'frontier', 'guided'",
+            "<validate>",
+        ));
+    }
+    let mode_norm = cfg.loop_cfg.mode.trim().to_ascii_lowercase();
+    if !matches!(
+        mode_norm.as_str(),
+        "hybrid" | "freehand" | "frontier" | "guided" | "structured"
+    ) {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.mode",
+            "must be one of 'hybrid', 'freehand', 'guided'",
+            "<validate>",
+        ));
+    }
+    if cfg.loop_cfg.max_cost_usd < 0.0 || cfg.loop_cfg.max_cost_usd.is_nan() {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "loop.max_cost_usd",
+            "must be >= 0",
+            "<validate>",
+        ));
+    }
+    let dd_norm = cfg.arah.donor_digest_mode.trim().to_ascii_lowercase();
+    if !matches!(dd_norm.as_str(), "eager" | "parallel" | "on_access") {
+        diags.push(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            "arah.donor_digest_mode",
+            "must be one of 'eager', 'parallel', 'on_access'",
             "<validate>",
         ));
     }

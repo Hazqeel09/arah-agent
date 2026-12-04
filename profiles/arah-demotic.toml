@@ -1,7 +1,7 @@
 # Combined Arah + Demotic + Synergy scientific discovery harness profile.
 [profile]
 name = "arah-demotic"
-description = "Full Arah + Demotic scientific harness with direct Demotic->Arah verified claim bridging, zero-training SE(3) kinematics transactions, donor-leakage guards, and compositional TapeGraphIR verification."
+description = "Full Arah v1.2.0 + Demotic v0.15.0 + Synergy scientific harness with 36 Arah tools, 98 Demotic tools, 14 SHA-256 oracles, 56 Lean-4 proofs, formal kernel verification, CellGemma co-design, and offline-verifiable arah-pce-v1 proof bundles."
 plugins = ["core", "arah", "demotic", "synergy"]
 
 [loop]

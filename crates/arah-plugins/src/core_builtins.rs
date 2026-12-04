@@ -83,16 +83,22 @@ impl Plugin for CoreBuiltinsPlugin {
         let svc = ctx.require::<CoreServices>("core.services", true)?;
         let pipe = Arc::clone(&svc.pipeline);
 
-        // 1. vfs_read
+        // 1. vfs_read (supports line/byte slicing so spilled >32 KiB blobs NEVER re-spill!)
         {
             let vfs = Arc::clone(&svc.vfs);
             pipe.register_tool(
                 ToolSpec {
                     name: "vfs_read".into(),
-                    description: "Read a URI from the Internal VFS (file://, tape://, session://, or plugin scheme).".into(),
+                    description: "Read a URI from the Internal VFS (file://, tape://, session://, arah://, demotic://) with optional line/byte range slicing.".into(),
                     parameters: json!({
                         "type": "object",
-                        "properties": { "uri": { "type": "string", "description": "Internal URI to read" } },
+                        "properties": {
+                            "uri": { "type": "string", "description": "Internal URI to read" },
+                            "start_line": { "type": "integer", "description": "Optional 1-based start line" },
+                            "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line" },
+                            "offset_bytes": { "type": "integer", "description": "Optional 0-based byte offset for large blobs" },
+                            "max_bytes": { "type": "integer", "description": "Maximum bytes to return (default 24000, max 120000)" }
+                        },
                         "required": ["uri"]
                     }),
                     concurrency_safe: true,
@@ -105,8 +111,83 @@ impl Plugin for CoreBuiltinsPlugin {
                             .get("uri")
                             .and_then(Value::as_str)
                             .ok_or_else(|| ArahError::Runtime("vfs_read requires string 'uri'".into()))?;
-                        let content = vfs.read(uri).await?;
-                        Ok(json!({ "uri": uri, "content": content }))
+                        let full = vfs.read(uri).await?;
+                        let total_bytes = full.len();
+                        let start_line = args
+                            .get("start_line")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok());
+                        let end_line = args
+                            .get("end_line")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok());
+                        let offset_bytes = args
+                            .get("offset_bytes")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok());
+                        let max_bytes = args
+                            .get("max_bytes")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .map(|n| n.clamp(256, 120_000));
+
+                        if start_line.is_some() || end_line.is_some() {
+                            let lines: Vec<&str> = full.lines().collect();
+                            let total_lines = lines.len();
+                            let s = start_line.unwrap_or(1).max(1);
+                            let e = end_line.unwrap_or(total_lines).min(total_lines);
+                            let mut slice = if s <= e && s <= total_lines {
+                                lines[(s - 1)..e].join("\n")
+                            } else {
+                                String::new()
+                            };
+                            let cap = max_bytes.unwrap_or(24_000);
+                            let mut truncated = e < total_lines;
+                            if slice.len() > cap {
+                                let mut cut = cap;
+                                while cut > 0 && !slice.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                slice.truncate(cut);
+                                truncated = true;
+                            }
+                            return Ok(json!({
+                                "uri": uri,
+                                "content": slice,
+                                "start_line": s,
+                                "end_line": e,
+                                "total_lines": total_lines,
+                                "total_bytes": total_bytes,
+                                "truncated": truncated,
+                                "next_start_line": if e < total_lines { Some(e + 1) } else { None },
+                            }));
+                        }
+
+                        if offset_bytes.is_some() || max_bytes.is_some() || total_bytes > 24_000 {
+                            let off = offset_bytes.unwrap_or(0).min(total_bytes);
+                            let mut start = off;
+                            while start < total_bytes && !full.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            let cap = max_bytes.unwrap_or(24_000);
+                            let mut end = start.saturating_add(cap).min(total_bytes);
+                            while end > start && !full.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let slice = &full[start..end];
+                            let truncated = end < total_bytes;
+                            return Ok(json!({
+                                "uri": uri,
+                                "content": slice,
+                                "offset_bytes": start,
+                                "returned_bytes": slice.len(),
+                                "total_bytes": total_bytes,
+                                "truncated": truncated,
+                                "next_offset_bytes": if truncated { Some(end) } else { None },
+                            }));
+                        }
+
+                        Ok(json!({ "uri": uri, "content": full }))
                     })
                 }),
             )?;
@@ -168,8 +249,26 @@ impl Plugin for CoreBuiltinsPlugin {
                     parameters: json!({
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string" },
-                            "edits": { "type": "array" }
+                            "path": { "type": "string", "description": "Workspace-relative file path" },
+                            "edits": {
+                                "type": "array",
+                                "description": "Non-overlapping line-range edits anchored by [N#TAG] tags from hashline_read or grep_search",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start_line": { "type": "integer", "description": "1-based start line number" },
+                                        "start_tag": { "type": "string", "description": "4-hex BLAKE2s tag for start_line" },
+                                        "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line (defaults to start_line)" },
+                                        "end_tag": { "type": "string", "description": "Optional 4-hex tag for end_line" },
+                                        "new_lines": {
+                                            "type": "array",
+                                            "items": { "type": "string" },
+                                            "description": "Replacement lines (empty array deletes the span)"
+                                        }
+                                    },
+                                    "required": ["start_line", "start_tag", "new_lines"]
+                                }
+                            }
                         },
                         "required": ["path", "edits"]
                     }),
@@ -304,13 +403,14 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
-        // 3d. grep_search (native Rust concurrency-safe regex search returning Hashline-ready [N#TAG] hits)
+        // 3d. grep_search (native Rust concurrency-safe regex search returning & recording Hashline-ready [N#TAG] hits)
         {
             let ws = svc.workspace.clone();
+            let ed = Arc::clone(&svc.editor);
             pipe.register_tool(
                 ToolSpec {
                     name: "grep_search".into(),
-                    description: "Fast native Rust concurrency-safe regex search across workspace files returning Hashline-tagged [line#TAG] matches.".into(),
+                    description: "Fast native Rust concurrency-safe regex search across workspace files returning Hashline-tagged [line#TAG] matches recorded as seen for immediate hashline_edit.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -326,6 +426,7 @@ impl Plugin for CoreBuiltinsPlugin {
                 },
                 Arc::new(move |args| {
                     let ws = ws.clone();
+                    let ed = Arc::clone(&ed);
                     Box::pin(async move {
                         let pat = args
                             .get("pattern")
@@ -335,6 +436,7 @@ impl Plugin for CoreBuiltinsPlugin {
                             .map_err(|e| ArahError::Runtime(format!("invalid regex '{pat}': {e}")))?;
                         let ext_filter = args
                             .get("extension")
+                            .or_else(|| args.get("ext"))
                             .and_then(Value::as_str)
                             .map(|s| s.trim_start_matches('.').to_ascii_lowercase());
                         let max_matches = args
@@ -355,6 +457,7 @@ impl Plugin for CoreBuiltinsPlugin {
                         };
 
                         let mut matches = Vec::new();
+                        let mut seen_records: Vec<(String, usize, String)> = Vec::new();
                         let mut truncated = false;
                         walk_workspace_files(&search_root, &mut |path| {
                             if matches.len() >= max_matches {
@@ -388,6 +491,7 @@ impl Plugin for CoreBuiltinsPlugin {
                                 if re.is_match(line) {
                                     let lineno = idx + 1;
                                     let tag = compute_line_tag(line);
+                                    seen_records.push((rel.clone(), lineno, tag.clone()));
                                     matches.push(json!({
                                         "path": rel,
                                         "line": lineno,
@@ -402,6 +506,11 @@ impl Plugin for CoreBuiltinsPlugin {
                                 }
                             }
                         });
+                        if let Ok(mut guard) = ed.lock() {
+                            for (rel, lineno, tag) in seen_records {
+                                let _ = guard.record_seen_line(&rel, lineno, &tag);
+                            }
+                        }
                         Ok(json!({
                             "pattern": pat,
                             "count": matches.len(),
@@ -519,7 +628,7 @@ impl Plugin for CoreBuiltinsPlugin {
             )?;
         }
 
-        // 5. shell_run
+        // 5. shell_run (FreeHand model-set timeout 1..=86400s, UI description, 40K middle-truncate spill)
         {
             let ws = svc.workspace.clone();
             let allow_shell = config.security.allow_shell_tool;
@@ -527,12 +636,13 @@ impl Plugin for CoreBuiltinsPlugin {
             pipe.register_tool(
                 ToolSpec {
                     name: "shell_run".into(),
-                    description: "Execute a local shell command with timeout and automatic subprocess cleanup.".into(),
+                    description: "Run a shell command in workspace with model-set timeout (1..86400s, default 120s). Long output is middle-truncated with full log saved on disk.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
-                            "command": { "type": "string" },
-                            "timeout_s": { "type": "number" }
+                            "command": { "type": "string", "description": "Shell command to execute" },
+                            "timeout_s": { "type": "number", "description": "Seconds before kill (1..=86400, default 120)" },
+                            "description": { "type": "string", "description": "Short 5-10 word UI activity summary" }
                         },
                         "required": ["command"]
                     }),
@@ -562,9 +672,327 @@ impl Plugin for CoreBuiltinsPlugin {
                         let timeout_s = args
                             .get("timeout_s")
                             .and_then(Value::as_f64)
-                            .unwrap_or(60.0);
-                        let out = LocalComputeDriver.run_command(cmd, &ws, timeout_s).await?;
-                        Ok(serde_json::to_value(out)?)
+                            .unwrap_or(120.0)
+                            .clamp(1.0, 86_400.0);
+                        let mut out = LocalComputeDriver.run_command(cmd, &ws, timeout_s).await?;
+                        let mut saved_output_path: Option<String> = None;
+                        const MAX_SHELL_CHARS: usize = 40_000;
+                        let stdout_chars = out.stdout.chars().count();
+                        let stderr_chars = out.stderr.chars().count();
+                        if stdout_chars > MAX_SHELL_CHARS || stderr_chars > MAX_SHELL_CHARS {
+                            let out_dir = ws.join(".arah-agent").join("outputs");
+                            if fs::create_dir_all(&out_dir).is_ok() {
+                                let ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0);
+                                let log_path = out_dir.join(format!("shell_{ts}.log"));
+                                let combined = format!(
+                                    "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
+                                    out.stdout, out.stderr
+                                );
+                                if fs::write(&log_path, combined).is_ok() {
+                                    saved_output_path = Some(log_path.display().to_string());
+                                }
+                            }
+                            let hint = saved_output_path
+                                .as_deref()
+                                .unwrap_or("(output truncated)");
+                            if stdout_chars > MAX_SHELL_CHARS {
+                                out.stdout =
+                                    middle_truncate_text(&out.stdout, MAX_SHELL_CHARS, hint);
+                            }
+                            if stderr_chars > MAX_SHELL_CHARS {
+                                out.stderr =
+                                    middle_truncate_text(&out.stderr, MAX_SHELL_CHARS, hint);
+                            }
+                        }
+                        let mut val = serde_json::to_value(&out)?;
+                        if let Some(p) = saved_output_path
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert("full_output_path".into(), Value::String(p));
+                        }
+                        Ok(val)
+                    })
+                }),
+            )?;
+        }
+
+        // 5b. tool_search (Zero-prefix-bust progressive tool discovery across all plugins!)
+        {
+            let pipe_ref = Arc::clone(&svc.pipeline);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "tool_search".into(),
+                    description: "Search all registered tools (core, Arah v1.2.0, Demotic v0.15.0, Synergy, external plugins) by keyword or plugin name and return schemas without busting prompt cache.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Keywords or tool name fragment (empty lists top tools)" },
+                            "owner": { "type": "string", "description": "Optional plugin filter: core | arah | demotic | synergy" },
+                            "include_schemas": { "type": "boolean", "description": "Include full JSON parameter schemas (default true)" },
+                            "limit": { "type": "integer", "description": "Max tools to return (default 12, max 50)" }
+                        }
+                    }),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let pipe_ref = Arc::clone(&pipe_ref);
+                    Box::pin(async move {
+                        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                        let owner = args.get("owner").and_then(Value::as_str);
+                        let include_schemas = args
+                            .get("include_schemas")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let limit = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(12)
+                            .clamp(1, 50);
+                        let found = pipe_ref.search_specs(query, owner, limit);
+                        let total = pipe_ref.list_specs().len();
+                        let items: Vec<Value> = found
+                            .into_iter()
+                            .map(|s| {
+                                if include_schemas {
+                                    json!({
+                                        "name": s.name,
+                                        "owner": s.owner_plugin,
+                                        "concurrency_safe": s.concurrency_safe,
+                                        "description": s.description,
+                                        "parameters": s.parameters,
+                                    })
+                                } else {
+                                    json!({
+                                        "name": s.name,
+                                        "owner": s.owner_plugin,
+                                        "description": s.description,
+                                    })
+                                }
+                            })
+                            .collect();
+                        Ok(json!({
+                            "total_registered_tools": total,
+                            "returned": items.len(),
+                            "tools": items,
+                            "hint": "Call any discovered tool via tool_invoke(name=..., arguments={...}). All monotonic guards and sandboxes apply identically."
+                        }))
+                    })
+                }),
+            )?;
+        }
+
+        // 5c. tool_invoke (Dispatches any discovered tool through the SAME monotonic-guarded pipeline!)
+        {
+            let pipe_ref = Arc::clone(&svc.pipeline);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "tool_invoke".into(),
+                    description: "Invoke any registered tool discovered via tool_search by name and JSON arguments, enforcing all monotonic guards and Verifier sandboxes.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Exact registered tool name" },
+                            "arguments": { "type": "object", "description": "JSON arguments object for the target tool" }
+                        },
+                        "required": ["name"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let pipe_ref = Arc::clone(&pipe_ref);
+                    Box::pin(async move {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| ArahError::Runtime("tool_invoke requires string 'name'".into()))?
+                            .trim()
+                            .to_string();
+                        if name == "tool_invoke" {
+                            return Err(ArahError::Security("recursive tool_invoke is disallowed".into()));
+                        }
+                        let inner_args = args
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let snap = pipe_ref.snapshot();
+                        if !snap.has_tool(&name) {
+                            return Err(ArahError::Runtime(format!(
+                                "unknown tool '{name}'; call tool_search to discover registered tools"
+                            )));
+                        }
+                        let req = ToolCallRequest {
+                            call_id: format!("inv_{}", uuid::Uuid::new_v4().simple()),
+                            name: name.clone(),
+                            arguments: inner_args,
+                        };
+                        let res = pipe_ref.execute_one(&snap, req).await;
+                        if res.ok {
+                            Ok(res.output)
+                        } else if let Some(guard) = res.blocked_by {
+                            Err(ArahError::Security(format!(
+                                "blocked by monotonic guard '{guard}': {}",
+                                res.error.unwrap_or_default()
+                            )))
+                        } else {
+                            Err(ArahError::Runtime(
+                                res.error.unwrap_or_else(|| format!("tool '{name}' failed")),
+                            ))
+                        }
+                    })
+                }),
+            )?;
+        }
+
+        // 5d. context_manage (FreeHand model-owned context inspection & Tape-safe checkpoint compaction)
+        {
+            let vfs = Arc::clone(&svc.vfs);
+            let tape = Arc::clone(&svc.tape);
+            pipe.register_tool(
+                ToolSpec {
+                    name: "context_manage".into(),
+                    description: "Inspect or compact your active session context (preserving live non-Markov Tape UIDs and KV-cache prefix stability).".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["status", "inspect", "compact_now"],
+                                "description": "status: sizes & working_context.json path; inspect: message index/token table; compact_now: persist a Tape-safe compaction checkpoint"
+                            },
+                            "summary": {
+                                "type": "string",
+                                "description": "Optional model-authored summary for action='compact_now'"
+                            }
+                        },
+                        "required": ["action"]
+                    }),
+                    concurrency_safe: false,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(move |args| {
+                    let vfs = Arc::clone(&vfs);
+                    let tape = Arc::clone(&tape);
+                    Box::pin(async move {
+                        let action = args
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("status");
+                        let Some(sess_arc) = vfs.primary_session() else {
+                            return Ok(json!({ "ok": false, "note": "no active session attached" }));
+                        };
+                        let live_uids: Vec<String> = tape
+                            .read()
+                            .map(|t| t.live_drop_uids().into_iter().collect())
+                            .unwrap_or_default();
+                        match action {
+                            "status" => {
+                                let s = sess_arc
+                                    .read()
+                                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                                let msgs = s.derive_model_messages(None)?;
+                                let est_tokens: usize = msgs
+                                    .iter()
+                                    .map(arah_core::ContextManager::estimate_message_tokens)
+                                    .sum();
+                                let wc_path = arah_core::WorkingContextBridge::new(
+                                    s.session_dir(),
+                                    s.session_id(),
+                                )
+                                .path()
+                                .display()
+                                .to_string();
+                                Ok(json!({
+                                    "session_id": s.session_id(),
+                                    "message_count": msgs.len(),
+                                    "estimated_tokens": est_tokens,
+                                    "live_tape_uids": live_uids,
+                                    "working_context_path": wc_path,
+                                }))
+                            }
+                            "inspect" => {
+                                let s = sess_arc
+                                    .read()
+                                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                                let msgs = s.derive_model_messages(None)?;
+                                let rows: Vec<Value> = msgs
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, m)| {
+                                        let preview: String = m
+                                            .content
+                                            .replace('\n', " ")
+                                            .chars()
+                                            .take(96)
+                                            .collect();
+                                        json!({
+                                            "index": idx,
+                                            "role": m.role,
+                                            "tool_name": m.tool_name,
+                                            "est_tokens": arah_core::ContextManager::estimate_message_tokens(m),
+                                            "preview": preview,
+                                        })
+                                    })
+                                    .collect();
+                                Ok(json!({
+                                    "message_count": rows.len(),
+                                    "live_tape_uids": live_uids,
+                                    "messages": rows,
+                                }))
+                            }
+                            "compact_now" => {
+                                let mut s = sess_arc
+                                    .write()
+                                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                                let before = s.derive_model_messages(None)?;
+                                let before_tokens: usize = before
+                                    .iter()
+                                    .map(arah_core::ContextManager::estimate_message_tokens)
+                                    .sum();
+                                let mut summary = args
+                                    .get("summary")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "[COMPACTION CHECKPOINT] Condensed {} prior messages (~{before_tokens} est tokens).",
+                                            before.len()
+                                        )
+                                    });
+                                if !live_uids.is_empty()
+                                    && !live_uids.iter().all(|u| summary.contains(u))
+                                {
+                                    summary.push_str(&format!(
+                                        "\nLive non-Markov tape UIDs: {}",
+                                        live_uids.join(", ")
+                                    ));
+                                }
+                                let entry = s.append_compaction_checkpoint(summary, &live_uids)?;
+                                let after = s.derive_model_messages(None)?;
+                                let after_tokens: usize = after
+                                    .iter()
+                                    .map(arah_core::ContextManager::estimate_message_tokens)
+                                    .sum();
+                                Ok(json!({
+                                    "checkpoint_entry_id": entry.id,
+                                    "before_messages": before.len(),
+                                    "after_messages": after.len(),
+                                    "before_tokens": before_tokens,
+                                    "after_tokens": after_tokens,
+                                    "preserved_tape_uids": live_uids,
+                                }))
+                            }
+                            other => Err(ArahError::Runtime(format!(
+                                "unknown context_manage action '{other}' (expected status|inspect|compact_now)"
+                            ))),
+                        }
                     })
                 }),
             )?;
@@ -1120,6 +1548,18 @@ impl Plugin for CoreBuiltinsPlugin {
         }))?;
         Ok(())
     }
+}
+
+fn middle_truncate_text(s: &str, max_chars: usize, saved_hint: &str) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let half = max_chars / 2;
+    let head: String = s.chars().take(half).collect();
+    let tail: String = s.chars().skip(total.saturating_sub(half)).collect();
+    let omitted = total.saturating_sub(half * 2);
+    format!("{head}\n...[omitted {omitted} chars; full output: {saved_hint}]...\n{tail}")
 }
 
 fn walk_workspace_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
