@@ -3,9 +3,11 @@
 //! ANSI-aware visible width & truncation, and sanitized terminal OSC emitters
 //! (OSC 7 CWD, OSC 8 hyperlinks, OSC 9;4 progress, OSC 52 clipboard, OSC 7501 program status).
 
+use std::borrow::Cow;
+
 use base64_lite::encode_base64;
 use serde::{Deserialize, Serialize};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,21 +369,32 @@ impl ResolvedTheme {
     }
 
     /// Renders `content` inside `bg_sgr` across exact `width` display columns,
-    /// re-opening `bg_sgr` after any internal `\x1b[0m` / `\x1b[m` reset (`oh-my-pi` `fillRow`
-    /// technique) and padding remaining columns with spaces inside `bg_sgr` before closing
-    /// with `\x1b[0m`. No-op padding when `bg_sgr` is empty (e.g. `ColorCapability::None`).
+    /// normalizing `\t` (4 spaces) and stripping `\r`/`\n`, re-opening `bg_sgr` after any
+    /// internal SGR background reset (`\x1b[0m`, `\x1b[m`, `\x1b[49m`, or composite
+    /// `\x1b[0;...m` / `\x1b[...;49m`), and padding remaining columns with spaces inside
+    /// `bg_sgr` before closing with `\x1b[0m`. No-op padding when `bg_sgr` is empty.
     pub fn fill_bg_line(&self, bg_sgr: &str, content: &str, width: usize) -> String {
         if width == 0 {
             return String::new();
         }
-        let clipped = truncate_ansi_to_width(content, width);
+        let normalized: Cow<'_, str> = if content.contains(['\t', '\r', '\n']) {
+            let mut s = String::with_capacity(content.len());
+            for ch in content.chars() {
+                match ch {
+                    '\t' => s.push_str("    "),
+                    '\r' | '\n' => {}
+                    _ => s.push(ch),
+                }
+            }
+            Cow::Owned(s)
+        } else {
+            Cow::Borrowed(content)
+        };
+        let clipped = truncate_ansi_to_width(&normalized, width);
         if bg_sgr.is_empty() || self.is_plain() {
             return clipped;
         }
-        let reopen = format!("\x1b[0m{bg_sgr}");
-        let reopened = clipped
-            .replace("\x1b[0m", &reopen)
-            .replace("\x1b[m", &reopen);
+        let reopened = reopen_bg_on_sgr_resets(&clipped, bg_sgr);
         let vis = visible_width(&clipped);
         let pad = width.saturating_sub(vis);
         let reset = if self.reset_sgr.is_empty() {
@@ -419,25 +432,206 @@ pub fn sanitize_osc_param(raw: &str) -> String {
         .collect()
 }
 
-/// Like `sanitize_osc_param`, but expands `\t` into 4 spaces FIRST so code blocks and
-/// unified diffs preserve indentation cleanly without raw tab width drift!
-pub fn sanitize_display_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if c == '\t' {
-            out.push_str("    ");
+/// Returns the byte length of the ANSI escape sequence starting at byte 0 of `s`
+/// (where `s` starts with `'\x1b'`). Parses CSI (`\x1b[...@-~`), OSC (`\x1b]...\x07`
+/// or `\x1b\\`), DCS/PM/APC strings, 3-byte charset designators, and 2-byte ESC sequences.
+fn ansi_escape_len(s: &str) -> usize {
+    let mut chars = s.char_indices().peekable();
+    let Some((_, '\x1b')) = chars.next() else {
+        return 0;
+    };
+    match chars.peek().copied() {
+        Some((_, '[')) => {
+            chars.next();
+            for (idx, sc) in chars.by_ref() {
+                if ('@'..='~').contains(&sc) {
+                    return idx + sc.len_utf8();
+                }
+            }
+            s.len()
+        }
+        Some((_, ']' | 'P' | '^' | '_')) => {
+            chars.next();
+            while let Some((idx, sc)) = chars.next() {
+                if sc == '\x07' {
+                    return idx + 1;
+                }
+                if sc == '\x1b'
+                    && let Some(&(next_idx, '\\')) = chars.peek()
+                {
+                    return next_idx + 1;
+                }
+            }
+            s.len()
+        }
+        Some((idx, ch)) => {
+            chars.next();
+            if matches!(ch, '(' | ')' | '*' | '+' | '#' | '%' | ' ')
+                && let Some((next_idx, next_ch)) = chars.next()
+            {
+                return next_idx + next_ch.len_utf8();
+            }
+            idx + ch.len_utf8()
+        }
+        None => 1,
+    }
+}
+
+/// Returns `true` if a CSI SGR parameter string resets the background color
+/// (empty reset `\x1b[m`, `0`, or `49` as a semicolon-delimited SGR code, skipping
+/// 256-color / RGB sub-arguments of `38`/`48`/`58`).
+fn sgr_resets_bg(params: &str) -> bool {
+    if params.is_empty() {
+        return true;
+    }
+    if !params
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut i = 0usize;
+    while i < parts.len() {
+        let p = parts[i];
+        if matches!(p, "38" | "48" | "58") {
+            match parts.get(i + 1).copied() {
+                Some("5") => {
+                    i += 3;
+                    continue;
+                }
+                Some("2") => {
+                    i += 5;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if p.is_empty() || p == "49" || p.bytes().all(|b| b == b'0') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn reopen_bg_on_sgr_resets(ansi: &str, bg_sgr: &str) -> String {
+    let mut out = String::with_capacity(ansi.len() + bg_sgr.len() * 2);
+    let mut rest = ansi;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
+            let esc_len = ansi_escape_len(rest);
+            let seq = &rest[..esc_len];
+            out.push_str(seq);
+            if let Some(body) = seq.strip_prefix("\x1b[")
+                && let Some(params) = body.strip_suffix('m')
+                && sgr_resets_bg(params)
+            {
+                out.push_str(bg_sgr);
+            }
+            rest = &rest[esc_len..];
             continue;
         }
-        let code = c as u32;
-        if code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code) {
-            out.push(c);
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        out.push_str(&rest[..seg_end]);
+        rest = &rest[seg_end..];
+    }
+    out
+}
+
+/// Returns the leading display cluster (base char plus combining marks, VS15/VS16,
+/// emoji skin-tone modifiers, ZWJ chains, or Regional Indicator flag pair) from a
+/// non-empty plain string so truncation and horizontal slicing never split ZWJ/VS16 glyphs.
+pub(crate) fn next_display_cluster(s: &str) -> &str {
+    let mut iter = s.char_indices().peekable();
+    let Some((_, first)) = iter.next() else {
+        return "";
+    };
+    let mut end = first.len_utf8();
+
+    if ('\u{1F1E6}'..='\u{1F1FF}').contains(&first)
+        && let Some(&(ri_idx, ri_ch)) = iter.peek()
+        && ('\u{1F1E6}'..='\u{1F1FF}').contains(&ri_ch)
+    {
+        iter.next();
+        end = ri_idx + ri_ch.len_utf8();
+    }
+
+    while let Some(&(idx, ch)) = iter.peek() {
+        if ch == '\u{200D}' {
+            iter.next();
+            end = idx + ch.len_utf8();
+            if let Some((next_idx, next_ch)) = iter.next() {
+                end = next_idx + next_ch.len_utf8();
+            }
+            continue;
         }
+        let extends_cluster = ch == '\u{FE0F}'
+            || ch == '\u{FE0E}'
+            || ch == '\u{20E3}'
+            || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
+            || ('\u{E0020}'..='\u{E007F}').contains(&ch)
+            || (ch != '\t'
+                && ch != '\n'
+                && ch != '\r'
+                && !ch.is_control()
+                && UnicodeWidthChar::width(ch) == Some(0));
+        if extends_cluster {
+            iter.next();
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &s[..end]
+}
+
+fn plain_segment_width(segment: &str) -> usize {
+    if !segment.contains('\t') {
+        return UnicodeWidthStr::width(segment);
+    }
+    let mut total = 0usize;
+    let mut first = true;
+    for part in segment.split('\t') {
+        if !first {
+            total += 4;
+        }
+        total += UnicodeWidthStr::width(part);
+        first = false;
+    }
+    total
+}
+
+/// Strips full ANSI CSI (`\x1b[...@-~`), OSC (`\x1b]...\x07` or `\x1b\\`), and 2-byte ESC
+/// sequences plus raw C0/DEL/C1 control bytes while expanding `\t` into 4 spaces so code
+/// blocks and unified diffs preserve indentation cleanly without escape leftovers or tab drift.
+pub fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
+            let skip = ansi_escape_len(rest);
+            rest = &rest[skip..];
+            continue;
+        }
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        for c in rest[..seg_end].chars() {
+            if c == '\t' {
+                out.push_str("    ");
+                continue;
+            }
+            let code = c as u32;
+            if code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code) {
+                out.push(c);
+            }
+        }
+        rest = &rest[seg_end..];
     }
     out
 }
 
 /// Truncates a plain (non-ANSI) string cleanly to `max_cols` display columns using
-/// `unicode-width`, appending `…` when truncated. Safe on CJK, emoji, and narrow widths.
+/// `unicode-width`, appending `…` when truncated. Safe on CJK, ZWJ/VS16 emoji, and narrow widths.
 pub fn truncate_to_width(text: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
@@ -450,13 +644,16 @@ pub fn truncate_to_width(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     let budget = max_cols.saturating_sub(1);
-    for ch in clean.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+    let mut rest = clean.as_str();
+    while !rest.is_empty() {
+        let cluster = next_display_cluster(rest);
+        let w = plain_segment_width(cluster);
         if used + w > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(cluster);
         used += w;
+        rest = &rest[cluster.len()..];
     }
     if max_cols >= 1 {
         out.push('…');
@@ -475,67 +672,53 @@ pub fn scroll_tail_to_width(text: &str, max_cols: usize) -> String {
         return clean;
     }
     let budget = max_cols.saturating_sub(1);
-    let mut rev_chars = Vec::new();
+    let mut clusters = Vec::new();
+    let mut rest = clean.as_str();
+    while !rest.is_empty() {
+        let cluster = next_display_cluster(rest);
+        clusters.push(cluster);
+        rest = &rest[cluster.len()..];
+    }
+    let mut rev_clusters = Vec::new();
     let mut used = 0usize;
-    for ch in clean.chars().rev() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for &cluster in clusters.iter().rev() {
+        let w = plain_segment_width(cluster);
         if used + w > budget {
             break;
         }
-        rev_chars.push(ch);
+        rev_clusters.push(cluster);
         used += w;
     }
-    rev_chars.reverse();
-    let mut out = String::with_capacity(rev_chars.len() + 3);
+    rev_clusters.reverse();
+    let mut out = String::with_capacity(clean.len().min(max_cols * 4) + 3);
     out.push('…');
-    for ch in rev_chars {
-        out.push(ch);
+    for cluster in rev_clusters {
+        out.push_str(cluster);
     }
     out
 }
 
-/// Computes display width of a plain string using `unicode-width`.
+/// Computes display width of a plain string using `UnicodeWidthStr::width` (expanding `\t`
+/// as 4 columns) so ZWJ and VS16 emoji measure accurately.
 pub fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum()
+    plain_segment_width(text)
 }
 
 /// Computes visible terminal column width of a string that MAY contain ANSI CSI (`\x1b[...m`)
-/// and OSC (`\x1b]...ST` / `\x07`) escape sequences.
+/// and OSC (`\x1b]...ST` / `\x07`) escape sequences, measuring plain segments with
+/// `UnicodeWidthStr::width` (expanding `\t` as 4 columns).
 pub fn visible_width(ansi: &str) -> usize {
     let mut width = 0usize;
-    let mut chars = ansi.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some(&'[') => {
-                    chars.next();
-                    for sc in chars.by_ref() {
-                        if ('@'..='~').contains(&sc) {
-                            break;
-                        }
-                    }
-                }
-                Some(&']') => {
-                    chars.next();
-                    while let Some(sc) = chars.next() {
-                        if sc == '\x07' {
-                            break;
-                        }
-                        if sc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    let _ = chars.next();
-                }
-            }
+    let mut rest = ansi;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
+            let skip = ansi_escape_len(rest);
+            rest = &rest[skip..];
             continue;
         }
-        width += UnicodeWidthChar::width(c).unwrap_or(0);
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        width += plain_segment_width(&rest[..seg_end]);
+        rest = &rest[seg_end..];
     }
     width
 }
@@ -550,48 +733,33 @@ pub fn truncate_ansi_to_width(ansi: &str, max_cols: usize) -> String {
     let mut out = String::with_capacity(ansi.len());
     let mut used = 0usize;
     let mut had_escape = false;
-    let mut chars = ansi.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
+    let mut rest = ansi;
+    while !rest.is_empty() {
+        if rest.starts_with('\x1b') {
             had_escape = true;
-            out.push(c);
-            match chars.peek() {
-                Some(&'[') => {
-                    out.push(chars.next().unwrap());
-                    for sc in chars.by_ref() {
-                        out.push(sc);
-                        if ('@'..='~').contains(&sc) {
-                            break;
-                        }
-                    }
-                }
-                Some(&']') => {
-                    out.push(chars.next().unwrap());
-                    while let Some(sc) = chars.next() {
-                        out.push(sc);
-                        if sc == '\x07' {
-                            break;
-                        }
-                        if sc == '\x1b' && chars.peek() == Some(&'\\') {
-                            out.push(chars.next().unwrap());
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(sc) = chars.next() {
-                        out.push(sc);
-                    }
-                }
-            }
+            let esc_len = ansi_escape_len(rest);
+            out.push_str(&rest[..esc_len]);
+            rest = &rest[esc_len..];
             continue;
         }
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > max_cols {
+        let seg_end = rest.find('\x1b').unwrap_or(rest.len());
+        let mut seg = &rest[..seg_end];
+        let mut clipped = false;
+        while !seg.is_empty() {
+            let cluster = next_display_cluster(seg);
+            let w = plain_segment_width(cluster);
+            if used + w > max_cols {
+                clipped = true;
+                break;
+            }
+            out.push_str(cluster);
+            used += w;
+            seg = &seg[cluster.len()..];
+        }
+        if clipped {
             break;
         }
-        out.push(c);
-        used += w;
+        rest = &rest[seg_end..];
     }
     if had_escape {
         out.push_str("\x1b]8;;\x1b\\\x1b[0m");

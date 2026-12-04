@@ -39,7 +39,7 @@ pub use markdown::{
     BRAILLE_SPINNER, DetailLevel, ProofTier, ToolCardData, UserMessageMeta, render_compact_header,
     render_context_bar, render_markdown, render_refinement_card, render_thinking_block,
     render_tool_card, render_tool_card_compressed, render_unified_diff, render_user_message,
-    render_user_message_card, render_welcome_header,
+    render_user_message_card, render_welcome_header, user_message_will_fold,
 };
 pub use renderer::{
     DEC_2026_BEGIN, DEC_2026_END, DirtyFlags, NonBlockingRenderer, SlotState, SpeculativeSlot,
@@ -49,10 +49,11 @@ pub use selector::{
     run_secret_prompt, run_secret_prompt_interactive, run_text_prompt,
 };
 pub use terminal::{
-    BannerGroup, DockBanner, DockFrame, FooterSegment, InlineDock, SemanticTone, TerminalGuard,
-    build_composer_dock_frame, build_composer_dock_frame_bounded, build_composer_dock_frame_rich,
-    emergency_restore_terminal, highlight_composer_row, normalize_crlf, terminal_restore_sequence,
-    terminal_restore_sequence_for, terminal_size_clamped,
+    AltScreenGuard, BannerGroup, DockBanner, DockFrame, FooterSegment, InlineDock, SemanticTone,
+    TerminalGuard, build_composer_dock_frame, build_composer_dock_frame_bounded,
+    build_composer_dock_frame_rich, emergency_restore_terminal, highlight_composer_row,
+    normalize_crlf, terminal_restore_sequence, terminal_restore_sequence_for,
+    terminal_size_clamped,
 };
 pub use theme::{
     ColorCapability, ResolvedTheme, display_width, osc7_cwd, osc8_hyperlink, osc9_4_progress,
@@ -778,9 +779,9 @@ mod tests {
             },
             80,
         );
-        assert!(e_big_bash.contains("row_40"));
-        assert!(!e_big_bash.contains("row_41"));
-        assert!(e_big_bash.contains("... 10 more lines (Ctrl+O for full)"));
+        assert!(e_big_bash.contains("... 10 earlier lines (Ctrl+O for full)"));
+        assert!(e_big_bash.contains("row_11") && e_big_bash.contains("row_50"));
+        assert!(!e_big_bash.contains("row_10"));
 
         // Read / generic: head 3 in Details + cap 30 in Expanded
         let read_out = (1..=8)
@@ -1130,5 +1131,314 @@ mod tests {
         assert_eq!(find_slash_command_suggestion("/zzzzzzzz", &cmds), None);
         assert_eq!(find_slash_command_suggestion("/usr/bin", &cmds), None);
         assert_eq!(find_slash_command_suggestion("/theme", &cmds), None);
+    }
+
+    #[test]
+    fn iter5_sanitize_display_text_fill_bg_line_and_emoji_widths() {
+        // Full CSI, OSC (BEL + ST), and 2-byte ESC stripping with zero leftovers
+        assert_eq!(sanitize_display_text("\x1b[32mok\x1b[0m"), "ok");
+        assert_eq!(
+            sanitize_display_text("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(
+            sanitize_display_text("\x1b]0;title\x07clean\x1b7\x1b8"),
+            "clean"
+        );
+
+        // UnicodeWidthStr-based ZWJ/VS16 emoji + tab (4-col) width math
+        assert_eq!(display_width("👨‍👩‍👧‍👦"), 2);
+        assert_eq!(display_width("❤️"), 2);
+        assert_eq!(display_width("a\tb"), 6);
+        assert_eq!(visible_width("\x1b[32m👨‍👩‍👧‍👦 ❤️\x1b[0m"), 5);
+
+        // fill_bg_line: tabs -> 4 spaces, strips CR/LF, re-opens bg on \x1b[49m and \x1b[0;32m
+        let dark = ResolvedTheme::resolve("dark");
+        let bg = &dark.user_bg_sgr;
+        let filled = dark.fill_bg_line(bg, "a\t\x1b[0;32mok\x1b[49m 👨‍👩‍👧‍👦\r\n", 24);
+        assert_eq!(visible_width(&filled), 24);
+        assert!(!filled.contains('\t') && !filled.contains('\r') && !filled.contains('\n'));
+        assert!(filled.contains(&format!("\x1b[0;32m{bg}")));
+        assert!(filled.contains(&format!("\x1b[49m{bg}")));
+        assert!(filled.ends_with("\x1b[0m"));
+
+        // TrueColor SGR with RGB channel `0` (e.g. light warn_sgr) must NOT trigger bg reopen
+        let light = ResolvedTheme::resolve("light");
+        let lf = light.fill_bg_line(&light.user_bg_sgr, &format!("{}warn", light.warn_sgr), 12);
+        assert!(!lf.contains(&format!("{}{}", light.warn_sgr, light.user_bg_sgr)));
+        assert_eq!(visible_width(&lf), 12);
+    }
+
+    #[test]
+    fn iter5_alt_screen_guard_drop_emergency_restore_and_atomic_commit_paint() {
+        let mut buf = Vec::new();
+        let mut guard = AltScreenGuard::enter(&mut buf).unwrap();
+        assert_eq!(buf, b"\x1b[?1049h\x1b[?25l\x1b[H");
+        assert!(terminal::is_alt_screen_active());
+
+        buf.clear();
+        guard.leave(&mut buf).unwrap();
+        assert_eq!(buf, b"\x1b[?25h\x1b[?1049l");
+        assert!(!terminal::is_alt_screen_active());
+
+        // Second leave is a no-op
+        buf.clear();
+        guard.leave(&mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // Drop restores when leave() was not called
+        buf.clear();
+        {
+            let _drop_guard = AltScreenGuard::enter(&mut buf).unwrap();
+            assert!(terminal::is_alt_screen_active());
+        }
+        assert!(!terminal::is_alt_screen_active());
+
+        // Emergency restore emits \x1b[?1049l and clears ALT_SCREEN_ACTIVE
+        buf.clear();
+        let _emerg = AltScreenGuard::enter(&mut buf).unwrap();
+        let mut out = Vec::new();
+        terminal::emergency_restore_to(&mut out);
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?1049l"));
+        assert!(!terminal::is_alt_screen_active());
+
+        buf.clear();
+        let _emerg2 = AltScreenGuard::enter(&mut buf).unwrap();
+        assert!(terminal::is_alt_screen_active());
+        emergency_restore_terminal();
+        assert!(!terminal::is_alt_screen_active());
+
+        // InlineDock::commit_above_and_paint batches clear + commit + paint in ONE DEC 2026 sync
+        let mut dock = InlineDock::new();
+        let frame = DockFrame {
+            lines: vec!["dock_row_1".into(), "dock_row_2".into()],
+            cursor: Some((0, 4)),
+        };
+        let _ = dock.build_paint_sequence_for_width(&frame, 80);
+        let atomic =
+            dock.build_commit_above_and_paint_sequence_for_width("committed line\n", &frame, 80);
+        assert_eq!(atomic.matches(DEC_2026_BEGIN).count(), 1);
+        assert_eq!(atomic.matches(DEC_2026_END).count(), 1);
+        assert!(atomic.starts_with(DEC_2026_BEGIN) && atomic.ends_with(DEC_2026_END));
+        assert!(atomic.contains("committed line\r\n") && atomic.contains("dock_row_1"));
+
+        let mut writer_buf = Vec::new();
+        dock.commit_above_and_paint(&mut writer_buf, "stream chunk", &frame)
+            .unwrap();
+        let written = String::from_utf8(writer_buf).unwrap();
+        assert_eq!(written.matches(DEC_2026_BEGIN).count(), 1);
+        assert_eq!(written.matches(DEC_2026_END).count(), 1);
+        assert!(written.contains("stream chunk\r\n") && written.contains("dock_row_2"));
+    }
+
+    #[test]
+    fn iter5_user_message_will_fold_parity_and_compressed_tool_card_fixes() {
+        let theme = ResolvedTheme::resolve("dark");
+        let prompts = [
+            "short prompt".to_string(),
+            (1..=12)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (1..=13)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "word ".repeat(140),
+        ];
+        for prompt in &prompts {
+            for w in [18usize, 24, 40, 80] {
+                let card = render_user_message_card(&theme, prompt, w, &UserMessageMeta::default());
+                assert_eq!(
+                    user_message_will_fold(prompt, w),
+                    card.contains("... +"),
+                    "fold parity mismatch at width {w}"
+                );
+            }
+        }
+        assert!(!user_message_will_fold("anything", 0));
+
+        // Shell Expanded shows tail 40 lines so bottom errors remain visible
+        let fifty = (1..=50)
+            .map(|i| format!("build_line_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sh_exp = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "shell_run",
+                ok: false,
+                elapsed_ms: 900,
+                args_preview: Some("cargo test"),
+                output_text: Some(&fifty),
+                total_lines: 50,
+                diff: None,
+                detail: DetailLevel::Expanded,
+            },
+            80,
+        );
+        assert!(sh_exp.contains("... 10 earlier lines (Ctrl+O for full)"));
+        assert!(sh_exp.contains("build_line_11"));
+        assert!(sh_exp.contains("build_line_50"));
+        assert!(!sh_exp.contains("build_line_10"));
+
+        // Failed edit with diff STILL displays output_text error message
+        let failed_edit = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "hashline_edit",
+                ok: false,
+                elapsed_ms: 14,
+                args_preview: Some("src/main.rs"),
+                output_text: Some("error: line hash mismatch at L42"),
+                total_lines: 1,
+                diff: Some("@@ -1 +1 @@\n-old\n+new\n"),
+                detail: DetailLevel::Compact,
+            },
+            80,
+        );
+        assert!(
+            failed_edit.contains("src/main.rs")
+                && failed_edit.contains("+1")
+                && failed_edit.contains("-1")
+        );
+        assert!(failed_edit.contains("error: line hash mismatch at L42"));
+
+        // Any tool with non-empty diff takes diff card path
+        let any_diff = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "custom_refactor",
+                ok: true,
+                elapsed_ms: 42,
+                args_preview: Some("src/foo.rs"),
+                output_text: None,
+                total_lines: 3,
+                diff: Some("@@ -1 +1 @@\n-a\n+b\n"),
+                detail: DetailLevel::Details,
+            },
+            80,
+        );
+        assert!(any_diff.contains("╰─") && any_diff.contains("+1") && any_diff.contains("-1"));
+
+        // Whitespace-only diff falls back to output path; Compact checks effective_total > 0
+        let empty_diff_compact = render_tool_card_compressed(
+            &theme,
+            &ToolCardData {
+                name: "read_file",
+                ok: true,
+                elapsed_ms: 5,
+                args_preview: Some("README.md"),
+                output_text: Some("line_a\nline_b\nline_c"),
+                total_lines: 0,
+                diff: Some("   \n  "),
+                detail: DetailLevel::Compact,
+            },
+            80,
+        );
+        assert!(empty_diff_compact.contains("(+3 lines, Ctrl+O to inspect)"));
+        assert!(!empty_diff_compact.contains("╰─"));
+    }
+
+    #[test]
+    fn iter5_inspector_wrap_off_full_search_hscroll_toast_clear_and_autocomplete() {
+        let theme = ResolvedTheme::resolve("dark");
+        let mut ledger = TranscriptOutputLedger::new(4);
+        let long_line = format!("{}HIDDEN_NEEDLE_XYZ", "x".repeat(60));
+        ledger.push(InspectableKind::Tool, "first", "", "10ms", "intro", "15:00");
+        ledger.push(
+            InspectableKind::Tool,
+            "wide_output",
+            "cmd",
+            "20ms",
+            format!("header line\n{long_line}\ntrailer"),
+            "15:01",
+        );
+
+        let mut insp = OutputInspectorState::new();
+        insp.open_latest(&ledger);
+        insp.toggle_wrap();
+        assert!(!insp.wrap_lines);
+
+        // Search past column text_w succeeds in wrap-off mode
+        insp.start_search();
+        for c in "hidden_needle_xyz".chars() {
+            insp.push_search_char(c);
+        }
+        insp.commit_search();
+        let _frame1 = insp.render_inspector_screen(&ledger, &theme, DetailLevel::Details, 40, 10);
+        assert_eq!(insp.match_lines, vec![1]);
+        assert_eq!(insp.status_toast.as_deref(), Some("match 1/1"));
+
+        // Horizontal scroll clears toast, reveals off-screen match, and displays col+N & live buffered
+        insp.scroll_right(55);
+        assert_eq!(insp.h_scroll, 55);
+        assert!(insp.status_toast.is_none());
+        insp.set_live_buffered_count(3);
+        let frame2 = insp.render_inspector_screen(&ledger, &theme, DetailLevel::Details, 60, 10);
+        assert!(frame2.contains("HIDDEN_NEEDLE_XYZ"));
+        assert!(frame2.contains("col+55"));
+        assert!(frame2.contains("+3 live buffered"));
+
+        // Every navigation/scroll action clears status_toast
+        insp.status_toast = Some("toast".into());
+        insp.scroll_left(5);
+        assert_eq!(insp.h_scroll, 50);
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.scroll_down(1, 6, 10);
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.scroll_up(1);
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.scroll_bottom(6, 10);
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.scroll_top();
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.select_prev(&ledger);
+        assert!(insp.status_toast.is_none());
+
+        insp.status_toast = Some("toast".into());
+        insp.select_next(&ledger);
+        assert!(insp.status_toast.is_none());
+
+        // Long search_query tail-scrolls so active trailing chars stay visible
+        insp.start_search();
+        for c in "prefix_very_long_search_tail99".chars() {
+            insp.push_search_char(c);
+        }
+        let search_frame =
+            insp.render_inspector_screen(&ledger, &theme, DetailLevel::Compact, 24, 8);
+        assert!(search_frame.contains("tail99"));
+        for row in search_frame.lines() {
+            assert!(visible_width(row) <= 24);
+        }
+
+        // Autocomplete short-pane cap down to 1 + single-arg whitespace guards for /theme & /profile
+        let cmds = builtin_slash_commands();
+        let mut popup = AutocompletePopup::new(6);
+        popup.update("/", 1, &cmds, &[], &[], &[]);
+        popup.set_max_visible(1);
+        assert_eq!(popup.max_visible, 1);
+        popup.move_down();
+        let fused = popup.render_lines_fused(40, &theme, true);
+        assert_eq!(fused.len(), 2);
+        assert!(fused[1].contains(&popup.selected_item().unwrap().label));
+
+        assert!(detect_completion_trigger("/theme dark extra", 17).is_none());
+        assert!(detect_completion_trigger("/profile core extra", 19).is_none());
+        assert!(matches!(
+            detect_completion_trigger("/theme dar", 10),
+            Some(CompletionTrigger::SlashArg { ref command, ref query, .. })
+                if command == "theme" && query == "dar"
+        ));
     }
 }

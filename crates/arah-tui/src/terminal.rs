@@ -16,7 +16,13 @@ use crate::theme::{
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
+static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn is_alt_screen_active() -> bool {
+    ALT_SCREEN_ACTIVE.load(Ordering::SeqCst)
+}
 
 /// Sequence unconditionally written on graceful exit, Drop, or panic to guarantee
 /// the user's terminal is never left trapped in raw mode, sync-hold, Kitty keyboard,
@@ -57,12 +63,69 @@ pub fn terminal_restore_sequence_for(kitty_pushed: bool) -> String {
 /// Immediately writes the emergency restore sequence and exits raw mode.
 /// Safe to invoke from panic hooks, Drop, or SIGTERM/SIGINT handlers.
 pub fn emergency_restore_terminal() {
-    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-        let kitty = KITTY_PUSHED.swap(false, Ordering::SeqCst);
-        let mut out = io::stdout();
-        let _ = write!(out, "{}", terminal_restore_sequence_for(kitty));
-        let _ = out.flush();
+    let mut out = io::stdout();
+    let was_term = emergency_restore_to(&mut out);
+    if was_term {
         let _ = disable_raw_mode();
+    }
+}
+
+/// Writes emergency terminal restore sequences (alternate-screen exit and/or raw-mode
+/// cleanup) to `writer`, returning `true` when `TERMINAL_ACTIVE` was set.
+pub(crate) fn emergency_restore_to(writer: &mut impl Write) -> bool {
+    let was_alt = ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst);
+    let was_term = TERMINAL_ACTIVE.swap(false, Ordering::SeqCst);
+    if was_alt {
+        let _ = writer.write_all(b"\x1b[?25h\x1b[?1049l");
+    }
+    if was_term {
+        let kitty = KITTY_PUSHED.swap(false, Ordering::SeqCst);
+        let _ = write!(writer, "{}", terminal_restore_sequence_for(kitty));
+    }
+    if was_alt || was_term {
+        let _ = writer.flush();
+    }
+    was_term
+}
+
+/// RAII alternate-screen guard (`\x1b[?1049h` / `\x1b[?1049l`).
+/// Coordinates with `ALT_SCREEN_ACTIVE` so `leave()`, `Drop`, and
+/// `emergency_restore_terminal()` never leave a terminal stranded in the
+/// alternate screen and never double-emit the exit sequence.
+pub struct AltScreenGuard {
+    active: bool,
+}
+
+impl AltScreenGuard {
+    pub fn enter(writer: &mut impl Write) -> io::Result<Self> {
+        writer.write_all(b"\x1b[?1049h\x1b[?25l\x1b[H")?;
+        writer.flush()?;
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+        Ok(Self { active: true })
+    }
+
+    pub fn leave(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        if self.active {
+            self.active = false;
+            if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+                writer.write_all(b"\x1b[?25h\x1b[?1049l")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+                let mut out = io::stdout();
+                let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
+                let _ = out.flush();
+            }
+        }
     }
 }
 
@@ -216,7 +279,44 @@ impl InlineDock {
         // Hide cursor & disable autowrap while updating (prevents wrap-induced scrollback smudging!)
         buf.push_str("\x1b[?25l\x1b[?7l");
         self.append_clear_sequence(&mut buf);
+        self.append_frame_body(&mut buf, frame, max_cols);
+        // Restore autowrap before ending DEC 2026 batch
+        buf.push_str("\x1b[?7h");
+        buf.push_str(DEC_2026_END);
+        buf
+    }
 
+    /// Formats a single DEC 2026 atomic payload that clears the existing dock, writes
+    /// `committed` into permanent scrollback (with autowrap enabled), and repaints `frame`
+    /// clamped to `cols` without any intermediate flash.
+    pub fn build_commit_above_and_paint_sequence_for_width(
+        &mut self,
+        committed: &str,
+        frame: &DockFrame,
+        cols: usize,
+    ) -> String {
+        let max_cols = cols.max(16);
+        let mut buf = String::with_capacity(committed.len() + 1024);
+        buf.push_str(DEC_2026_BEGIN);
+        buf.push_str("\x1b[?25l");
+        self.append_clear_sequence(&mut buf);
+        if !committed.is_empty() {
+            buf.push_str("\x1b[?7h");
+            let normalized = normalize_crlf(committed);
+            buf.push_str(&normalized);
+            if !normalized.ends_with("\r\n") {
+                buf.push_str("\r\n");
+            }
+            buf.push_str("\x1b[0m");
+        }
+        buf.push_str("\x1b[?7l");
+        self.append_frame_body(&mut buf, frame, max_cols);
+        buf.push_str("\x1b[?7h");
+        buf.push_str(DEC_2026_END);
+        buf
+    }
+
+    fn append_frame_body(&mut self, buf: &mut String, frame: &DockFrame, max_cols: usize) {
         let total = frame.lines.len();
         let mut widths = Vec::with_capacity(total);
         for (i, line) in frame.lines.iter().enumerate() {
@@ -250,10 +350,6 @@ impl InlineDock {
         self.rendered_rows = total;
         self.last_row_widths = widths;
         self.last_cols = max_cols;
-        // Restore autowrap before ending DEC 2026 batch
-        buf.push_str("\x1b[?7h");
-        buf.push_str(DEC_2026_END);
-        buf
     }
 
     pub fn build_paint_sequence(&mut self, frame: &DockFrame) -> String {
@@ -322,6 +418,23 @@ impl InlineDock {
         if !normalized.ends_with("\r\n") {
             writer.write_all(b"\r\n")?;
         }
+        writer.flush()
+    }
+
+    /// Atomically clears the active dock, writes `committed` into permanent scrollback,
+    /// and repaints `frame` inside ONE single `DEC_2026_BEGIN`..`DEC_2026_END` batch
+    /// with a single flush (eliminating popup flicker on streaming commits).
+    pub fn commit_above_and_paint(
+        &mut self,
+        writer: &mut impl Write,
+        committed: &str,
+        frame: &DockFrame,
+    ) -> io::Result<()> {
+        let (cols, _) = terminal_size_clamped();
+        let max_cols = cols.max(16);
+        let seq = self.build_commit_above_and_paint_sequence_for_width(committed, frame, max_cols);
+        self.last_frame = Some(frame.clone());
+        writer.write_all(seq.as_bytes())?;
         writer.flush()
     }
 }

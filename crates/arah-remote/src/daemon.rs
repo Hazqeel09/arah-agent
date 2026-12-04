@@ -1683,6 +1683,51 @@ pub async fn dispatch_rpc_with_origin(
                 .await?;
             serde_json::to_value(report).map_err(ArahError::from)
         }
+        "refine.configure" => {
+            if let Some(cmds) = params.get("verifier_commands").and_then(Value::as_array)
+                && !cmds.is_empty()
+            {
+                let policy = state.security_policy();
+                if !policy.allow_shell_tool {
+                    return Err(ArahError::Security(
+                        "refine.configure verifier_commands rejected: allow_shell_tool=false"
+                            .into(),
+                    ));
+                }
+                if origin == RpcOrigin::RemoteWs && !policy.allow_remote_custom_cmd {
+                    return Err(ArahError::Security(
+                        "refine.configure verifier_commands rejected over remote WebSocket (allow_remote_custom_cmd=false)".into(),
+                    ));
+                }
+                for item in cmds {
+                    let cmd_str = item.as_str().ok_or_else(|| {
+                        ArahError::Remote(
+                            "refine.configure 'verifier_commands' entries must be strings".into(),
+                        )
+                    })?;
+                    let cmd_lower = cmd_str.trim().to_ascii_lowercase();
+                    for pat in &policy.blocked_shell_patterns {
+                        let trimmed = pat.trim();
+                        if !trimmed.is_empty() && cmd_lower.contains(&trimmed.to_ascii_lowercase())
+                        {
+                            return Err(ArahError::Security(format!(
+                                "refine.configure verifier_commands matches blocked shell pattern '{trimmed}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            let out = state
+                .rpc
+                .handle_rpc_with_events(method, params, Arc::clone(&state.events))
+                .await;
+            if out.is_ok() {
+                state
+                    .events
+                    .publish("rpc.completed", json!({"method": method, "peer": peer_id}));
+            }
+            out
+        }
         _ => {
             let out = state
                 .rpc
@@ -2590,5 +2635,103 @@ mod unix_rpc_tests {
 
         daemon.stop().await;
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn refine_configure_enforces_security_policy_for_remote_ws_and_blocked_patterns() {
+        let state = Arc::new(DaemonState::new(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: "none".into(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        ));
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: true,
+            blocked_shell_patterns: vec!["  rm -rf  ".into(), "".into()],
+            workspace_root: None,
+            allow_remote_custom_cmd: false,
+        });
+
+        // (a) RemoteWs with non-empty verifier_commands is rejected when allow_remote_custom_cmd=false
+        let remote_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "refine.configure",
+            json!({"verifier_commands": ["cargo test"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&remote_err, ArahError::Security(msg) if msg.contains("allow_remote_custom_cmd")),
+            "expected Security error for remote verifier_commands, got: {remote_err:?}"
+        );
+
+        // (b) LocalUnix with a blocked_shell_patterns command is rejected with ArahError::Security
+        let blocked_err = dispatch_rpc_with_origin(
+            &state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "refine.configure",
+            json!({"verifier_commands": ["rm -rf /"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&blocked_err, ArahError::Security(msg) if msg.contains("blocked shell pattern")),
+            "expected Security error for blocked shell pattern, got: {blocked_err:?}"
+        );
+
+        // (c) RemoteWs toggling turn_verification with omitted or empty verifier_commands delegates cleanly
+        let ok_toggle = dispatch_rpc_with_origin(
+            &state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "refine.configure",
+            json!({"turn_verification": true, "max_passes": 3}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_toggle["method"], json!("refine.configure"));
+        assert_eq!(ok_toggle["echo"]["turn_verification"], json!(true));
+
+        let ok_clear = dispatch_rpc_with_origin(
+            &state,
+            "ws_peer_1",
+            RpcOrigin::RemoteWs,
+            "refine.configure",
+            json!({"turn_verification": true, "verifier_commands": []}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_clear["method"], json!("refine.configure"));
+        assert_eq!(ok_clear["echo"]["verifier_commands"], json!([]));
+
+        // (d) allow_shell_tool=false rejects non-empty verifier_commands even over LocalUnix
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: false,
+            blocked_shell_patterns: Vec::new(),
+            workspace_root: None,
+            allow_remote_custom_cmd: true,
+        });
+        let no_shell_err = dispatch_rpc_with_origin(
+            &state,
+            "unix_1",
+            RpcOrigin::LocalUnix,
+            "refine.configure",
+            json!({"verifier_commands": ["echo ok"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&no_shell_err, ArahError::Security(msg) if msg.contains("allow_shell_tool=false")),
+            "expected Security error when allow_shell_tool=false, got: {no_shell_err:?}"
+        );
     }
 }

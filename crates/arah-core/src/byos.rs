@@ -27,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use arah_config::ProviderConfig;
-use arah_types::{ArahError, Result};
+use arah_types::{ArahError, Result, format_tool_output_for_display};
 
 use crate::pipeline::ToolSpec;
 use crate::providers::{
@@ -1052,10 +1052,10 @@ impl LlmProvider for AcpSubscriptionProvider {
                                 .unwrap_or("tool")
                                 .to_string();
                             let raw_out = &upd["rawOutput"];
-                            let raw_text = if let Some(s) = raw_out.as_str() {
-                                Some(s.to_string())
-                            } else if !raw_out.is_null() {
-                                serde_json::to_string(raw_out).ok()
+                            let raw_text = if !raw_out.is_null() {
+                                let formatted =
+                                    format_tool_output_for_display(&name, raw_out, None);
+                                (!formatted.is_empty()).then_some(formatted)
                             } else {
                                 None
                             };
@@ -1531,10 +1531,17 @@ impl LlmProvider for CodexAppServerProvider {
                                 let name = item["type"].as_str().unwrap_or("tool").to_string();
                                 let call_id =
                                     item["id"].as_str().unwrap_or("codex_item").to_string();
-                                let raw_text = item["aggregatedOutput"]
-                                    .as_str()
-                                    .or_else(|| item["output"].as_str())
-                                    .map(ToString::to_string);
+                                let raw_text = item
+                                    .get("aggregatedOutput")
+                                    .filter(|v| !v.is_null())
+                                    .map(|v| format_tool_output_for_display(&name, v, None))
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        item.get("output")
+                                            .filter(|v| !v.is_null())
+                                            .map(|v| format_tool_output_for_display(&name, v, None))
+                                            .filter(|s| !s.is_empty())
+                                    });
                                 let (output_preview, output_full, output_lines) =
                                     format_byos_tool_output(raw_text);
                                 sink(StreamEvent::ToolEnd {

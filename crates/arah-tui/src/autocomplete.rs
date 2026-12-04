@@ -620,7 +620,15 @@ pub fn detect_completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
                 }
                 if matches!(
                     cmd_clean.as_str(),
-                    "tool" | "login" | "effort" | "mcp-setup" | "copy" | "tier" | "auto-refine"
+                    "tool"
+                        | "login"
+                        | "effort"
+                        | "mcp-setup"
+                        | "copy"
+                        | "tier"
+                        | "theme"
+                        | "profile"
+                        | "auto-refine"
                 ) && arg_query.contains(char::is_whitespace)
                 {
                     return None;
@@ -718,7 +726,7 @@ impl AutocompletePopup {
             items: Vec::new(),
             selected: 0,
             scroll_offset: 0,
-            max_visible: max_visible.clamp(3, 14),
+            max_visible: max_visible.clamp(1, 20),
             dismissed_for_text: None,
         }
     }
@@ -823,7 +831,7 @@ impl AutocompletePopup {
 
     /// Updates `max_visible` safely and keeps `selected` strictly inside the visible scroll window.
     pub fn set_max_visible(&mut self, max_vis: usize) {
-        self.max_visible = max_vis.clamp(2, 14);
+        self.max_visible = max_vis.clamp(1, 20);
         self.ensure_selected_visible();
     }
 

@@ -2,12 +2,10 @@
 //! OSC 8 links, welcome header, tool-call cards, and colored unified diff renderers
 //! styled with `ResolvedTheme` tokens (preserving tab indentation & narrow-width safety).
 
-use unicode_width::UnicodeWidthChar;
-
 use crate::autocomplete::is_currency_amount_query;
 use crate::theme::{
-    ResolvedTheme, display_width, osc8_hyperlink, sanitize_display_text, truncate_ansi_to_width,
-    truncate_to_width,
+    ResolvedTheme, display_width, next_display_cluster, osc8_hyperlink, sanitize_display_text,
+    truncate_ansi_to_width, truncate_to_width,
 };
 
 pub const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -286,6 +284,24 @@ pub fn render_user_message(theme: &ResolvedTheme, prompt: &str) -> String {
     render_user_message_card(theme, prompt, 80, &UserMessageMeta::default())
 }
 
+fn user_message_body_width(width: usize) -> usize {
+    width
+        .saturating_sub(4)
+        .max(10)
+        .min(width.saturating_sub(2).max(1))
+}
+
+/// Returns `true` iff `render_user_message_card` at `width` will fold `prompt`
+/// (more than 12 soft-wrapped visual lines). Uses the exact same `body_w` and
+/// `soft_wrap_text` calculation as `render_user_message_card`.
+pub fn user_message_will_fold(prompt: &str, width: usize) -> bool {
+    if width == 0 {
+        return false;
+    }
+    let body_w = user_message_body_width(width);
+    soft_wrap_text(prompt, body_w).len() > 12
+}
+
 /// Renders a user prompt as a full-width tinted band (TrueColor / 256-color) or borderless
 /// hairline block (`NO_COLOR` / 16-color fallback), with zero vertical side borders (`│`) so
 /// mouse drag-select copies pure prompt text cleanly.
@@ -299,7 +315,7 @@ pub fn render_user_message_card(
         return String::new();
     }
     let w = width;
-    let body_w = w.saturating_sub(4).max(10).min(w.saturating_sub(2).max(1));
+    let body_w = user_message_body_width(w);
     let wrapped = soft_wrap_text(prompt, body_w);
     let folded = wrapped.len() > 12;
     let visible_count = if folded { 10 } else { wrapped.len() };
@@ -512,15 +528,18 @@ pub(crate) fn soft_wrap_line(raw: &str, max_width: usize) -> Vec<String> {
             }
             cur.clear();
             cur_w = 0;
-            for wc in word.chars() {
-                let cw = UnicodeWidthChar::width(wc).unwrap_or(0);
+            let mut rest = word;
+            while !rest.is_empty() {
+                let cluster = next_display_cluster(rest);
+                let cw = display_width(cluster);
                 if cur_w + cw > max_w && !cur.is_empty() {
                     lines.push(cur);
                     cur = String::new();
                     cur_w = 0;
                 }
-                cur.push(wc);
+                cur.push_str(cluster);
                 cur_w += cw;
+                rest = &rest[cluster.len()..];
             }
         }
     }
@@ -1474,14 +1493,10 @@ pub fn render_tool_card_compressed(
         name_l.as_str(),
         "shell_run" | "bash" | "python_repl" | "sh" | "exec"
     );
-    let is_edit = matches!(
-        name_l.as_str(),
-        "hashline_edit" | "write_file" | "edit_file" | "apply_patch"
-    );
     let body_w = w.saturating_sub(4).max(1);
     let hint_w = w.saturating_sub(2).max(1);
 
-    if is_edit && let Some(diff_text) = data.diff {
+    if let Some(diff_text) = data.diff.filter(|d| !d.trim().is_empty()) {
         let mut added = 0usize;
         let mut removed = 0usize;
         for l in diff_text.lines() {
@@ -1556,6 +1571,41 @@ pub fn render_tool_card_compressed(
                 out.push_str(&format!("    {}\n", theme.dim(&note)));
             }
         }
+        if !data.ok
+            && let Some(err_text) = data.output_text
+            && !err_text.trim().is_empty()
+        {
+            let err_lines: Vec<String> = err_text
+                .lines()
+                .map(sanitize_display_text)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let err_cap = match data.detail {
+                DetailLevel::Compact => 1usize,
+                DetailLevel::Details => 3usize,
+                DetailLevel::Expanded => 20usize,
+            };
+            for line in err_lines.iter().take(err_cap) {
+                let safe = truncate_to_width(line, body_w);
+                out.push_str(&truncate_ansi_to_width(
+                    &format!("    {}", theme.error(&safe)),
+                    w,
+                ));
+                out.push('\n');
+            }
+            let more_err = err_lines.len().saturating_sub(err_cap);
+            if more_err > 0 {
+                let note = truncate_to_width(
+                    &format!("... +{more_err} more error lines (Ctrl+O to inspect)"),
+                    hint_w,
+                );
+                out.push_str(&truncate_ansi_to_width(
+                    &format!("  {}", theme.dim(&note)),
+                    w,
+                ));
+                out.push('\n');
+            }
+        }
         return out;
     }
 
@@ -1570,9 +1620,9 @@ pub fn render_tool_card_compressed(
     if is_shell {
         match data.detail {
             DetailLevel::Compact => {
-                if data.total_lines > 0 {
+                if effective_total > 0 {
                     let note = truncate_to_width(
-                        &format!("(+{} lines, Ctrl+O to inspect)", data.total_lines),
+                        &format!("(+{effective_total} lines, Ctrl+O to inspect)"),
                         body_w,
                     );
                     out.push_str(&format!("    {}\n", theme.dim(&note)));
@@ -1596,26 +1646,28 @@ pub fn render_tool_card_compressed(
             }
             DetailLevel::Expanded => {
                 let cap = 40usize;
-                for line in raw_lines.iter().take(cap) {
-                    let safe = truncate_to_width(line, body_w);
-                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
-                }
-                let more = effective_total.saturating_sub(raw_lines.len().min(cap));
-                if more > 0 {
+                let tail_start = raw_lines.len().saturating_sub(cap);
+                let shown = &raw_lines[tail_start..];
+                let earlier = effective_total.saturating_sub(shown.len());
+                if earlier > 0 {
                     let note = truncate_to_width(
-                        &format!("... {more} more lines (Ctrl+O for full)"),
+                        &format!("... {earlier} earlier lines (Ctrl+O for full)"),
                         hint_w,
                     );
                     out.push_str(&format!("  {}\n", theme.dim(&note)));
+                }
+                for line in shown {
+                    let safe = truncate_to_width(line, body_w);
+                    out.push_str(&format!("    {}\n", theme.muted(&safe)));
                 }
             }
         }
     } else {
         match data.detail {
             DetailLevel::Compact => {
-                if data.total_lines > 0 {
+                if effective_total > 0 {
                     let note = truncate_to_width(
-                        &format!("(+{} lines, Ctrl+O to inspect)", data.total_lines),
+                        &format!("(+{effective_total} lines, Ctrl+O to inspect)"),
                         body_w,
                     );
                     out.push_str(&format!("    {}\n", theme.dim(&note)));

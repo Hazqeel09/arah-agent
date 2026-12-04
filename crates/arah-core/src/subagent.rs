@@ -65,6 +65,7 @@ struct LiveSubagent {
 pub struct SubagentSupervisor {
     config: Config,
     sessions_dir: PathBuf,
+    workspace: PathBuf,
     pipeline: Arc<ToolExecutionPipeline>,
     tape: Arc<RwLock<TapeStore>>,
     ttsr: Arc<RwLock<TtsrEngine>>,
@@ -85,6 +86,7 @@ impl SubagentSupervisor {
         Self {
             config,
             sessions_dir,
+            workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             pipeline,
             tape,
             ttsr,
@@ -92,6 +94,11 @@ impl SubagentSupervisor {
             children: Arc::new(Mutex::new(BTreeMap::new())),
             inbox: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = workspace.into();
+        self
     }
 
     pub async fn spawn(
@@ -133,7 +140,11 @@ impl SubagentSupervisor {
             turns_executed: 0,
         };
 
-        let cfg = self.config.clone();
+        let mut cfg = self.config.clone();
+        cfg.loop_cfg.auto_refine_turn_verification = false;
+        let workspace = self.workspace.clone();
+        let allow_shell = self.config.security.allow_shell_tool;
+        let blocked_patterns = self.config.security.blocked_shell_patterns.clone();
         let pipe = Arc::clone(&self.pipeline);
         let tape = Arc::clone(&self.tape);
         let ttsr = Arc::clone(&self.ttsr);
@@ -195,7 +206,8 @@ impl SubagentSupervisor {
                     ctx_mgr,
                     ttsr,
                     cont,
-                );
+                )
+                .with_auto_refine_env(workspace, allow_shell, blocked_patterns);
                 let result: Result<LoopTurnOutcome> = CURRENT_SUBAGENT_DEPTH
                     .scope(child_depth, agent.run_turn(&prompt_str, goal.as_deref()))
                     .await;

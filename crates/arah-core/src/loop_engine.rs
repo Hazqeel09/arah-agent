@@ -20,13 +20,15 @@ use tokio::sync::watch;
 
 use arah_config::{Config, resolve_harness_tier};
 use arah_tape::{TapeStore, arah_canonical_dumps};
-use arah_types::{ArahError, Result, ToolCallRequest, ToolExecutionResult};
+use arah_types::{
+    ArahError, Result, ToolCallRequest, ToolExecutionResult, format_tool_output_for_display,
+};
 
 use crate::calltrace::CallTrace;
 use crate::context_mgr::{ContextEditOutcome, ContextManager, WorkingContextBridge};
 use crate::continual::{
     AutoRefineEvent, AutoRefineTriggerState, ContinualHarness, EntryKind, EntryScope,
-    capture_worktree_fingerprint,
+    capture_workspace_fingerprint,
 };
 use crate::pipeline::{ToolExecutionPipeline, ToolStepSnapshot};
 use crate::providers::{
@@ -37,6 +39,7 @@ use crate::session::SessionStore;
 use crate::ttsr::{TtsrEngine, TtsrMatch, TtsrSeverity};
 
 const MAX_TOOL_OUTPUT_FULL_BYTES: usize = 128 * 1024;
+const MAX_AUTO_REFINE_DETAILS_BYTES: usize = 64 * 1024;
 const MAX_VERIFIER_STREAM_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_AUTO_REFINE_PROMPT_CHARS: usize = 4000;
 const AUTO_REFINE_OK_MARKER: &str = "[AUTO_REFINE_OK]";
@@ -153,8 +156,11 @@ fn summarize_tool_outcomes(results: &[ToolExecutionResult]) -> String {
 fn emit_auto_refine(
     sink: Option<&StreamSink>,
     events: &mut Vec<AutoRefineEvent>,
-    ev: AutoRefineEvent,
+    mut ev: AutoRefineEvent,
 ) {
+    if let Some(d) = ev.details {
+        ev.details = Some(cap_utf8_bytes(&d, MAX_AUTO_REFINE_DETAILS_BYTES));
+    }
     if let Some(ui) = sink {
         ui(StreamEvent::AutoRefine {
             phase: ev.phase.clone(),
@@ -169,19 +175,48 @@ fn emit_auto_refine(
     events.push(ev);
 }
 
-fn scrub_verifier_env(cmd: &mut tokio::process::Command) {
+fn has_unresolved_auto_refine(auto_refine_passes: usize, events: &[AutoRefineEvent]) -> bool {
+    if auto_refine_passes == 0 {
+        return false;
+    }
+    !events
+        .iter()
+        .rev()
+        .find(|e| e.phase != "distilled")
+        .is_some_and(|e| matches!(e.phase.as_str(), "passed" | "stopped"))
+}
+
+fn auto_refine_internal_meta() -> BTreeMap<String, serde_json::Value> {
+    let mut meta = BTreeMap::new();
+    meta.insert("auto_refine".to_string(), serde_json::Value::Bool(true));
+    meta.insert("internal".to_string(), serde_json::Value::Bool(true));
+    meta
+}
+
+fn scrub_verifier_env(cmd: &mut tokio::process::Command, extra_api_key_env: &str) {
+    let extra_trimmed = extra_api_key_env.trim();
+    if !extra_trimmed.is_empty() {
+        cmd.env_remove(extra_trimmed);
+    }
     for (k, _) in std::env::vars() {
         let up = k.to_ascii_uppercase();
-        let is_sensitive = up.ends_with("_API_KEY")
+        let is_sensitive = (!extra_trimmed.is_empty() && k.eq_ignore_ascii_case(extra_trimmed))
+            || up.ends_with("_API_KEY")
             || up.ends_with("_SECRET")
             || up.contains("_SECRET_")
             || up.ends_with("_TOKEN")
             || up.contains("PASSWORD")
+            || up == "GOOGLE_APPLICATION_CREDENTIALS"
             || up.starts_with("ANTHROPIC_")
             || up.starts_with("OPENAI_")
             || up.starts_with("DEEPSEEK_")
             || up.starts_with("OPENROUTER_")
             || up.starts_with("GEMINI_")
+            || up.starts_with("KIMI_")
+            || up.starts_with("MOONSHOT_")
+            || up.starts_with("HF_")
+            || up.starts_with("HUGGINGFACE_")
+            || up.starts_with("AZURE_")
             || up.starts_with("RUNPOD_")
             || up.starts_with("AWS_")
             || up.starts_with("GH_")
@@ -254,6 +289,71 @@ async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child)
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let target = format!("-{pgid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.pgid.take();
+        }
+    }
+}
+
+async fn capture_workspace_fingerprint_async(
+    workspace: PathBuf,
+    mut abort: Option<AbortSignal>,
+) -> Result<Option<String>> {
+    if abort.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(ArahError::Runtime(
+            "turn cancelled during auto-refine verification".into(),
+        ));
+    }
+    let handle = tokio::task::spawn_blocking(move || capture_workspace_fingerprint(&workspace));
+    let dur = Duration::from_secs(10);
+    if let Some(ref mut sig) = abort {
+        tokio::select! {
+            biased;
+            () = wait_for_abort_flag(sig) => {
+                Err(ArahError::Runtime(
+                    "turn cancelled during auto-refine verification".into(),
+                ))
+            }
+            res = tokio::time::timeout(dur, handle) => match res {
+                Ok(Ok(fp)) => Ok(fp),
+                _ => Ok(None),
+            }
+        }
+    } else {
+        match tokio::time::timeout(dur, handle).await {
+            Ok(Ok(fp)) => Ok(fp),
+            _ => Ok(None),
+        }
+    }
+}
+
 struct VerifierCommandOutcome {
     exit_code: i32,
     stdout: String,
@@ -265,6 +365,7 @@ async fn run_verifier_command(
     command: &str,
     cwd: &Path,
     timeout_s: f64,
+    api_key_env: &str,
     mut abort: Option<AbortSignal>,
 ) -> Result<VerifierCommandOutcome> {
     if abort.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -285,9 +386,10 @@ async fn run_verifier_command(
         use std::os::unix::process::CommandExt as _;
         cmd.as_std_mut().process_group(0);
     }
-    scrub_verifier_env(&mut cmd);
+    scrub_verifier_env(&mut cmd, api_key_env);
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(pid);
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -339,6 +441,7 @@ async fn run_verifier_command(
     match wait_res {
         WaitOutcome::Aborted => {
             kill_process_group(pid, &mut child).await;
+            pg_guard.disarm();
             if let Some(t) = stdout_task {
                 t.abort();
             }
@@ -350,6 +453,7 @@ async fn run_verifier_command(
             ))
         }
         WaitOutcome::Finished(Ok(status)) => {
+            pg_guard.disarm();
             if let Some(mut t) = stdout_task
                 && tokio::time::timeout(Duration::from_secs(2), &mut t)
                     .await
@@ -380,6 +484,8 @@ async fn run_verifier_command(
             })
         }
         WaitOutcome::Finished(Err(e)) => {
+            kill_process_group(pid, &mut child).await;
+            pg_guard.disarm();
             if let Some(t) = stdout_task {
                 t.abort();
             }
@@ -390,6 +496,7 @@ async fn run_verifier_command(
         }
         WaitOutcome::TimedOut => {
             kill_process_group(pid, &mut child).await;
+            pg_guard.disarm();
             if let Some(mut t) = stdout_task
                 && tokio::time::timeout(Duration::from_millis(250), &mut t)
                     .await
@@ -439,6 +546,7 @@ struct DistillRequest<'a> {
     pass: usize,
     max_passes: usize,
     force_reason: Option<&'a str>,
+    expected_branch_version: u64,
 }
 
 /// Redacts long raw amino-acid sequences when `security.operations_only_chat = true`.
@@ -573,14 +681,16 @@ impl AgentLoop {
             );
         }
         for cmd in cmds {
+            let cmd_lc = cmd.to_ascii_lowercase();
             for pat in self
                 .auto_refine_blocked_patterns
                 .iter()
                 .chain(self.config.security.blocked_shell_patterns.iter())
             {
-                if !pat.is_empty() && cmd.contains(pat.as_str()) {
+                let pat_trimmed = pat.trim();
+                if !pat_trimmed.is_empty() && cmd_lc.contains(&pat_trimmed.to_ascii_lowercase()) {
                     return Some(format!(
-                        "auto-refine verifier command `{cmd}` matched blocked pattern '{pat}'"
+                        "auto-refine verifier command `{cmd}` matched blocked pattern '{pat_trimmed}'"
                     ));
                 }
             }
@@ -592,16 +702,14 @@ impl AgentLoop {
         &self,
         req: DistillRequest<'_>,
         auto_refine_events: &mut Vec<AutoRefineEvent>,
-    ) -> bool {
+    ) -> Option<String> {
         if !self.config.loop_cfg.enable_continual_refine {
-            return false;
+            return None;
         }
-        let Some(cont) = &self.continual else {
-            return false;
-        };
+        let cont = self.continual.as_ref()?;
         let trimmed_val = req.value.trim();
         if trimmed_val.is_empty() {
-            return false;
+            return None;
         }
         let now_ms = current_epoch_ms();
         let content_digest = AutoRefineTriggerState::content_digest(trimmed_val);
@@ -610,24 +718,25 @@ impl AgentLoop {
             .auto_refine_state
             .read()
             .map(|st| {
-                st.should_distill_now(now_ms, cooldown_ms, req.force_reason)
+                st.branch_version == req.expected_branch_version
+                    && st.should_distill_now(now_ms, cooldown_ms, req.force_reason)
                     && !st.is_duplicate_digest(&content_digest)
             })
             .unwrap_or(false);
         if !allowed {
-            return false;
+            return None;
         }
-        let committed = cont.write().ok().and_then(|mut g| {
+        let rev = cont.write().ok().and_then(|mut g| {
             g.distill_verified_lesson(req.key, trimmed_val, req.kind, req.scope, req.verifier_note)
                 .ok()
                 .flatten()
-        });
-        let Some(rev) = committed else {
-            return false;
-        };
-        if let Ok(mut st) = self.auto_refine_state.write() {
+        })?;
+        if let Ok(mut st) = self.auto_refine_state.write()
+            && st.branch_version == req.expected_branch_version
+        {
             st.mark_distilled(now_ms, content_digest);
         }
+        let rev_id = rev.revision_id.clone();
         let diff = ContinualHarness::render_revision_diff(&rev);
         emit_auto_refine(
             self.stream_sink.as_ref(),
@@ -637,12 +746,12 @@ impl AgentLoop {
                 pass: req.pass,
                 max_passes: req.max_passes,
                 verifier_passed: true,
-                summary: format!("{} ({})", req.summary_prefix, rev.revision_id),
-                revision_id: Some(rev.revision_id),
+                summary: format!("{} ({rev_id})", req.summary_prefix),
+                revision_id: Some(rev_id.clone()),
                 details: Some(diff),
             },
         );
-        true
+        Some(rev_id)
     }
 
     /// Attaches shared mid-turn steering & follow-up queues so an interactive TUI or
@@ -721,6 +830,11 @@ impl AgentLoop {
             s.append("message", "user", &prompt_clean, None, BTreeMap::new())?;
         }
 
+        let turn_branch_version = self
+            .auto_refine_state
+            .read()
+            .map(|st| st.branch_version)
+            .unwrap_or(0);
         let mut all_tool_results = Vec::new();
         let mut all_ttsr = Vec::new();
         let mut anti_defeatism_nudges = 0;
@@ -732,7 +846,10 @@ impl AgentLoop {
         let mut auto_refine_events: Vec<AutoRefineEvent> = Vec::new();
         let mut last_failed_fingerprint: Option<String> = None;
         let mut last_failed_verifier_cmd: Option<String> = None;
+        let mut last_failure_sig: Option<(String, i32, String)> = None;
+        let mut mutating_tool_ran_since_failure = false;
         let mut auto_review_requested = false;
+        let mut pre_review_final_response: Option<String> = None;
         let mut total_usage = TokenUsage::default();
         let mut final_response = String::new();
         let mut loop_guard = ToolCallLoopGuard::default();
@@ -782,11 +899,29 @@ impl AgentLoop {
                     "[harness] stopped: reached max_cost_usd cap (${:.2} / ${:.2})",
                     total_usage.estimated_cost_usd, self.config.loop_cfg.max_cost_usd
                 );
-                if final_response.is_empty() {
-                    final_response = note;
+                if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
+                    emit_auto_refine(
+                        self.stream_sink.as_ref(),
+                        &mut auto_refine_events,
+                        AutoRefineEvent {
+                            phase: "stopped".into(),
+                            pass: auto_refine_passes.max(1),
+                            max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+                            verifier_passed: false,
+                            summary: note.clone(),
+                            revision_id: None,
+                            details: None,
+                        },
+                    );
                 }
+                let cleaned = strip_auto_refine_ok_marker(&final_response);
+                let out_response = if cleaned.is_empty() {
+                    note
+                } else {
+                    format!("{cleaned}\n\n{note}")
+                };
                 return Ok(LoopTurnOutcome {
-                    final_response: strip_auto_refine_ok_marker(&final_response),
+                    final_response: out_response,
                     turns_executed: turn.saturating_sub(1),
                     tool_results: all_tool_results,
                     ttsr_triggers: all_ttsr,
@@ -1030,12 +1165,11 @@ impl AgentLoop {
                         ));
                     }
                     let summary_val = if parts.is_empty() {
-                        format!(
-                            "Context compacted at turn {turn}; verify all claims and receipts before concluding."
-                        )
+                        "Context compacted; verify all claims and receipts before concluding."
+                            .to_string()
                     } else {
                         format!(
-                            "Compaction memory (turn {turn}): {}; verify claims before concluding.",
+                            "Compaction memory: {}; verify claims before concluding.",
                             parts.join("; ")
                         )
                     };
@@ -1044,20 +1178,24 @@ impl AgentLoop {
                         ctx_res.preserved_tape_uids.len(),
                         all_tool_results.len()
                     );
-                    if self.try_distill_lesson(
-                        DistillRequest {
-                            key: "session.compaction_anchor",
-                            value: &summary_val,
-                            kind: EntryKind::Memory,
-                            scope: EntryScope::Local,
-                            verifier_note: &note,
-                            summary_prefix: "Auto-distilled compaction memory",
-                            pass: auto_refine_passes,
-                            max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
-                            force_reason: None,
-                        },
-                        &mut auto_refine_events,
-                    ) {
+                    if self
+                        .try_distill_lesson(
+                            DistillRequest {
+                                key: "session.compaction_anchor",
+                                value: &summary_val,
+                                kind: EntryKind::Memory,
+                                scope: EntryScope::Local,
+                                verifier_note: &note,
+                                summary_prefix: "Auto-distilled compaction memory",
+                                pass: auto_refine_passes.max(1),
+                                max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+                                force_reason: Some("compaction"),
+                                expected_branch_version: turn_branch_version,
+                            },
+                            &mut auto_refine_events,
+                        )
+                        .is_some()
+                    {
                         auto_refined_once = true;
                     }
                 }
@@ -1300,10 +1438,16 @@ impl AgentLoop {
                 continue;
             }
 
-            let content_to_store = if self.config.security.operations_only_chat {
+            let raw_content = if self.config.security.operations_only_chat {
                 redact_operations_only(&resp.content)
             } else {
                 resp.content.clone()
+            };
+            let had_auto_refine_ok = raw_content.contains(AUTO_REFINE_OK_MARKER);
+            let content_to_store = if had_auto_refine_ok {
+                strip_auto_refine_ok_marker(&raw_content)
+            } else {
+                raw_content
             };
 
             let limited_calls: Vec<_> = resp
@@ -1338,8 +1482,9 @@ impl AgentLoop {
                 continue;
             }
 
-            // Persist assistant message including tool_calls + DeepSeek/Claude reasoning metadata
-            let prev_final_response = final_response.clone();
+            // Persist assistant message including tool_calls + DeepSeek/Claude reasoning metadata.
+            // `[AUTO_REFINE_OK]` is stripped before persistence so the internal sentinel never
+            // leaks into SessionStore history.
             if !content_to_store.is_empty() || !limited_calls.is_empty() {
                 let mut meta = BTreeMap::new();
                 if !limited_calls.is_empty() {
@@ -1368,6 +1513,10 @@ impl AgentLoop {
                 if !content_to_store.is_empty() {
                     final_response = content_to_store;
                 }
+            } else if had_auto_refine_ok
+                && let Some(pre) = pre_review_final_response.as_ref().filter(|s| !s.is_empty())
+            {
+                final_response = strip_auto_refine_ok_marker(pre);
             }
 
             if !limited_calls.is_empty() {
@@ -1413,6 +1562,14 @@ impl AgentLoop {
                 } else {
                     self.pipeline.execute_batch(&snapshot, limited_calls).await
                 };
+                if batch_results.iter().any(|tr| {
+                    tr.blocked_by.is_none()
+                        && !snapshot
+                            .get_spec(&tr.name)
+                            .is_some_and(|s| s.concurrency_safe)
+                }) {
+                    mutating_tool_ran_since_failure = true;
+                }
                 let post_batch_live_drops: Vec<String> = self
                     .tape
                     .read()
@@ -1426,6 +1583,18 @@ impl AgentLoop {
                         .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                     for tr in &batch_results {
                         let compact_text = tr.to_compact_model_text();
+                        let display_str = format_tool_output_for_display(
+                            &tr.name,
+                            &tr.output,
+                            tr.error.as_deref(),
+                        );
+                        let display_capped =
+                            cap_utf8_bytes(&display_str, MAX_TOOL_OUTPUT_FULL_BYTES);
+                        let output_lines = if display_capped.is_empty() {
+                            0
+                        } else {
+                            display_capped.lines().count()
+                        };
                         if let Some(ui) = &self.stream_sink {
                             let diff = tr
                                 .output
@@ -1433,23 +1602,17 @@ impl AgentLoop {
                                 .and_then(serde_json::Value::as_str)
                                 .filter(|s| !s.trim().is_empty())
                                 .map(ToString::to_string);
-                            let out_str = tr.output.to_string();
-                            let output_preview = if out_str == "null" || out_str == "{}" {
+                            let preview_src = display_capped.trim();
+                            let output_preview = if preview_src.is_empty() {
                                 None
-                            } else if out_str.chars().count() > 240 {
-                                let trunc: String = out_str.chars().take(237).collect();
+                            } else if preview_src.chars().count() > 240 {
+                                let trunc: String = preview_src.chars().take(237).collect();
                                 Some(format!("{trunc}..."))
                             } else {
-                                Some(out_str)
+                                Some(preview_src.to_string())
                             };
-                            let full_str =
-                                cap_utf8_bytes(&compact_text, MAX_TOOL_OUTPUT_FULL_BYTES);
-                            let output_lines = if full_str.is_empty() {
-                                0
-                            } else {
-                                full_str.lines().count()
-                            };
-                            let output_full = (!full_str.is_empty()).then_some(full_str);
+                            let output_full =
+                                (!display_capped.is_empty()).then_some(display_capped);
                             ui(StreamEvent::ToolEnd {
                                 call_id: tr.call_id.clone(),
                                 name: tr.name.clone(),
@@ -1477,6 +1640,21 @@ impl AgentLoop {
                             "tool_name".to_string(),
                             serde_json::Value::String(tr.name.clone()),
                         );
+                        meta.insert("ok".to_string(), serde_json::Value::Bool(tr.ok));
+                        meta.insert(
+                            "elapsed_ms".to_string(),
+                            serde_json::Value::from(tr.elapsed_ms),
+                        );
+                        meta.insert(
+                            "output_lines".to_string(),
+                            serde_json::Value::from(output_lines),
+                        );
+                        if let Some(blocked) = &tr.blocked_by {
+                            meta.insert(
+                                "blocked_by".to_string(),
+                                serde_json::Value::String(blocked.clone()),
+                            );
+                        }
                         // Store compact model-facing JSON (saves ~15-25% tokens on every tool turn!)
                         s.append("message", "tool", compact_text, None, meta)?;
                     }
@@ -1596,309 +1774,391 @@ impl AgentLoop {
                 continue;
             }
 
-            if let Some(lf) = &self.live_followup
-                && let Ok(mut q) = lf.lock()
-            {
-                while let Some(m) = q.pop_front() {
-                    self.followup_queue.push_back(m);
-                }
-            }
-            if let Some(followup) = self.followup_queue.pop_front() {
-                let mut s = self
-                    .session
-                    .write()
-                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                s.append("message", "user", followup, None, BTreeMap::new())?;
-                continue;
-            }
-
-            // Strip any `[AUTO_REFINE_OK]` marker before deciding/returning, preserving prior
-            // non-empty answer if the review reply contained ONLY the marker.
-            let already_marked_ok = final_response.contains(AUTO_REFINE_OK_MARKER);
-            if already_marked_ok {
-                let cleaned = strip_auto_refine_ok_marker(&final_response);
-                if !cleaned.is_empty() {
-                    final_response = cleaned;
-                } else if !prev_final_response.is_empty() {
-                    final_response = strip_auto_refine_ok_marker(&prev_final_response);
-                } else {
-                    final_response = cleaned;
-                }
-            }
-
-            // Mode 1: Post-Turn Verifier Auto-Refine
+            // Mode 1: Post-Turn Verifier Auto-Refine (runs on settled turn BEFORE draining live_followup!)
             let within_cost_budget = !(self.config.loop_cfg.max_cost_usd.is_finite()
                 && self.config.loop_cfg.max_cost_usd > 0.0
                 && total_usage.estimated_cost_usd >= self.config.loop_cfg.max_cost_usd);
-            if self.config.loop_cfg.auto_refine_turn_verification
-                && !self.is_externally_aborted()
-                && within_cost_budget
-            {
+            if self.config.loop_cfg.auto_refine_turn_verification && !self.is_externally_aborted() {
                 let max_passes = self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6);
-                let cmds: Vec<String> = self
-                    .config
-                    .loop_cfg
-                    .auto_refine_verifier_commands
-                    .iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                if !cmds.is_empty() {
-                    // Case 1A: Deterministic verifier commands
-                    if let Some(sec_err) = self.check_verifier_security(&cmds) {
+                if !within_cost_budget {
+                    if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
                         emit_auto_refine(
                             self.stream_sink.as_ref(),
                             &mut auto_refine_events,
                             AutoRefineEvent {
                                 phase: "stopped".into(),
-                                pass: auto_refine_passes,
+                                pass: auto_refine_passes.max(1),
                                 max_passes,
                                 verifier_passed: false,
-                                summary: "Auto-refine verifier blocked by security policy".into(),
+                                summary: format!(
+                                    "Auto-refine stopped: reached max_cost_usd cap (${:.2} / ${:.2})",
+                                    total_usage.estimated_cost_usd,
+                                    self.config.loop_cfg.max_cost_usd
+                                ),
                                 revision_id: None,
-                                details: Some(sec_err),
+                                details: None,
                             },
                         );
-                    } else {
-                        let worktree_fp = capture_worktree_fingerprint(&self.workspace);
-                        let unchanged_since_failure = auto_refine_passes > 0
-                            && matches!(
-                                (&worktree_fp, &last_failed_fingerprint),
-                                (Some(curr), Some(prev)) if curr == prev
-                            );
-                        if unchanged_since_failure {
+                    }
+                } else {
+                    let cmds: Vec<String> = self
+                        .config
+                        .loop_cfg
+                        .auto_refine_verifier_commands
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+
+                    if !cmds.is_empty() {
+                        // Case 1A: Deterministic verifier commands
+                        let attempt_pass = auto_refine_passes + 1;
+                        if let Some(sec_err) = self.check_verifier_security(&cmds) {
                             emit_auto_refine(
                                 self.stream_sink.as_ref(),
                                 &mut auto_refine_events,
                                 AutoRefineEvent {
                                     phase: "stopped".into(),
-                                    pass: auto_refine_passes,
+                                    pass: attempt_pass,
                                     max_passes,
                                     verifier_passed: false,
-                                    summary: "Workspace unchanged since last verifier failure; stopping auto-refine to prevent spin".into(),
+                                    summary: "Auto-refine verifier blocked by security policy"
+                                        .into(),
                                     revision_id: None,
-                                    details: worktree_fp
-                                        .map(|fp| format!("worktree_fingerprint={fp}")),
+                                    details: Some(sec_err),
                                 },
                             );
                         } else {
-                            emit_auto_refine(
-                                self.stream_sink.as_ref(),
-                                &mut auto_refine_events,
-                                AutoRefineEvent {
-                                    phase: "checking".into(),
-                                    pass: auto_refine_passes,
-                                    max_passes,
-                                    verifier_passed: false,
-                                    summary: format!("Running {} verifier gate(s)", cmds.len()),
-                                    revision_id: None,
-                                    details: Some(cmds.join("\n")),
-                                },
-                            );
-
-                            let gate_timeout_s = self.config.loop_cfg.auto_refine_gate_timeout_s;
-                            let mut combined_log = String::new();
-                            let mut failed_gate: Option<(String, i32, bool, String)> = None;
-
-                            for cmd in &cmds {
-                                if self.is_externally_aborted() {
-                                    return Err(ArahError::Runtime(
-                                        "turn cancelled during auto-refine verification".into(),
-                                    ));
-                                }
-                                let out = run_verifier_command(
-                                    cmd,
-                                    &self.workspace,
-                                    gate_timeout_s,
-                                    self.external_abort.clone(),
-                                )
-                                .await?;
-                                let mut cmd_out = String::new();
-                                if !out.stdout.is_empty() {
-                                    cmd_out.push_str(&out.stdout);
-                                }
-                                if !out.stderr.is_empty() {
-                                    if !cmd_out.is_empty() && !cmd_out.ends_with('\n') {
-                                        cmd_out.push('\n');
-                                    }
-                                    cmd_out.push_str(&out.stderr);
-                                }
-                                let timeout_tag = if out.timed_out { " [timed_out]" } else { "" };
-                                if !combined_log.is_empty() {
-                                    combined_log.push('\n');
-                                }
-                                combined_log.push_str(&format!(
-                                    "$ {cmd}\nexit={}{timeout_tag}\n{}",
-                                    out.exit_code, cmd_out
-                                ));
-                                if out.timed_out || out.exit_code != 0 {
-                                    failed_gate =
-                                        Some((cmd.clone(), out.exit_code, out.timed_out, cmd_out));
+                            let mut guard_block: Option<(String, String)> = None;
+                            for (idx, cmd) in cmds.iter().enumerate() {
+                                let guard_req = ToolCallRequest {
+                                    call_id: format!("autorefine_guard_{idx}"),
+                                    name: "shell_run".into(),
+                                    arguments: serde_json::json!({ "command": cmd }),
+                                };
+                                if let Err((guard_id, reason)) =
+                                    self.pipeline.evaluate_guards(&snapshot, &guard_req).await
+                                {
+                                    guard_block = Some((guard_id, reason));
                                     break;
                                 }
                             }
-
-                            if let Some((cmd, exit_code, timed_out, fail_out)) = failed_gate {
-                                last_failed_fingerprint = worktree_fp;
-                                last_failed_verifier_cmd = Some(cmd.clone());
-                                if auto_refine_passes < max_passes && turn < max_turns {
-                                    auto_refine_passes += 1;
-                                    let timeout_note = if timed_out { ", timed out" } else { "" };
-                                    emit_auto_refine(
-                                        self.stream_sink.as_ref(),
-                                        &mut auto_refine_events,
-                                        AutoRefineEvent {
-                                            phase: "retrying".into(),
-                                            pass: auto_refine_passes,
-                                            max_passes,
-                                            verifier_passed: false,
-                                            summary: format!(
-                                                "Verifier `{cmd}` failed (exit {exit_code}{timeout_note}); refining pass {auto_refine_passes}/{max_passes}"
-                                            ),
-                                            revision_id: None,
-                                            details: Some(combined_log),
-                                        },
-                                    );
-                                    let header = format!(
-                                        "[AUTO-REFINE VERIFIER FAILED pass {auto_refine_passes}/{max_passes}]\nCommand: `{cmd}` (exit {exit_code}{timeout_note})\nFix the root cause directly without weakening tests or skipping verification, then provide a concise verified answer.\n\nVerifier output:\n"
-                                    );
-                                    let avail = MAX_AUTO_REFINE_PROMPT_CHARS
-                                        .saturating_sub(header.chars().count());
-                                    let clipped = clip_chars_head_tail(&fail_out, avail);
-                                    let retry_msg = format!("{header}{clipped}");
-                                    let mut s = self.session.write().map_err(|_| {
-                                        ArahError::Runtime("session lock poisoned".into())
-                                    })?;
-                                    s.append("message", "user", retry_msg, None, BTreeMap::new())?;
-                                    continue;
-                                }
+                            if let Some((guard_id, reason)) = guard_block {
+                                let summary = format!(
+                                    "Auto-refine verifier blocked by guard '{guard_id}': {reason}"
+                                );
                                 emit_auto_refine(
                                     self.stream_sink.as_ref(),
                                     &mut auto_refine_events,
                                     AutoRefineEvent {
                                         phase: "stopped".into(),
-                                        pass: auto_refine_passes,
+                                        pass: attempt_pass,
                                         max_passes,
                                         verifier_passed: false,
-                                        summary: format!(
-                                            "Verifier `{cmd}` still failing after {auto_refine_passes}/{max_passes} pass(es)"
-                                        ),
+                                        summary,
                                         revision_id: None,
-                                        details: Some(combined_log),
+                                        details: Some(reason),
                                     },
                                 );
                             } else {
-                                emit_auto_refine(
-                                    self.stream_sink.as_ref(),
-                                    &mut auto_refine_events,
-                                    AutoRefineEvent {
-                                        phase: "passed".into(),
-                                        pass: auto_refine_passes,
-                                        max_passes,
-                                        verifier_passed: true,
-                                        summary: format!(
-                                            "All {} verifier gate(s) passed",
-                                            cmds.len()
-                                        ),
-                                        revision_id: None,
-                                        details: Some(combined_log),
-                                    },
-                                );
-                                if auto_refine_passes > 0 {
-                                    let failed_cmd = last_failed_verifier_cmd
-                                        .as_deref()
-                                        .unwrap_or_else(|| cmds[0].as_str());
-                                    let tool_summary = if all_tool_results.is_empty() {
-                                        "direct_edit".to_string()
-                                    } else {
-                                        summarize_tool_outcomes(&all_tool_results)
-                                    };
-                                    let resp_excerpt = clip_chars_head_tail(
-                                        &final_response.replace(['\r', '\n'], " "),
-                                        200,
+                                let worktree_fp = capture_workspace_fingerprint_async(
+                                    self.workspace.clone(),
+                                    self.external_abort.clone(),
+                                )
+                                .await?;
+                                let unchanged_since_failure = auto_refine_passes > 0
+                                    && matches!(
+                                        (&worktree_fp, &last_failed_fingerprint),
+                                        (Some(curr), Some(prev)) if curr == prev
                                     );
-                                    let lesson = format!(
-                                        "Verified recovery after `{failed_cmd}` failed: passed all {} verifier gate(s) on pass {auto_refine_passes}/{max_passes} (tools=[{tool_summary}]; summary=\"{resp_excerpt}\").",
-                                        cmds.len()
-                                    );
-                                    let note = format!(
-                                        "auto-refine recovery verified by {} gate(s) on pass {auto_refine_passes}",
-                                        cmds.len()
-                                    );
-                                    self.try_distill_lesson(
-                                        DistillRequest {
-                                            key: "auto_refine.recovery",
-                                            value: &lesson,
-                                            kind: EntryKind::Memory,
-                                            scope: EntryScope::Local,
-                                            verifier_note: &note,
-                                            summary_prefix: "Distilled verified recovery lesson",
-                                            pass: auto_refine_passes,
-                                            max_passes,
-                                            force_reason: None,
-                                        },
+                                if unchanged_since_failure {
+                                    emit_auto_refine(
+                                        self.stream_sink.as_ref(),
                                         &mut auto_refine_events,
+                                        AutoRefineEvent {
+                                            phase: "stopped".into(),
+                                            pass: attempt_pass,
+                                            max_passes,
+                                            verifier_passed: false,
+                                            summary: "Workspace unchanged since last verifier failure; stopping auto-refine to prevent spin".into(),
+                                            revision_id: None,
+                                            details: worktree_fp
+                                                .map(|fp| format!("worktree_fingerprint={fp}")),
+                                        },
                                     );
+                                } else {
+                                    emit_auto_refine(
+                                        self.stream_sink.as_ref(),
+                                        &mut auto_refine_events,
+                                        AutoRefineEvent {
+                                            phase: "checking".into(),
+                                            pass: attempt_pass,
+                                            max_passes,
+                                            verifier_passed: false,
+                                            summary: format!(
+                                                "Running {} verifier gate(s)",
+                                                cmds.len()
+                                            ),
+                                            revision_id: None,
+                                            details: Some(cmds.join("\n")),
+                                        },
+                                    );
+
+                                    let gate_timeout_s =
+                                        self.config.loop_cfg.auto_refine_gate_timeout_s;
+                                    let mut combined_log = String::new();
+                                    let mut failed_gate: Option<(String, i32, bool, String)> = None;
+
+                                    for cmd in &cmds {
+                                        if self.is_externally_aborted() {
+                                            return Err(ArahError::Runtime(
+                                                "turn cancelled during auto-refine verification"
+                                                    .into(),
+                                            ));
+                                        }
+                                        let out = run_verifier_command(
+                                            cmd,
+                                            &self.workspace,
+                                            gate_timeout_s,
+                                            &self.config.provider.api_key_env,
+                                            self.external_abort.clone(),
+                                        )
+                                        .await?;
+                                        let mut cmd_out = String::new();
+                                        if !out.stdout.is_empty() {
+                                            cmd_out.push_str(&out.stdout);
+                                        }
+                                        if !out.stderr.is_empty() {
+                                            if !cmd_out.is_empty() && !cmd_out.ends_with('\n') {
+                                                cmd_out.push('\n');
+                                            }
+                                            cmd_out.push_str(&out.stderr);
+                                        }
+                                        let timeout_tag =
+                                            if out.timed_out { " [timed_out]" } else { "" };
+                                        if !combined_log.is_empty() {
+                                            combined_log.push('\n');
+                                        }
+                                        combined_log.push_str(&format!(
+                                            "$ {cmd}\nexit={}{timeout_tag}\n{}",
+                                            out.exit_code, cmd_out
+                                        ));
+                                        if out.timed_out || out.exit_code != 0 {
+                                            failed_gate = Some((
+                                                cmd.clone(),
+                                                out.exit_code,
+                                                out.timed_out,
+                                                cmd_out,
+                                            ));
+                                            break;
+                                        }
+                                    }
+
+                                    if let Some((cmd, exit_code, timed_out, fail_out)) = failed_gate
+                                    {
+                                        let post_fail_fp = capture_workspace_fingerprint_async(
+                                            self.workspace.clone(),
+                                            self.external_abort.clone(),
+                                        )
+                                        .await?;
+                                        last_failed_fingerprint = post_fail_fp.or(worktree_fp);
+                                        let fail_hash =
+                                            AutoRefineTriggerState::content_digest(&fail_out);
+                                        let cur_failure_sig = (cmd.clone(), exit_code, fail_hash);
+                                        let identical_failure_no_edits = auto_refine_passes > 0
+                                            && !mutating_tool_ran_since_failure
+                                            && last_failure_sig.as_ref() == Some(&cur_failure_sig);
+                                        last_failure_sig = Some(cur_failure_sig);
+                                        last_failed_verifier_cmd = Some(cmd.clone());
+                                        mutating_tool_ran_since_failure = false;
+
+                                        if identical_failure_no_edits {
+                                            emit_auto_refine(
+                                                self.stream_sink.as_ref(),
+                                                &mut auto_refine_events,
+                                                AutoRefineEvent {
+                                                    phase: "stopped".into(),
+                                                    pass: attempt_pass,
+                                                    max_passes,
+                                                    verifier_passed: false,
+                                                    summary: format!(
+                                                        "Verifier `{cmd}` repeated identical failure with no workspace edits; stopping auto-refine to prevent spin"
+                                                    ),
+                                                    revision_id: None,
+                                                    details: Some(combined_log),
+                                                },
+                                            );
+                                        } else if auto_refine_passes < max_passes
+                                            && turn < max_turns
+                                        {
+                                            let timeout_note =
+                                                if timed_out { ", timed out" } else { "" };
+                                            emit_auto_refine(
+                                                self.stream_sink.as_ref(),
+                                                &mut auto_refine_events,
+                                                AutoRefineEvent {
+                                                    phase: "retrying".into(),
+                                                    pass: attempt_pass,
+                                                    max_passes,
+                                                    verifier_passed: false,
+                                                    summary: format!(
+                                                        "Verifier `{cmd}` failed (exit {exit_code}{timeout_note}); refining pass {attempt_pass}/{max_passes}"
+                                                    ),
+                                                    revision_id: None,
+                                                    details: Some(combined_log),
+                                                },
+                                            );
+                                            auto_refine_passes += 1;
+                                            let header = format!(
+                                                "[AUTO-REFINE VERIFIER FAILED pass {attempt_pass}/{max_passes}]\nCommand: `{cmd}` (exit {exit_code}{timeout_note})\nFix the root cause directly without weakening tests or skipping verification, then provide a concise verified answer.\n\nVerifier output:\n"
+                                            );
+                                            let avail = MAX_AUTO_REFINE_PROMPT_CHARS
+                                                .saturating_sub(header.chars().count());
+                                            let clipped = clip_chars_head_tail(&fail_out, avail);
+                                            let retry_msg = format!("{header}{clipped}");
+                                            let mut s = self.session.write().map_err(|_| {
+                                                ArahError::Runtime("session lock poisoned".into())
+                                            })?;
+                                            s.append(
+                                                "message",
+                                                "user",
+                                                retry_msg,
+                                                None,
+                                                auto_refine_internal_meta(),
+                                            )?;
+                                            continue;
+                                        } else {
+                                            emit_auto_refine(
+                                                self.stream_sink.as_ref(),
+                                                &mut auto_refine_events,
+                                                AutoRefineEvent {
+                                                    phase: "stopped".into(),
+                                                    pass: attempt_pass,
+                                                    max_passes,
+                                                    verifier_passed: false,
+                                                    summary: format!(
+                                                        "Verifier `{cmd}` still failing after {auto_refine_passes}/{max_passes} pass(es)"
+                                                    ),
+                                                    revision_id: None,
+                                                    details: Some(combined_log),
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        emit_auto_refine(
+                                            self.stream_sink.as_ref(),
+                                            &mut auto_refine_events,
+                                            AutoRefineEvent {
+                                                phase: "passed".into(),
+                                                pass: attempt_pass,
+                                                max_passes,
+                                                verifier_passed: true,
+                                                summary: format!(
+                                                    "All {} verifier gate(s) passed",
+                                                    cmds.len()
+                                                ),
+                                                revision_id: None,
+                                                details: Some(combined_log),
+                                            },
+                                        );
+                                        if auto_refine_passes > 0 {
+                                            let failed_cmd = last_failed_verifier_cmd
+                                                .as_deref()
+                                                .unwrap_or_else(|| cmds[0].as_str());
+                                            let tool_summary = if all_tool_results.is_empty() {
+                                                "direct_edit".to_string()
+                                            } else {
+                                                summarize_tool_outcomes(&all_tool_results)
+                                            };
+                                            let resp_excerpt = clip_chars_head_tail(
+                                                &final_response.replace(['\r', '\n'], " "),
+                                                200,
+                                            );
+                                            let lesson = format!(
+                                                "Verified recovery after `{failed_cmd}` failed: passed all {} verifier gate(s) on pass {auto_refine_passes}/{max_passes} (tools=[{tool_summary}]; summary=\"{resp_excerpt}\").",
+                                                cmds.len()
+                                            );
+                                            let note = format!(
+                                                "auto-refine recovery verified by {} gate(s) on pass {auto_refine_passes}",
+                                                cmds.len()
+                                            );
+                                            self.try_distill_lesson(
+                                                DistillRequest {
+                                                    key: "auto_refine.recovery",
+                                                    value: &lesson,
+                                                    kind: EntryKind::Memory,
+                                                    scope: EntryScope::Local,
+                                                    verifier_note: &note,
+                                                    summary_prefix: "Distilled verified recovery lesson",
+                                                    pass: attempt_pass,
+                                                    max_passes,
+                                                    force_reason: None,
+                                                    expected_branch_version: turn_branch_version,
+                                                },
+                                                &mut auto_refine_events,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if auto_review_requested {
-                    // Case 1B completion: self-review pass finished
-                    emit_auto_refine(
-                        self.stream_sink.as_ref(),
-                        &mut auto_refine_events,
-                        AutoRefineEvent {
-                            phase: "passed".into(),
-                            pass: auto_refine_passes,
-                            max_passes: 1,
-                            verifier_passed: true,
-                            summary: if already_marked_ok {
-                                "Self-review pass 1/1 confirmed".into()
-                            } else {
-                                "Self-review pass 1/1 completed with revisions".into()
-                            },
-                            revision_id: None,
-                            details: None,
-                        },
-                    );
-                } else {
-                    // Case 1B: No custom verifier commands; run a single cheap self-review pass
-                    let did_real_work =
-                        !all_tool_results.is_empty() || final_response.chars().count() > 200;
-                    if auto_refine_passes == 0
-                        && did_real_work
-                        && !already_marked_ok
-                        && turn < max_turns
-                    {
-                        auto_refine_passes += 1;
-                        auto_review_requested = true;
+                    } else if auto_review_requested {
+                        // Case 1B completion: self-review pass finished
                         emit_auto_refine(
                             self.stream_sink.as_ref(),
                             &mut auto_refine_events,
                             AutoRefineEvent {
-                                phase: "checking".into(),
-                                pass: 1,
+                                phase: "passed".into(),
+                                pass: auto_refine_passes.max(1),
                                 max_passes: 1,
-                                verifier_passed: false,
-                                summary: "Running self-review pass 1/1".into(),
+                                verifier_passed: true,
+                                summary: if had_auto_refine_ok {
+                                    "Self-review pass 1/1 confirmed".into()
+                                } else {
+                                    "Self-review pass 1/1 completed with revisions".into()
+                                },
                                 revision_id: None,
                                 details: None,
                             },
                         );
-                        let mut s = self
-                            .session
-                            .write()
-                            .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                        s.append(
-                            "message",
-                            "user",
-                            "[AUTO-REFINE REVIEW pass 1/1] Verify your edits, tool outputs, and claims against every requirement. Fix any real bug or omission directly with tools; otherwise reply with [AUTO_REFINE_OK] followed by a concise final confirmation.",
-                            None,
-                            BTreeMap::new(),
-                        )?;
-                        continue;
+                    } else {
+                        // Case 1B: No custom verifier commands; run a single cheap self-review pass
+                        let did_real_work =
+                            !all_tool_results.is_empty() || final_response.chars().count() > 200;
+                        if auto_refine_passes == 0
+                            && did_real_work
+                            && !had_auto_refine_ok
+                            && turn < max_turns
+                        {
+                            pre_review_final_response = Some(final_response.clone());
+                            auto_refine_passes += 1;
+                            auto_review_requested = true;
+                            emit_auto_refine(
+                                self.stream_sink.as_ref(),
+                                &mut auto_refine_events,
+                                AutoRefineEvent {
+                                    phase: "checking".into(),
+                                    pass: 1,
+                                    max_passes: 1,
+                                    verifier_passed: false,
+                                    summary: "Running self-review pass 1/1".into(),
+                                    revision_id: None,
+                                    details: None,
+                                },
+                            );
+                            let mut s = self
+                                .session
+                                .write()
+                                .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                            s.append(
+                                "message",
+                                "user",
+                                "[AUTO-REFINE REVIEW pass 1/1] Verify your edits, tool outputs, and claims against every requirement. Fix any real bug or omission directly with tools; otherwise reply with [AUTO_REFINE_OK] followed by a concise final confirmation.",
+                                None,
+                                auto_refine_internal_meta(),
+                            )?;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1944,17 +2204,42 @@ impl AgentLoop {
                             scope: EntryScope::Local,
                             verifier_note: &note,
                             summary_prefix: "Auto-distilled verified trajectory",
-                            pass: auto_refine_passes,
+                            pass: auto_refine_passes.max(1),
                             max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
                             force_reason: None,
+                            expected_branch_version: turn_branch_version,
                         },
                         &mut auto_refine_events,
                     );
                 }
             }
 
+            // Drain live follow-up prompts ONLY after the current turn has settled and passed Mode 1.
+            if let Some(lf) = &self.live_followup
+                && let Ok(mut q) = lf.lock()
+            {
+                while let Some(m) = q.pop_front() {
+                    self.followup_queue.push_back(m);
+                }
+            }
+            if let Some(followup) = self.followup_queue.pop_front() {
+                auto_refine_passes = 0;
+                auto_review_requested = false;
+                last_failed_fingerprint = None;
+                last_failure_sig = None;
+                last_failed_verifier_cmd = None;
+                mutating_tool_ran_since_failure = false;
+                pre_review_final_response = None;
+                let mut s = self
+                    .session
+                    .write()
+                    .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
+                s.append("message", "user", followup, None, BTreeMap::new())?;
+                continue;
+            }
+
             return Ok(LoopTurnOutcome {
-                final_response,
+                final_response: strip_auto_refine_ok_marker(&final_response),
                 turns_executed: turn,
                 tool_results: all_tool_results,
                 ttsr_triggers: all_ttsr,
@@ -1969,8 +2254,30 @@ impl AgentLoop {
             });
         }
 
+        let note = format!("[harness] stopped: reached max_turns limit ({max_turns})");
+        if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
+            emit_auto_refine(
+                self.stream_sink.as_ref(),
+                &mut auto_refine_events,
+                AutoRefineEvent {
+                    phase: "stopped".into(),
+                    pass: auto_refine_passes.max(1),
+                    max_passes: self.config.loop_cfg.auto_refine_max_passes.clamp(1, 6),
+                    verifier_passed: false,
+                    summary: format!("Auto-refine stopped: reached max_turns limit ({max_turns})"),
+                    revision_id: None,
+                    details: None,
+                },
+            );
+        }
+        let cleaned = strip_auto_refine_ok_marker(&final_response);
+        let out_response = if cleaned.is_empty() {
+            note
+        } else {
+            format!("{cleaned}\n\n{note}")
+        };
         Ok(LoopTurnOutcome {
-            final_response: strip_auto_refine_ok_marker(&final_response),
+            final_response: out_response,
             turns_executed: max_turns,
             tool_results: all_tool_results,
             ttsr_triggers: all_ttsr,

@@ -5,11 +5,13 @@
 //! a pure, narrow-width-safe (`20x8`+) alt-screen inspector frame with live search,
 //! line wrapping toggle, item breadcrumb navigation, and scrolling.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::markdown::{DetailLevel, soft_wrap_line};
 use crate::theme::{
-    ResolvedTheme, display_width, sanitize_display_text, truncate_ansi_to_width, truncate_to_width,
+    ResolvedTheme, display_width, next_display_cluster, sanitize_display_text,
+    scroll_tail_to_width, truncate_ansi_to_width, truncate_to_width,
 };
 
 /// Hard per-item body cap (`256 KiB`) enforced on valid UTF-8 char boundaries so the
@@ -147,6 +149,8 @@ fn cap_utf8_bytes(raw: String, max_bytes: usize) -> String {
 pub struct OutputInspectorState {
     pub selected_idx: usize,
     pub scroll_offset: usize,
+    pub h_scroll: usize,
+    pub live_buffered_count: usize,
     pub wrap_lines: bool,
     pub search_active: bool,
     pub search_query: String,
@@ -154,6 +158,8 @@ pub struct OutputInspectorState {
     pub match_cursor: usize,
     pub status_toast: Option<String>,
     pending_search_jump: bool,
+    last_layout_key: Option<(usize, usize, bool)>,
+    last_total_visual: usize,
 }
 
 impl Default for OutputInspectorState {
@@ -167,6 +173,8 @@ impl OutputInspectorState {
         Self {
             selected_idx: 0,
             scroll_offset: 0,
+            h_scroll: 0,
+            live_buffered_count: 0,
             wrap_lines: true,
             search_active: false,
             search_query: String::new(),
@@ -174,21 +182,27 @@ impl OutputInspectorState {
             match_cursor: 0,
             status_toast: None,
             pending_search_jump: false,
+            last_layout_key: None,
+            last_total_visual: 0,
         }
     }
 
     pub fn open_latest(&mut self, ledger: &TranscriptOutputLedger) {
         self.selected_idx = ledger.latest_index().unwrap_or(0);
         self.scroll_offset = 0;
+        self.h_scroll = 0;
         self.search_active = false;
         self.search_query.clear();
         self.match_lines.clear();
         self.match_cursor = 0;
         self.status_toast = None;
         self.pending_search_jump = false;
+        self.last_layout_key = None;
+        self.last_total_visual = 0;
     }
 
     pub fn select_prev(&mut self, ledger: &TranscriptOutputLedger) {
+        self.status_toast = None;
         if ledger.is_empty() {
             self.selected_idx = 0;
             return;
@@ -198,13 +212,15 @@ impl OutputInspectorState {
         if next != self.selected_idx {
             self.selected_idx = next;
             self.scroll_offset = 0;
+            self.h_scroll = 0;
             self.match_lines.clear();
             self.match_cursor = 0;
-            self.status_toast = None;
+            self.last_layout_key = None;
         }
     }
 
     pub fn select_next(&mut self, ledger: &TranscriptOutputLedger) {
+        self.status_toast = None;
         if ledger.is_empty() {
             self.selected_idx = 0;
             return;
@@ -214,32 +230,53 @@ impl OutputInspectorState {
         if next != self.selected_idx {
             self.selected_idx = next;
             self.scroll_offset = 0;
+            self.h_scroll = 0;
             self.match_lines.clear();
             self.match_cursor = 0;
-            self.status_toast = None;
+            self.last_layout_key = None;
         }
     }
 
     pub fn scroll_up(&mut self, n: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(n);
+        self.status_toast = None;
     }
 
     pub fn scroll_down(&mut self, n: usize, viewport_rows: usize, total_rows: usize) {
         let max_off = total_rows.saturating_sub(viewport_rows);
         self.scroll_offset = self.scroll_offset.saturating_add(n).min(max_off);
+        self.status_toast = None;
     }
 
     pub fn scroll_top(&mut self) {
         self.scroll_offset = 0;
+        self.status_toast = None;
     }
 
     pub fn scroll_bottom(&mut self, viewport_rows: usize, total_rows: usize) {
         self.scroll_offset = total_rows.saturating_sub(viewport_rows);
+        self.status_toast = None;
+    }
+
+    pub fn scroll_left(&mut self, n: usize) {
+        self.h_scroll = self.h_scroll.saturating_sub(n);
+        self.status_toast = None;
+    }
+
+    pub fn scroll_right(&mut self, n: usize) {
+        self.h_scroll = self.h_scroll.saturating_add(n);
+        self.status_toast = None;
+    }
+
+    pub fn set_live_buffered_count(&mut self, count: usize) {
+        self.live_buffered_count = count;
     }
 
     pub fn toggle_wrap(&mut self) {
         self.wrap_lines = !self.wrap_lines;
         self.scroll_offset = 0;
+        self.h_scroll = 0;
+        self.last_layout_key = None;
         self.status_toast = Some(if self.wrap_lines {
             "wrap: on".into()
         } else {
@@ -347,13 +384,64 @@ impl OutputInspectorState {
     }
 
     /// Computes total visual row count for the currently selected item at `width`.
+    /// Hits the cached layout count from `render_inspector_screen` in O(1) when unchanged.
     pub fn total_visual_lines(&self, ledger: &TranscriptOutputLedger, width: usize) -> usize {
-        let Some(body) = self.current_body(ledger) else {
+        let Some(item) = self.current_item(ledger) else {
             return 0;
         };
         let w = width.max(1);
-        let (_, rows) = layout_body_rows(body, w, self.wrap_lines);
-        rows.len()
+        if self.last_layout_key == Some((item.id, w, self.wrap_lines)) {
+            return self.last_total_visual;
+        }
+        if !self.wrap_lines {
+            return if item.body.is_empty() {
+                1
+            } else {
+                item.body.lines().count().max(1)
+            };
+        }
+        layout_body_rows(&item.body, w, true).row_count()
+    }
+
+    fn recompute_matches(&mut self, layout: &BodyLayout<'_>, body_rows: usize) {
+        if self.search_query.is_empty() {
+            self.match_lines.clear();
+            self.match_cursor = 0;
+            self.pending_search_jump = false;
+            return;
+        }
+        let needle = self.search_query.as_str();
+        self.match_lines.clear();
+        match layout {
+            BodyLayout::Wrapped { rows, .. } => {
+                for (v_idx, (_, txt)) in rows.iter().enumerate() {
+                    if contains_ignore_ascii_case(txt, needle) {
+                        self.match_lines.push(v_idx);
+                    }
+                }
+            }
+            BodyLayout::Unwrapped { raw_lines, .. } => {
+                for (v_idx, raw) in raw_lines.iter().enumerate() {
+                    let clean = sanitize_line_cow(raw);
+                    if contains_ignore_ascii_case(&clean, needle) {
+                        self.match_lines.push(v_idx);
+                    }
+                }
+            }
+        }
+        if self.match_lines.is_empty() || self.match_cursor >= self.match_lines.len() {
+            self.match_cursor = 0;
+        }
+        if self.pending_search_jump {
+            self.pending_search_jump = false;
+            if let Some(&first_line) = self.match_lines.first() {
+                self.match_cursor = 0;
+                self.scroll_offset = first_line.saturating_sub(body_rows / 3);
+                self.status_toast = Some(format!("match 1/{}", self.match_lines.len()));
+            } else {
+                self.status_toast = Some("no matches".into());
+            }
+        }
     }
 
     /// Renders a complete alt-screen inspector frame of exact `height.max(4)` rows,
@@ -386,43 +474,15 @@ impl OutputInspectorState {
         let crumb_row = render_breadcrumb_row(ledger, self.selected_idx, theme, w);
         frame_lines.push(crumb_row);
 
-        // Body rows (`height - 4`)
+        // Body rows (`height - 4`): single-pass layout computation
         let mut total_visual = 0usize;
         if let Some(item) = self.current_item(ledger) {
-            let (digits, visual_rows) = layout_body_rows(&item.body, w, self.wrap_lines);
-            total_visual = visual_rows.len();
+            let layout = layout_body_rows(&item.body, w, self.wrap_lines);
+            total_visual = layout.row_count();
+            self.last_layout_key = Some((item.id, w, self.wrap_lines));
+            self.last_total_visual = total_visual;
 
-            if !self.search_query.is_empty() {
-                let needle = self.search_query.to_ascii_lowercase();
-                self.match_lines = visual_rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(v_idx, (_, txt))| {
-                        if txt.to_ascii_lowercase().contains(&needle) {
-                            Some(v_idx)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if self.match_lines.is_empty() || self.match_cursor >= self.match_lines.len() {
-                    self.match_cursor = 0;
-                }
-                if self.pending_search_jump {
-                    self.pending_search_jump = false;
-                    if let Some(&first_line) = self.match_lines.first() {
-                        self.match_cursor = 0;
-                        self.scroll_offset = first_line.saturating_sub(body_rows / 3);
-                        self.status_toast = Some(format!("match 1/{}", self.match_lines.len()));
-                    } else {
-                        self.status_toast = Some("no matches".into());
-                    }
-                }
-            } else {
-                self.match_lines.clear();
-                self.match_cursor = 0;
-                self.pending_search_jump = false;
-            }
+            self.recompute_matches(&layout, body_rows);
 
             let max_off = total_visual.saturating_sub(body_rows);
             self.scroll_offset = self.scroll_offset.min(max_off);
@@ -434,28 +494,65 @@ impl OutputInspectorState {
             };
 
             let end = (self.scroll_offset + body_rows).min(total_visual);
-            for (off, (line_no, text)) in visual_rows[self.scroll_offset..end].iter().enumerate() {
-                let v_idx = self.scroll_offset + off;
-                let gutter_plain = match line_no {
-                    Some(n) => format!(" {n:>digits$} "),
-                    None => " ".repeat(digits + 2),
-                };
-                let is_active = active_match_line == Some(v_idx);
-                let styled_gutter = if is_active {
-                    theme.paint(&theme.accent_sgr, &gutter_plain)
-                } else {
-                    theme.paint(&theme.dim_sgr, &gutter_plain)
-                };
-                let styled_text =
-                    highlight_search_matches(text, &self.search_query, theme, is_active);
-                let row = format!("{styled_gutter}{styled_text}");
-                frame_lines.push(truncate_ansi_to_width(&row, w));
+            match &layout {
+                BodyLayout::Wrapped { digits, rows } => {
+                    let digits = *digits;
+                    for (off, (line_no, text)) in rows[self.scroll_offset..end].iter().enumerate() {
+                        let v_idx = self.scroll_offset + off;
+                        let gutter_plain = match line_no {
+                            Some(n) => format!(" {n:>digits$} "),
+                            None => " ".repeat(digits + 2),
+                        };
+                        let is_active = active_match_line == Some(v_idx);
+                        let styled_gutter = if is_active {
+                            theme.paint(&theme.accent_sgr, &gutter_plain)
+                        } else {
+                            theme.paint(&theme.dim_sgr, &gutter_plain)
+                        };
+                        let styled_text =
+                            highlight_search_matches(text, &self.search_query, theme, is_active);
+                        let row = format!("{styled_gutter}{styled_text}");
+                        frame_lines.push(truncate_ansi_to_width(&row, w));
+                    }
+                }
+                BodyLayout::Unwrapped {
+                    digits,
+                    text_w,
+                    raw_lines,
+                } => {
+                    let digits = *digits;
+                    let text_w = *text_w;
+                    for (off, raw) in raw_lines[self.scroll_offset..end].iter().enumerate() {
+                        let v_idx = self.scroll_offset + off;
+                        let line_no = v_idx + 1;
+                        let gutter_plain = format!(" {line_no:>digits$} ");
+                        let is_active = active_match_line == Some(v_idx);
+                        let styled_gutter = if is_active {
+                            theme.paint(&theme.accent_sgr, &gutter_plain)
+                        } else {
+                            theme.paint(&theme.dim_sgr, &gutter_plain)
+                        };
+                        let clean = sanitize_line_cow(raw);
+                        let visible = slice_display_columns(&clean, self.h_scroll, text_w);
+                        let styled_text = highlight_search_matches(
+                            &visible,
+                            &self.search_query,
+                            theme,
+                            is_active,
+                        );
+                        let row = format!("{styled_gutter}{styled_text}");
+                        frame_lines.push(truncate_ansi_to_width(&row, w));
+                    }
+                }
             }
             for _ in (end - self.scroll_offset)..body_rows {
                 frame_lines.push(String::new());
             }
         } else {
             self.scroll_offset = 0;
+            self.h_scroll = 0;
+            self.last_layout_key = None;
+            self.last_total_visual = 0;
             self.match_lines.clear();
             self.match_cursor = 0;
             self.pending_search_jump = false;
@@ -479,10 +576,16 @@ impl OutputInspectorState {
             } else {
                 format!(" ({} matches)", self.match_lines.len())
             };
-            let raw = format!(
-                " /{}▏{match_info}",
-                sanitize_display_text(&self.search_query)
-            );
+            let match_w = display_width(&match_info);
+            let raw = if w > 3 + match_w {
+                let query_budget = w.saturating_sub(3 + match_w).max(1);
+                let shown_query = scroll_tail_to_width(&self.search_query, query_budget);
+                format!(" /{shown_query}▏{match_info}")
+            } else {
+                let query_budget = w.saturating_sub(3).max(1);
+                let shown_query = scroll_tail_to_width(&self.search_query, query_budget);
+                format!(" /{shown_query}▏")
+            };
             theme.paint(&theme.accent_sgr, &truncate_to_width(&raw, w))
         } else {
             let start_line = if total_visual == 0 {
@@ -492,11 +595,19 @@ impl OutputInspectorState {
             };
             let end_line = (self.scroll_offset + body_rows).min(total_visual);
             let wrap_label = if self.wrap_lines { "on" } else { "off" };
-            let left_plain = if let Some(toast) = &self.status_toast {
+            let mut left_plain = if let Some(toast) = &self.status_toast {
                 format!(" {}", sanitize_display_text(toast))
             } else {
-                format!(" lines {start_line}..{end_line}/{total_visual} · wrap:{wrap_label}")
+                let mut s =
+                    format!(" lines {start_line}..{end_line}/{total_visual} · wrap:{wrap_label}");
+                if !self.wrap_lines && self.h_scroll > 0 {
+                    s.push_str(&format!(" · col+{}", self.h_scroll));
+                }
+                s
             };
+            if self.live_buffered_count > 0 {
+                left_plain.push_str(&format!(" · +{} live buffered", self.live_buffered_count));
+            }
             let right_plain = if total_visual == 0 {
                 String::new()
             } else if self.scroll_offset == 0 && end_line >= total_visual {
@@ -547,11 +658,28 @@ impl OutputInspectorState {
     }
 }
 
-fn layout_body_rows(
-    body: &str,
-    width: usize,
-    wrap_lines: bool,
-) -> (usize, Vec<(Option<usize>, String)>) {
+enum BodyLayout<'a> {
+    Wrapped {
+        digits: usize,
+        rows: Vec<(Option<usize>, String)>,
+    },
+    Unwrapped {
+        digits: usize,
+        text_w: usize,
+        raw_lines: Vec<&'a str>,
+    },
+}
+
+impl BodyLayout<'_> {
+    fn row_count(&self) -> usize {
+        match self {
+            Self::Wrapped { rows, .. } => rows.len(),
+            Self::Unwrapped { raw_lines, .. } => raw_lines.len(),
+        }
+    }
+}
+
+fn layout_body_rows(body: &str, width: usize, wrap_lines: bool) -> BodyLayout<'_> {
     let raw_lines: Vec<&str> = if body.is_empty() {
         vec![""]
     } else {
@@ -562,20 +690,104 @@ fn layout_body_rows(
     let gutter_w = digits + 2;
     let text_w = width.saturating_sub(gutter_w).max(1);
 
+    if !wrap_lines {
+        return BodyLayout::Unwrapped {
+            digits,
+            text_w,
+            raw_lines,
+        };
+    }
+
     let mut rows = Vec::with_capacity(total_logical);
     for (idx, raw) in raw_lines.iter().enumerate() {
         let line_no = idx + 1;
-        if wrap_lines {
-            let wrapped = soft_wrap_line(raw, text_w);
-            for (sub, chunk) in wrapped.into_iter().enumerate() {
-                rows.push((if sub == 0 { Some(line_no) } else { None }, chunk));
-            }
-        } else {
-            let clean = sanitize_display_text(raw);
-            rows.push((Some(line_no), truncate_to_width(&clean, text_w)));
+        let wrapped = soft_wrap_line(raw, text_w);
+        for (sub, chunk) in wrapped.into_iter().enumerate() {
+            rows.push((if sub == 0 { Some(line_no) } else { None }, chunk));
         }
     }
-    (digits, rows)
+    BodyLayout::Wrapped { digits, rows }
+}
+
+fn sanitize_line_cow(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(sanitize_display_text(raw))
+    }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Slices a sanitized single-line string starting at display column `skip_cols`
+/// and clipping to at most `max_cols` display columns (appending `…` when more
+/// columns remain past `skip_cols + max_cols`).
+fn slice_display_columns(clean: &str, skip_cols: usize, max_cols: usize) -> String {
+    if max_cols == 0 || clean.is_empty() {
+        return String::new();
+    }
+    if skip_cols == 0 {
+        return truncate_to_width(clean, max_cols);
+    }
+
+    let mut col = 0usize;
+    let mut rest = clean;
+    let mut straddle_pad = 0usize;
+    while !rest.is_empty() && col < skip_cols {
+        let cluster = next_display_cluster(rest);
+        let cw = display_width(cluster);
+        rest = &rest[cluster.len()..];
+        if col + cw > skip_cols {
+            straddle_pad = (col + cw - skip_cols).min(max_cols);
+            break;
+        }
+        col += cw;
+    }
+
+    let rem_w = straddle_pad + display_width(rest);
+    if rem_w <= max_cols {
+        if straddle_pad == 0 {
+            return rest.to_string();
+        }
+        let mut out = String::with_capacity(straddle_pad + rest.len());
+        for _ in 0..straddle_pad {
+            out.push(' ');
+        }
+        out.push_str(rest);
+        return out;
+    }
+
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::with_capacity(rest.len().min(max_cols * 4) + 3);
+    let pad_fit = straddle_pad.min(budget);
+    for _ in 0..pad_fit {
+        out.push(' ');
+    }
+    let mut used = pad_fit;
+
+    let mut cur = rest;
+    while !cur.is_empty() {
+        let cluster = next_display_cluster(cur);
+        let cw = display_width(cluster);
+        if used + cw > budget {
+            break;
+        }
+        out.push_str(cluster);
+        used += cw;
+        cur = &cur[cluster.len()..];
+    }
+    out.push('…');
+    out
 }
 
 fn render_header_row(

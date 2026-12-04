@@ -31,18 +31,21 @@ use arah_core::{
 use arah_remote::RunningDaemon;
 use arah_tape::ProofCarryingBundle;
 use arah_tui::{
-    AutocompletePopup, BRAILLE_SPINNER, BannerGroup, CompletionTrigger, ComposerState,
-    DEC_2026_BEGIN, DEC_2026_END, DetailLevel, DockBanner, FooterSegment, InlineDock,
-    InspectableKind, KeyDispatch, KeybindRouter, NonBlockingRenderer, OutputInspectorState,
-    ProofTier, ResolvedTheme, SelectItem, SelectorState, SemanticTone, SlashCommandEntry,
-    SlashStreamingPolicy, TerminalGuard, ToolCardData, TranscriptOutputLedger, UserMessageMeta,
-    build_composer_dock_frame_rich, builtin_slash_commands, display_width,
+    AltScreenGuard, AutocompletePopup, BRAILLE_SPINNER, BannerGroup, CompletionTrigger,
+    ComposerState, DEC_2026_BEGIN, DEC_2026_END, DetailLevel, DockBanner, FooterSegment,
+    InlineDock, InspectableKind, KeyDispatch, KeybindRouter, NonBlockingRenderer,
+    OutputInspectorState, ProofTier, ResolvedTheme, SelectItem, SelectorState, SemanticTone,
+    SlashCommandEntry, SlashStreamingPolicy, TerminalGuard, ToolCardData, TranscriptOutputLedger,
+    UserMessageMeta, build_composer_dock_frame_rich, builtin_slash_commands,
     emergency_restore_terminal, find_slash_command_suggestion, ghost_arg_hint, is_path_word,
     normalize_crlf, osc7_cwd, osc8_hyperlink, osc9_4_progress, osc52_clipboard_text,
     osc7501_program_status, render_compact_header, render_context_bar, render_markdown,
     render_refinement_card, render_thinking_block, render_tool_card_compressed,
     render_unified_diff, render_user_message_card, run_inline_selector, streaming_policy_for,
-    terminal_size_clamped, truncate_to_width,
+    terminal_size_clamped, truncate_to_width, user_message_will_fold,
+};
+use arah_types::{
+    ToolCallRequest, format_stored_tool_text_for_display, format_tool_output_for_display,
 };
 
 use crate::app::ArahAgentApp;
@@ -457,16 +460,17 @@ fn current_hhmm() -> String {
     hhmm_from_epoch_secs(secs)
 }
 
-fn estimate_wrapped_lines(text: &str, width: usize) -> usize {
-    let body_w = width
-        .saturating_sub(4)
-        .max(10)
-        .min(width.saturating_sub(2).max(1));
-    let mut total = 0usize;
-    for l in text.lines() {
-        total += display_width(l).div_ceil(body_w).max(1);
+/// Compact one-line preview of tool call JSON arguments (matches live `AgentLoop` preview).
+fn format_tool_args_preview(arguments: &Value) -> Option<String> {
+    let raw_args = arguments.to_string();
+    if raw_args == "{}" || raw_args == "null" {
+        None
+    } else if raw_args.chars().count() > 80 {
+        let trunc: String = raw_args.chars().take(77).collect();
+        Some(format!("{trunc}..."))
+    } else {
+        Some(raw_args)
     }
-    total.max(1)
 }
 
 /// Detects legacy unbracketed multiline paste bursts (`>= 4` rapid keys with an embedded Enter)
@@ -523,6 +527,20 @@ fn is_slash_command_input(trimmed: &str) -> bool {
     !first_tok.is_empty() && !is_path_word(first_tok)
 }
 
+/// Splits a slash command line into `(lowercased_command, trimmed_args)` while preserving
+/// argument case and returning `None` for non-commands or Unix paths like `/usr/bin/env`.
+fn split_slash_command(line: &str) -> Option<(String, &str)> {
+    let trimmed = line.trim();
+    if !is_slash_command_input(trimmed) {
+        return None;
+    }
+    let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((c, r)) => (c, r.trim()),
+        None => (trimmed, ""),
+    };
+    Some((cmd.to_ascii_lowercase(), rest))
+}
+
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let plen = prefix.len();
     if s.len() >= plen && s.is_char_boundary(plen) && s[..plen].eq_ignore_ascii_case(prefix) {
@@ -561,8 +579,8 @@ fn commit_user_prompt_card<W: Write>(
         },
     );
     ctx.dock.commit_above(ctx.stdout, &card)?;
-    let logical_lines = prompt.lines().count();
-    if logical_lines > 12 || estimate_wrapped_lines(prompt, width) > 12 {
+    if user_message_will_fold(prompt, width) {
+        let logical_lines = prompt.lines().count().max(1);
         ctx.output_ledger.push(
             InspectableKind::UserPrompt,
             format!("You #{turn_num}"),
@@ -588,52 +606,174 @@ struct ReplayCtx<'a, W: Write> {
     last_diff_text: &'a mut String,
 }
 
-/// Replays up to the last 12 entries of the active session on startup (`--resume`) or after
-/// `/sessions` hot-switch using boxed user cards, rendered Markdown, and compressed tool cards,
-/// while repopulating `output_ledger` for `Ctrl+O` inspection.
+struct ReplayedEntry {
+    role: String,
+    kind: String,
+    content: String,
+    timestamp_ms: u64,
+    tool_calls: Vec<ToolCallRequest>,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    reasoning_content: Option<String>,
+}
+
+/// Replays up to the last 12 displayable entries of the active session on startup (`--resume`)
+/// or after `/sessions` hot-switch using boxed user cards, rendered Markdown, and compressed
+/// tool cards, while repopulating `output_ledger` for `Ctrl+O` inspection. Slices the tail
+/// window BEFORE blob hydration so one corrupt ancient blob never aborts replay.
 fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result<()> {
-    let (session_id, messages, ts_by_id, kind_by_id) = {
+    let (session_id, total_count, prior_user_turns, mut tool_args_by_call_id, tail_entries) = {
         let Ok(guard) = ctx.app.session.read() else {
             return Ok(());
         };
-        if guard.entries().is_empty() {
+        let all_entries = guard.entries();
+        if all_entries.is_empty() {
             return Ok(());
         }
         let sid = guard.session_id().to_string();
-        let msgs = match guard.derive_messages(None) {
-            Ok(m) => m,
-            Err(_) => return Ok(()),
+
+        // Walk the active branch (respecting `/branch` head_id) without hydrating blobs yet.
+        let active_branch: Vec<&arah_core::SessionEntry> = if let Some(head) = guard.head_id() {
+            let by_id: HashMap<&str, &arah_core::SessionEntry> =
+                all_entries.iter().map(|e| (e.id.as_str(), e)).collect();
+            let mut chain = Vec::new();
+            let mut cur = Some(head);
+            let mut steps = 0usize;
+            while let Some(id) = cur {
+                steps += 1;
+                if steps > all_entries.len() + 1 {
+                    break;
+                }
+                let Some(&entry) = by_id.get(id) else {
+                    break;
+                };
+                chain.push(entry);
+                cur = entry.parent_id.as_deref();
+            }
+            chain.reverse();
+            chain
+        } else {
+            all_entries.iter().collect()
         };
-        if msgs.is_empty() {
+
+        let is_displayable = |e: &arah_core::SessionEntry| -> bool {
+            e.kind == "message" || e.kind == "compaction_summary" || e.kind == "compaction"
+        };
+        let is_compaction_entry = |e: &arah_core::SessionEntry| -> bool {
+            e.kind == "compaction_summary"
+                || e.kind == "compaction"
+                || e.content.starts_with("[NON-DESTRUCTIVE COMPACTION SUMMARY")
+        };
+
+        let total_displayable = active_branch
+            .iter()
+            .copied()
+            .filter(|e| is_displayable(e))
+            .count();
+        if total_displayable == 0 {
             return Ok(());
         }
-        let mut ts_map: HashMap<String, u64> = HashMap::new();
-        let mut kind_map: HashMap<String, String> = HashMap::new();
-        for e in guard.entries() {
-            ts_map.insert(e.id.clone(), e.timestamp_ms);
-            kind_map.insert(e.id.clone(), e.kind.clone());
+
+        // Slice the tail 24 entries FIRST so ancient blobs are never touched, then take up to
+        // the last 12 displayable messages from that window.
+        let tail_window_start = active_branch.len().saturating_sub(24);
+        let tail_window = &active_branch[tail_window_start..];
+        let mut displayable_in_tail: Vec<(usize, &arah_core::SessionEntry)> = tail_window
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, e)| is_displayable(e))
+            .map(|(rel_idx, e)| (tail_window_start + rel_idx, e))
+            .collect();
+        let replay_start_in_tail = displayable_in_tail.len().saturating_sub(12);
+        let first_replayed_idx = displayable_in_tail
+            .get(replay_start_in_tail)
+            .map_or(active_branch.len(), |(idx, _)| *idx);
+
+        let prior_user_turns = active_branch[..first_replayed_idx]
+            .iter()
+            .copied()
+            .filter(|e| is_displayable(e) && e.role == "user" && !is_compaction_entry(e))
+            .count();
+
+        // Pair `assistant.tool_calls` (`call_id -> args_preview`) across the full 24-entry
+        // tail window so even a `role == "tool"` entry at the start of the 12-message slice
+        // displays its arguments preview cleanly.
+        let mut tool_args_map: HashMap<String, String> = HashMap::new();
+        for entry in tail_window {
+            if entry.role == "assistant"
+                && let Some(val) = entry.metadata.get("tool_calls")
+                && let Ok(calls) = serde_json::from_value::<Vec<ToolCallRequest>>(val.clone())
+            {
+                for tc in calls {
+                    if let Some(prev) = format_tool_args_preview(&tc.arguments) {
+                        tool_args_map.insert(tc.call_id, prev);
+                    }
+                }
+            }
         }
-        (sid, msgs, ts_map, kind_map)
+
+        let replayed: Vec<ReplayedEntry> = displayable_in_tail
+            .drain(replay_start_in_tail..)
+            .map(|(_, entry)| {
+                let content = guard
+                    .resolve_content(entry)
+                    .unwrap_or_else(|_| entry.content.clone());
+                let is_comp = entry.kind == "compaction_summary" || entry.kind == "compaction";
+                let role = if is_comp && entry.role == "system" {
+                    "user".to_string()
+                } else {
+                    entry.role.clone()
+                };
+                let tool_calls: Vec<ToolCallRequest> = entry
+                    .metadata
+                    .get("tool_calls")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let tool_call_id = entry
+                    .metadata
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let tool_name = entry
+                    .metadata
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let reasoning_content = entry
+                    .metadata
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                ReplayedEntry {
+                    role,
+                    kind: entry.kind.clone(),
+                    content,
+                    timestamp_ms: entry.timestamp_ms,
+                    tool_calls,
+                    tool_call_id,
+                    tool_name,
+                    reasoning_content,
+                }
+            })
+            .collect();
+
+        (
+            sid,
+            total_displayable,
+            prior_user_turns,
+            tool_args_map,
+            replayed,
+        )
     };
 
-    let is_compaction_msg = |m: &arah_core::ChatMessage| -> bool {
-        let by_kind = m
-            .entry_id
-            .as_deref()
-            .and_then(|id| kind_by_id.get(id))
-            .is_some_and(|k| k == "compaction_summary" || k == "compaction");
-        by_kind || m.content.starts_with("[NON-DESTRUCTIVE COMPACTION SUMMARY")
-    };
+    if tail_entries.is_empty() {
+        return Ok(());
+    }
 
-    let total_count = messages.len();
-    let start = total_count.saturating_sub(12);
-    let mut turn_num = messages[..start]
-        .iter()
-        .filter(|m| m.role == "user" && !is_compaction_msg(m))
-        .count();
-
-    let shown = total_count - start;
-    let suffix = if start > 0 {
+    let mut turn_num = prior_user_turns;
+    let shown = tail_entries.len();
+    let suffix = if total_count > shown {
         format!("showing last {shown} of {total_count}")
     } else {
         format!("{total_count} message(s)")
@@ -648,17 +788,21 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
         ),
     )?;
 
-    for msg in &messages[start..] {
-        let ts_str = msg
-            .entry_id
-            .as_deref()
-            .and_then(|id| ts_by_id.get(id))
-            .map(|ms| hhmm_from_epoch_secs(*ms / 1000))
-            .unwrap_or_else(current_hhmm);
+    for msg in &tail_entries {
+        let ts_str = if msg.timestamp_ms > 0 {
+            hhmm_from_epoch_secs(msg.timestamp_ms / 1000)
+        } else {
+            current_hhmm()
+        };
+        let is_compaction = msg.kind == "compaction_summary"
+            || msg.kind == "compaction"
+            || msg
+                .content
+                .starts_with("[NON-DESTRUCTIVE COMPACTION SUMMARY");
 
         match msg.role.as_str() {
             "user" => {
-                if is_compaction_msg(msg) {
+                if is_compaction {
                     let first = msg
                         .content
                         .lines()
@@ -693,8 +837,8 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
                     },
                 );
                 ctx.dock.commit_above(ctx.stdout, &card)?;
-                let logical_lines = body.lines().count();
-                if logical_lines > 12 || estimate_wrapped_lines(body, ctx.width) > 12 {
+                if user_message_will_fold(body, ctx.width) {
+                    let logical_lines = body.lines().count().max(1);
                     ctx.output_ledger.push(
                         InspectableKind::UserPrompt,
                         format!("You #{turn_num}"),
@@ -706,6 +850,11 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
                 }
             }
             "assistant" => {
+                for tc in &msg.tool_calls {
+                    if let Some(prev) = format_tool_args_preview(&tc.arguments) {
+                        tool_args_by_call_id.insert(tc.call_id.clone(), prev);
+                    }
+                }
                 if let Some(rc) = &msg.reasoning_content
                     && !rc.trim().is_empty()
                 {
@@ -728,6 +877,11 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
             }
             "tool" => {
                 let tool_name = msg.tool_name.as_deref().unwrap_or("tool");
+                let args_prev = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|cid| tool_args_by_call_id.get(cid))
+                    .map(String::as_str);
                 let parsed = serde_json::from_str::<Value>(&msg.content).ok();
                 let ok = parsed
                     .as_ref()
@@ -739,24 +893,29 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
                     });
                 let diff = parsed
                     .as_ref()
-                    .and_then(|v| v.get("diff").and_then(Value::as_str))
+                    .and_then(|v| {
+                        v.get("diff")
+                            .or_else(|| v.get("output").and_then(|o| o.get("diff")))
+                            .and_then(Value::as_str)
+                    })
                     .map(ToString::to_string);
                 if let Some(ref d) = diff
                     && !d.trim().is_empty()
                 {
                     *ctx.last_diff_text = d.clone();
                 }
-                let line_count = msg.content.lines().count();
+                let formatted_out = format_stored_tool_text_for_display(tool_name, &msg.content);
+                let line_count = formatted_out.lines().count();
                 let ledger_body = match &diff {
-                    Some(d) if !d.trim().is_empty() && !msg.content.contains(d.as_str()) => {
-                        format!("{d}\n\n── tool output ──\n{}", msg.content)
+                    Some(d) if !d.trim().is_empty() && !formatted_out.contains(d.as_str()) => {
+                        format!("{d}\n\n── tool output ──\n{formatted_out}")
                     }
-                    _ => msg.content.clone(),
+                    _ => formatted_out.clone(),
                 };
                 ctx.output_ledger.push(
                     InspectableKind::Tool,
                     tool_name.to_string(),
-                    "resumed",
+                    args_prev.unwrap_or("resumed"),
                     format!("{} · {line_count} lines", if ok { "ok" } else { "failed" }),
                     ledger_body,
                     ts_str,
@@ -767,8 +926,8 @@ fn replay_recent_session_history<W: Write>(ctx: &mut ReplayCtx<'_, W>) -> Result
                         name: tool_name,
                         ok,
                         elapsed_ms: 0,
-                        args_preview: None,
-                        output_text: Some(msg.content.as_str()),
+                        args_preview: args_prev,
+                        output_text: Some(formatted_out.as_str()),
                         total_lines: line_count,
                         diff: diff.as_deref(),
                         detail: ctx.detail_level,
@@ -1341,6 +1500,65 @@ fn format_context_block(
     out
 }
 
+const MAX_DEFERRED_DELTA_BYTES: usize = 512 * 1024;
+const MAX_DEFERRED_EVENTS: usize = 512;
+const OSC52_MAX_RAW_BYTES: usize = 74 * 1024;
+
+fn push_commit_chunk(buf: &mut String, text: &str) {
+    buf.push_str(text);
+    if !text.ends_with('\n') {
+        buf.push('\n');
+    }
+}
+
+fn append_bounded_delta(dst: &mut String, chunk: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes {
+        return;
+    }
+    let remain = max_bytes - dst.len();
+    if chunk.len() <= remain {
+        dst.push_str(chunk);
+    } else {
+        let mut end = remain;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        dst.push_str(&chunk[..end]);
+    }
+}
+
+fn push_deferred_stream_event(deferred: &mut Vec<StreamEvent>, ev: StreamEvent) {
+    match ev {
+        StreamEvent::TextDelta(t) => {
+            if let Some(StreamEvent::TextDelta(prev)) = deferred.last_mut() {
+                append_bounded_delta(prev, &t, MAX_DEFERRED_DELTA_BYTES);
+                return;
+            }
+            if deferred.len() < MAX_DEFERRED_EVENTS {
+                let mut buf = String::new();
+                append_bounded_delta(&mut buf, &t, MAX_DEFERRED_DELTA_BYTES);
+                deferred.push(StreamEvent::TextDelta(buf));
+            }
+        }
+        StreamEvent::ThinkingDelta(t) => {
+            if let Some(StreamEvent::ThinkingDelta(prev)) = deferred.last_mut() {
+                append_bounded_delta(prev, &t, MAX_DEFERRED_DELTA_BYTES);
+                return;
+            }
+            if deferred.len() < MAX_DEFERRED_EVENTS {
+                let mut buf = String::new();
+                append_bounded_delta(&mut buf, &t, MAX_DEFERRED_DELTA_BYTES);
+                deferred.push(StreamEvent::ThinkingDelta(buf));
+            }
+        }
+        other => {
+            if deferred.len() < MAX_DEFERRED_EVENTS {
+                deferred.push(other);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamTurnState {
     thinking_buf: String,
@@ -1355,9 +1573,8 @@ struct StreamTurnState {
     committed_inline_diffs: usize,
 }
 
-struct StreamRenderCtx<'a, W: Write> {
-    stdout: &'a mut W,
-    dock: &'a mut InlineDock,
+struct StreamRenderCtx<'a> {
+    pending_commit: &'a mut String,
     theme: &'a ResolvedTheme,
     detail_level: DetailLevel,
     width: usize,
@@ -1365,11 +1582,7 @@ struct StreamRenderCtx<'a, W: Write> {
     last_diff_text: &'a mut String,
 }
 
-fn process_stream_event<W: Write>(
-    ev: StreamEvent,
-    st: &mut StreamTurnState,
-    ctx: &mut StreamRenderCtx<'_, W>,
-) -> Result<()> {
+fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>) {
     let w = ctx.width;
     match ev {
         StreamEvent::TurnStart { turn } => {
@@ -1380,8 +1593,7 @@ fn process_stream_event<W: Write>(
                 }
                 if !st.block_buf.trim().is_empty() {
                     let rem = std::mem::take(&mut st.block_buf);
-                    ctx.dock
-                        .commit_above(ctx.stdout, &render_markdown(ctx.theme, &rem, w))?;
+                    push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &rem, w));
                 }
                 st.committed_any_stream_lines = false;
             }
@@ -1404,8 +1616,7 @@ fn process_stream_event<W: Write>(
                     if st.in_table && !st.block_buf.is_empty() {
                         let tbl = std::mem::take(&mut st.block_buf);
                         st.in_table = false;
-                        ctx.dock
-                            .commit_above(ctx.stdout, &render_markdown(ctx.theme, &tbl, w))?;
+                        push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &tbl, w));
                         st.committed_any_stream_lines = true;
                     }
                     st.block_buf.push_str(&settled_line);
@@ -1413,8 +1624,7 @@ fn process_stream_event<W: Write>(
                     if st.in_fence {
                         st.in_fence = false;
                         let blk = std::mem::take(&mut st.block_buf);
-                        ctx.dock
-                            .commit_above(ctx.stdout, &render_markdown(ctx.theme, &blk, w))?;
+                        push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &blk, w));
                         st.committed_any_stream_lines = true;
                     } else {
                         st.in_fence = true;
@@ -1435,13 +1645,12 @@ fn process_stream_event<W: Write>(
                 if st.in_table && !st.block_buf.is_empty() {
                     let tbl = std::mem::take(&mut st.block_buf);
                     st.in_table = false;
-                    ctx.dock
-                        .commit_above(ctx.stdout, &render_markdown(ctx.theme, &tbl, w))?;
+                    push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &tbl, w));
                 }
                 let rendered = render_markdown(ctx.theme, &settled_line, w)
                     .trim_end_matches('\n')
                     .to_string();
-                ctx.dock.commit_above(ctx.stdout, &rendered)?;
+                push_commit_chunk(ctx.pending_commit, &rendered);
                 st.committed_any_stream_lines = true;
             }
         }
@@ -1460,14 +1669,12 @@ fn process_stream_event<W: Write>(
                 let blk = std::mem::take(&mut st.block_buf);
                 st.in_fence = false;
                 st.in_table = false;
-                ctx.dock
-                    .commit_above(ctx.stdout, &render_markdown(ctx.theme, &blk, w))?;
+                push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &blk, w));
                 st.committed_any_stream_lines = true;
             }
             if !st.live_line_buf.trim().is_empty() {
                 let rem = std::mem::take(&mut st.live_line_buf);
-                ctx.dock
-                    .commit_above(ctx.stdout, &render_markdown(ctx.theme, &rem, w))?;
+                push_commit_chunk(ctx.pending_commit, &render_markdown(ctx.theme, &rem, w));
                 st.committed_any_stream_lines = true;
             }
             if !args_preview.trim().is_empty() {
@@ -1560,7 +1767,7 @@ fn process_stream_event<W: Write>(
                     ctx.theme.warn(guard)
                 ));
             }
-            ctx.dock.commit_above(ctx.stdout, &card)?;
+            push_commit_chunk(ctx.pending_commit, &card);
             st.committed_tool_cards += 1;
         }
         StreamEvent::AutoRefine {
@@ -1614,10 +1821,9 @@ fn process_stream_event<W: Write>(
                 ctx.detail_level,
                 w,
             );
-            ctx.dock.commit_above(ctx.stdout, &card)?;
+            push_commit_chunk(ctx.pending_commit, &card);
         }
     }
-    Ok(())
 }
 
 struct InspectorOverlayIo<'a, W: Write> {
@@ -1628,9 +1834,10 @@ struct InspectorOverlayIo<'a, W: Write> {
     term_stop: &'a AtomicBool,
 }
 
-/// Runs the alt-screen `Ctrl+O` full-output inspector overlay. When invoked during an active
-/// streaming turn, drains `active_ev_rx` into `deferred_events` on every poll tick so ZERO
-/// streaming chunks or tool completions are lost while inspecting!
+/// Runs the alt-screen `Ctrl+O` full-output inspector overlay guarded by RAII `AltScreenGuard`.
+/// When invoked during an active streaming turn, drains `active_ev_rx` into `deferred_events`
+/// (coalescing consecutive text/thinking deltas safely) so ZERO streaming chunks or tool
+/// completions are lost while inspecting!
 fn run_output_inspector_overlay<W: Write>(
     io_ctx: &mut InspectorOverlayIo<'_, W>,
     ledger: &TranscriptOutputLedger,
@@ -1640,8 +1847,7 @@ fn run_output_inspector_overlay<W: Write>(
 ) -> Result<()> {
     io_ctx.dock.clear(io_ctx.writer)?;
     inspector.open_latest(ledger);
-    write!(io_ctx.writer, "\x1b[?1049h\x1b[?25l\x1b[H")?;
-    io_ctx.writer.flush()?;
+    let mut alt_guard = AltScreenGuard::enter(io_ctx.writer)?;
 
     let mut last_screen = String::new();
     let loop_res: Result<()> = (|| {
@@ -1651,9 +1857,10 @@ fn run_output_inspector_overlay<W: Write>(
             }
             if let Some(rx) = active_ev_rx.as_deref_mut() {
                 while let Ok(ev) = rx.try_recv() {
-                    deferred_events.push(ev);
+                    push_deferred_stream_event(deferred_events, ev);
                 }
             }
+            inspector.set_live_buffered_count(deferred_events.len());
             let (w, h) = terminal_size_clamped();
             let screen =
                 inspector.render_inspector_screen(ledger, io_ctx.theme, *io_ctx.detail_level, w, h);
@@ -1702,6 +1909,26 @@ fn run_output_inspector_overlay<W: Write>(
                             | (KeyCode::Char('q'), KeyModifiers::NONE)
                             | (KeyCode::Char('o'), KeyModifiers::CONTROL)
                             | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
+                            (KeyCode::Char('h'), KeyModifiers::NONE) => {
+                                if !inspector.wrap_lines {
+                                    inspector.scroll_left(8);
+                                }
+                            }
+                            (KeyCode::Char('l'), KeyModifiers::NONE) => {
+                                if !inspector.wrap_lines {
+                                    inspector.scroll_right(8);
+                                }
+                            }
+                            (KeyCode::Left, m) if m.contains(KeyModifiers::SHIFT) => {
+                                if !inspector.wrap_lines {
+                                    inspector.scroll_left(8);
+                                }
+                            }
+                            (KeyCode::Right, m) if m.contains(KeyModifiers::SHIFT) => {
+                                if !inspector.wrap_lines {
+                                    inspector.scroll_right(8);
+                                }
+                            }
                             (KeyCode::Left, _)
                             | (KeyCode::Char('['), _)
                             | (KeyCode::BackTab, _) => inspector.select_prev(ledger),
@@ -1735,11 +1962,16 @@ fn run_output_inspector_overlay<W: Write>(
                             (KeyCode::Char('N'), _) => inspector.prev_match(viewport_rows),
                             (KeyCode::Char('y'), KeyModifiers::NONE) => {
                                 if let Some(body) = inspector.current_body(ledger) {
-                                    let seq = osc52_clipboard_text(body);
-                                    let _ = write!(io_ctx.writer, "{seq}");
-                                    let _ = io_ctx.writer.flush();
-                                    inspector.status_toast =
-                                        Some("Copied full output to clipboard".into());
+                                    let via = copy_text_to_clipboard(io_ctx.writer, body);
+                                    let osc52_only = !via.contains("system clipboard");
+                                    let toast_msg =
+                                        if osc52_only && body.len() > OSC52_MAX_RAW_BYTES {
+                                            "Copied to clipboard (truncated to 74 KiB via OSC 52)"
+                                                .to_string()
+                                        } else {
+                                            format!("Copied full output to clipboard ({via})")
+                                        };
+                                    inspector.status_toast = Some(toast_msg);
                                 }
                             }
                             (KeyCode::Char('d'), KeyModifiers::NONE) => {
@@ -1757,11 +1989,11 @@ fn run_output_inspector_overlay<W: Write>(
         Ok(())
     })();
 
-    let _ = write!(io_ctx.writer, "\x1b[?25h\x1b[?1049l");
-    let _ = io_ctx.writer.flush();
+    let _ = alt_guard.leave(io_ctx.writer);
+    inspector.set_live_buffered_count(0);
     if let Some(rx) = active_ev_rx {
         while let Ok(ev) = rx.try_recv() {
-            deferred_events.push(ev);
+            push_deferred_stream_event(deferred_events, ev);
         }
     }
     loop_res
@@ -1793,539 +2025,506 @@ async fn exec_immediate_streaming_slash_cmd<W: Write>(
     ctx: &mut StreamingSlashCtx<'_, W>,
     line: &str,
 ) -> Result<()> {
+    let trimmed = line.trim();
     ctx.dock.commit_above(
         ctx.stdout,
-        &format!("  {} {}", ctx.theme.dim("❯"), ctx.theme.accent(line)),
+        &format!("  {} {}", ctx.theme.dim("❯"), ctx.theme.accent(trimmed)),
     )?;
 
-    if line == "/help" {
-        let help = format_help_block(ctx.theme, ctx.slash_commands, ctx.newline_hint);
-        ctx.dock.commit_above(ctx.stdout, &help)?;
+    let Some((cmd, args)) = split_slash_command(trimmed) else {
         return Ok(());
-    }
-    if line == "/hotkeys" {
-        let hk = format_hotkeys_block(ctx.theme, ctx.active_leader_key, ctx.keybinds);
-        ctx.dock.commit_above(ctx.stdout, &hk)?;
-        return Ok(());
-    }
-    if line == "/theme" || line.starts_with("/theme ") {
-        let target = line.strip_prefix("/theme").unwrap_or("").trim();
-        if !target.is_empty() {
-            *ctx.theme = ResolvedTheme::resolve_detected(target);
-            let _ = persist_user_theme(&ctx.theme.name);
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Theme switched to {}",
-                    ctx.theme.ok("✓"),
-                    ctx.theme.accent(&ctx.theme.name)
-                ),
-            )?;
-        } else {
-            let names: Vec<String> = ResolvedTheme::builtin_themes()
-                .into_iter()
-                .map(|t| t.name)
-                .collect();
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Active theme: {} · available: {} (pass `/theme <name>`)",
-                    ctx.theme.muted("·"),
-                    ctx.theme.accent(&ctx.theme.name),
-                    names.join(", ")
-                ),
-            )?;
+    };
+
+    match cmd.as_str() {
+        "/help" => {
+            let help = format_help_block(ctx.theme, ctx.slash_commands, ctx.newline_hint);
+            ctx.dock.commit_above(ctx.stdout, &help)?;
         }
-        return Ok(());
-    }
-    if line == "/tier" || line.starts_with("/tier ") {
-        let arg = line
-            .strip_prefix("/tier")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if matches!(
-            arg.as_str(),
-            "auto" | "frontier" | "freehand" | "guided" | "structured"
-        ) {
-            ctx.app.set_harness_tier(&arg);
-            let (_, norm_tier) = ctx.app.current_harness_tier();
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
-                    ctx.theme.ok("✓"),
-                    ctx.theme.accent(&norm_tier)
-                ),
-            )?;
-        } else {
-            let (mode, tier_cfg) = ctx.app.current_harness_tier();
-            let eff = arah_config::resolve_harness_tier(
-                &mode,
-                &tier_cfg,
-                &ctx.app.current_provider().name,
-                &ctx.app.current_provider().model,
-            );
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
-                    ctx.theme.accent("◆"),
-                    ctx.theme.bold(eff),
-                    tier_cfg,
-                    mode
-                ),
-            )?;
+        "/hotkeys" => {
+            let hk = format_hotkeys_block(ctx.theme, ctx.active_leader_key, ctx.keybinds);
+            ctx.dock.commit_above(ctx.stdout, &hk)?;
         }
-        return Ok(());
-    }
-    if line == "/effort" || line.starts_with("/effort ") {
-        let arg = line
-            .strip_prefix("/effort")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let mut p = ctx.app.current_provider();
-        if arg.is_empty() {
-            let eff = if p.reasoning_effort.is_empty() {
-                "off"
+        "/theme" => {
+            if !args.is_empty() {
+                *ctx.theme = ResolvedTheme::resolve_detected(args);
+                let _ = persist_user_theme(&ctx.theme.name);
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Theme switched to {}",
+                        ctx.theme.ok("✓"),
+                        ctx.theme.accent(&ctx.theme.name)
+                    ),
+                )?;
             } else {
-                p.reasoning_effort.as_str()
-            };
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Reasoning effort: {} (use `/effort off|low|medium|high|max` or Shift+Tab)",
-                    ctx.theme.muted("·"),
-                    ctx.theme.accent(eff)
-                ),
-            )?;
-        } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
-            p.reasoning_effort = if arg == "off" {
-                String::new()
-            } else {
-                arg.clone()
-            };
-            ctx.app.set_active_provider(p.clone());
-            let _ = persist_provider_config(&p);
-            *ctx.chrome = ChromeSnapshot::capture(ctx.app, ctx.guard_ids.len());
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Reasoning effort set to {}",
-                    ctx.theme.ok("✓"),
-                    ctx.theme.accent(&arg)
-                ),
-            )?;
-        } else {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Effort must be one of: off, low, medium, high, max",
-                    ctx.theme.warn("!")
-                ),
-            )?;
+                let names: Vec<String> = ResolvedTheme::builtin_themes()
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect();
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Active theme: {} · available: {} (pass `/theme <name>`)",
+                        ctx.theme.muted("·"),
+                        ctx.theme.accent(&ctx.theme.name),
+                        names.join(", ")
+                    ),
+                )?;
+            }
         }
-        return Ok(());
-    }
-    if line == "/guards" {
-        let block = format_guards_block(ctx.theme, ctx.guard_ids);
-        ctx.dock.commit_above(ctx.stdout, &block)?;
-        return Ok(());
-    }
-    if line == "/inspect" || line == "/inspect --json" {
-        let summary = ctx.app.inspect_summary().await;
-        if line.ends_with("--json") {
-            ctx.dock
-                .commit_above(ctx.stdout, &serde_json::to_string_pretty(&summary)?)?;
-        } else {
-            let plugins: Vec<&str> = summary["loaded_plugins"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let guards: Vec<&str> = summary["monotonic_guards"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let schemes: Vec<&str> = summary["vfs_schemes"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let tool_n = summary["tools"].as_array().map(Vec::len).unwrap_or(0);
-            let mut out = format!("\n  {}\n", ctx.theme.bold("Workspace Harness Inspection"));
-            out.push_str(&format!(
-                "  ├── Profile:   {} ({})\n",
-                ctx.theme.accent(&ctx.app.config.profile.name),
-                ctx.app.workspace.display()
-            ));
-            out.push_str(&format!(
-                "  ├── Plugins:   {} ({tool_n} tools)\n",
-                plugins.join(", ")
-            ));
-            out.push_str(&format!("  ├── VFS:       {}\n", schemes.join(", ")));
-            out.push_str(&format!(
-                "  └── Guards:    {}\n",
-                if guards.is_empty() {
-                    "none".to_string()
+        "/tier" => {
+            let arg = args.to_ascii_lowercase();
+            if matches!(
+                arg.as_str(),
+                "auto" | "frontier" | "freehand" | "guided" | "structured"
+            ) {
+                ctx.app.set_harness_tier(&arg);
+                let (_, norm_tier) = ctx.app.current_harness_tier();
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
+                        ctx.theme.ok("✓"),
+                        ctx.theme.accent(&norm_tier)
+                    ),
+                )?;
+            } else {
+                let (mode, tier_cfg) = ctx.app.current_harness_tier();
+                let eff = arah_config::resolve_harness_tier(
+                    &mode,
+                    &tier_cfg,
+                    &ctx.app.current_provider().name,
+                    &ctx.app.current_provider().model,
+                );
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
+                        ctx.theme.accent("◆"),
+                        ctx.theme.bold(eff),
+                        tier_cfg,
+                        mode
+                    ),
+                )?;
+            }
+        }
+        "/effort" => {
+            let arg = args.to_ascii_lowercase();
+            let mut p = ctx.app.current_provider();
+            if arg.is_empty() {
+                let eff = if p.reasoning_effort.is_empty() {
+                    "off"
                 } else {
-                    guards.join(", ")
-                }
-            ));
+                    p.reasoning_effort.as_str()
+                };
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Reasoning effort: {} (use `/effort off|low|medium|high|max` or Shift+Tab)",
+                        ctx.theme.muted("·"),
+                        ctx.theme.accent(eff)
+                    ),
+                )?;
+            } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                p.reasoning_effort = if arg == "off" {
+                    String::new()
+                } else {
+                    arg.clone()
+                };
+                ctx.app.set_active_provider(p.clone());
+                let _ = persist_provider_config(&p);
+                *ctx.chrome = ChromeSnapshot::capture(ctx.app, ctx.guard_ids.len());
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Reasoning effort set to {}",
+                        ctx.theme.ok("✓"),
+                        ctx.theme.accent(&arg)
+                    ),
+                )?;
+            } else {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Effort must be one of: off, low, medium, high, max",
+                        ctx.theme.warn("!")
+                    ),
+                )?;
+            }
+        }
+        "/guards" => {
+            let block = format_guards_block(ctx.theme, ctx.guard_ids);
+            ctx.dock.commit_above(ctx.stdout, &block)?;
+        }
+        "/inspect" => {
+            let summary = ctx.app.inspect_summary().await;
+            if args.eq_ignore_ascii_case("--json") {
+                ctx.dock
+                    .commit_above(ctx.stdout, &serde_json::to_string_pretty(&summary)?)?;
+            } else {
+                let plugins: Vec<&str> = summary["loaded_plugins"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let guards: Vec<&str> = summary["monotonic_guards"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let schemes: Vec<&str> = summary["vfs_schemes"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let tool_n = summary["tools"].as_array().map(Vec::len).unwrap_or(0);
+                let mut out = format!("\n  {}\n", ctx.theme.bold("Workspace Harness Inspection"));
+                out.push_str(&format!(
+                    "  ├── Profile:   {} ({})\n",
+                    ctx.theme.accent(&ctx.app.config.profile.name),
+                    ctx.app.workspace.display()
+                ));
+                out.push_str(&format!(
+                    "  ├── Plugins:   {} ({tool_n} tools)\n",
+                    plugins.join(", ")
+                ));
+                out.push_str(&format!("  ├── VFS:       {}\n", schemes.join(", ")));
+                out.push_str(&format!(
+                    "  └── Guards:    {}\n",
+                    if guards.is_empty() {
+                        "none".to_string()
+                    } else {
+                        guards.join(", ")
+                    }
+                ));
+                ctx.dock.commit_above(ctx.stdout, &out)?;
+            }
+        }
+        "/verify" => {
+            let doc = ctx.app.doctor_report().await;
+            let tape_n = ctx
+                .app
+                .services
+                .tape
+                .read()
+                .map(|t| t.live_drop_uids().len())
+                .unwrap_or(0);
+            let tier = detect_workspace_proof_tier(&ctx.app.workspace, ctx.guard_ids.len(), tape_n);
+            let lean_ok = doc
+                .pointer("/lean4/available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let arah_ok = doc
+                .pointer("/venvs/arah/exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dm_ok = doc
+                .pointer("/venvs/demotic/exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pending_g = ctx.app.services.dag.unresolved_gate_count().unwrap_or(0);
+            let block = format!(
+                "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates after turn to decide)\n",
+                ctx.theme.bold("Scientific Verification & Provenance"),
+                tier.styled_badge(ctx.theme),
+                ctx.theme.muted("·"),
+                ctx.app.config.profile.name,
+                ctx.guard_ids.len(),
+                tape_n,
+                ctx.theme.muted("·"),
+                if arah_ok {
+                    ctx.theme.ok("ready (2-PID sandbox)")
+                } else {
+                    ctx.theme.dim("inactive")
+                },
+                if dm_ok {
+                    ctx.theme.ok("ready (SHA-256 oracles)")
+                } else {
+                    ctx.theme.dim("inactive")
+                },
+                if lean_ok {
+                    ctx.theme.ok("ready (#print axioms)")
+                } else {
+                    ctx.theme.dim("absent")
+                },
+                ctx.theme.muted("·"),
+                pending_g,
+            );
+            ctx.dock.commit_above(ctx.stdout, &block)?;
+        }
+        "/tools" => {
+            let q = args.to_ascii_lowercase();
+            let all = ctx.app.services.pipeline.list_specs();
+            let matching: Vec<_> = all
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.name.to_ascii_lowercase().contains(&q)
+                        || t.owner_plugin.to_ascii_lowercase().contains(&q)
+                        || t.description.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            let mut out = format!(
+                "\n  {} ({}/{})\n",
+                ctx.theme.bold("Registered Tools"),
+                matching.len(),
+                all.len()
+            );
+            for t in matching.iter().take(20) {
+                out.push_str(&format!(
+                    "  · {:<28} [{}] {}\n",
+                    ctx.theme.accent(&t.name),
+                    ctx.theme.dim(&t.owner_plugin),
+                    ctx.theme.muted(&truncate_to_width(&t.description, 44))
+                ));
+            }
+            if matching.len() > 20 {
+                out.push_str(&format!(
+                    "  {}\n",
+                    ctx.theme.dim(&format!(
+                        "... +{} more tools (pass `/tools <filter>` to narrow)",
+                        matching.len() - 20
+                    ))
+                ));
+            }
             ctx.dock.commit_above(ctx.stdout, &out)?;
         }
-        return Ok(());
-    }
-    if line == "/verify" {
-        let doc = ctx.app.doctor_report().await;
-        let tape_n = ctx
-            .app
-            .services
-            .tape
-            .read()
-            .map(|t| t.live_drop_uids().len())
-            .unwrap_or(0);
-        let tier = detect_workspace_proof_tier(&ctx.app.workspace, ctx.guard_ids.len(), tape_n);
-        let lean_ok = doc
-            .pointer("/lean4/available")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let arah_ok = doc
-            .pointer("/venvs/arah/exists")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let dm_ok = doc
-            .pointer("/venvs/demotic/exists")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let pending_g = ctx.app.services.dag.unresolved_gate_count().unwrap_or(0);
-        let block = format!(
-            "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates after turn to decide)\n",
-            ctx.theme.bold("Scientific Verification & Provenance"),
-            tier.styled_badge(ctx.theme),
-            ctx.theme.muted("·"),
-            ctx.app.config.profile.name,
-            ctx.guard_ids.len(),
-            tape_n,
-            ctx.theme.muted("·"),
-            if arah_ok {
-                ctx.theme.ok("ready (2-PID sandbox)")
-            } else {
-                ctx.theme.dim("inactive")
-            },
-            if dm_ok {
-                ctx.theme.ok("ready (SHA-256 oracles)")
-            } else {
-                ctx.theme.dim("inactive")
-            },
-            if lean_ok {
-                ctx.theme.ok("ready (#print axioms)")
-            } else {
-                ctx.theme.dim("absent")
-            },
-            ctx.theme.muted("·"),
-            pending_g,
-        );
-        ctx.dock.commit_above(ctx.stdout, &block)?;
-        return Ok(());
-    }
-    if line == "/tools" || line.starts_with("/tools ") {
-        let q = line
-            .strip_prefix("/tools")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let all = ctx.app.services.pipeline.list_specs();
-        let matching: Vec<_> = all
-            .iter()
-            .filter(|t| {
-                q.is_empty()
-                    || t.name.to_ascii_lowercase().contains(&q)
-                    || t.owner_plugin.to_ascii_lowercase().contains(&q)
-                    || t.description.to_ascii_lowercase().contains(&q)
-            })
-            .collect();
-        let mut out = format!(
-            "\n  {} ({}/{})\n",
-            ctx.theme.bold("Registered Tools"),
-            matching.len(),
-            all.len()
-        );
-        for t in matching.iter().take(20) {
-            out.push_str(&format!(
-                "  · {:<28} [{}] {}\n",
-                ctx.theme.accent(&t.name),
-                ctx.theme.dim(&t.owner_plugin),
-                ctx.theme.muted(&truncate_to_width(&t.description, 44))
-            ));
+        "/context" => {
+            let out =
+                format_context_block(ctx.app, ctx.theme, ctx.tool_specs_len, ctx.guard_ids.len());
+            ctx.dock.commit_above(ctx.stdout, &out)?;
         }
-        if matching.len() > 20 {
-            out.push_str(&format!(
-                "  {}\n",
-                ctx.theme.dim(&format!(
-                    "... +{} more tools (pass `/tools <filter>` to narrow)",
-                    matching.len() - 20
-                ))
-            ));
-        }
-        ctx.dock.commit_above(ctx.stdout, &out)?;
-        return Ok(());
-    }
-    if line == "/context" {
-        let out = format_context_block(ctx.app, ctx.theme, ctx.tool_specs_len, ctx.guard_ids.len());
-        ctx.dock.commit_above(ctx.stdout, &out)?;
-        return Ok(());
-    }
-    if line == "/diff" || line.starts_with("/diff ") {
-        let path = line.strip_prefix("/diff").unwrap_or("").trim();
-        let diff = ctx
-            .app
-            .workspace_git_diff(if path.is_empty() { None } else { Some(path) });
-        if diff.trim().is_empty() {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Working tree clean (no uncommitted diff).",
-                    ctx.theme.muted("·")
-                ),
-            )?;
-        } else {
-            *ctx.last_diff_text = diff.clone();
-            let label = if path.is_empty() {
-                "workspace (git diff)"
+        "/diff" => {
+            let path = args;
+            let diff = ctx
+                .app
+                .workspace_git_diff(if path.is_empty() { None } else { Some(path) });
+            if diff.trim().is_empty() {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Working tree clean (no uncommitted diff).",
+                        ctx.theme.muted("·")
+                    ),
+                )?;
             } else {
-                path
-            };
-            ctx.output_ledger.push(
-                InspectableKind::Diff,
-                label.to_string(),
-                "git diff",
-                format!("{} lines", diff.lines().count()),
-                diff.clone(),
-                current_hhmm(),
-            );
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &render_unified_diff(ctx.theme, label, &diff, ctx.width),
-            )?;
-        }
-        return Ok(());
-    }
-    if line == "/copy" || line.starts_with("/copy ") {
-        let what = line
-            .strip_prefix("/copy")
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let payload = match what.as_str() {
-            "code" => extract_last_code_block(ctx.last_assistant_response),
-            "diff" => {
-                if !ctx.last_diff_text.trim().is_empty() {
-                    Some(ctx.last_diff_text.clone())
+                *ctx.last_diff_text = diff.clone();
+                let label = if path.is_empty() {
+                    "workspace (git diff)"
                 } else {
-                    let d = ctx.app.workspace_git_diff(None);
-                    if d.trim().is_empty() { None } else { Some(d) }
-                }
+                    path
+                };
+                ctx.output_ledger.push(
+                    InspectableKind::Diff,
+                    label.to_string(),
+                    "git diff",
+                    format!("{} lines", diff.lines().count()),
+                    diff.clone(),
+                    current_hhmm(),
+                );
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &render_unified_diff(ctx.theme, label, &diff, ctx.width),
+                )?;
             }
-            _ => {
-                if ctx.last_assistant_response.trim().is_empty() {
-                    None
-                } else {
-                    Some(ctx.last_assistant_response.to_string())
-                }
-            }
-        };
-        if let Some(txt) = payload {
-            let via = copy_text_to_clipboard(ctx.stdout, &txt);
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Copied {} chars via {via}",
-                    ctx.theme.ok("✓"),
-                    txt.chars().count()
-                ),
-            )?;
-        } else {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Nothing to copy yet (try `/copy last`, `/copy code`, or `/copy diff`).",
-                    ctx.theme.warn("!")
-                ),
-            )?;
         }
-        return Ok(());
-    }
-    if line == "/proof" || line.starts_with("/proof ") {
-        let arg = line.strip_prefix("/proof").unwrap_or("").trim();
-        if !arg.is_empty() {
-            match fs::read_to_string(arg)
-                .map_err(anyhow::Error::from)
-                .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
-            {
-                Ok(bundle) => {
-                    let rep = bundle.verify_offline(None);
-                    let badge = if rep.valid {
-                        ctx.theme.ok("✓ FORMALLY VERIFIED OFFLINE")
+        "/copy" => {
+            let what = args.to_ascii_lowercase();
+            let payload = match what.as_str() {
+                "code" => extract_last_code_block(ctx.last_assistant_response),
+                "diff" => {
+                    if !ctx.last_diff_text.trim().is_empty() {
+                        Some(ctx.last_diff_text.clone())
                     } else {
-                        ctx.theme.error("✗ INTEGRITY VIOLATION DETECTED")
-                    };
-                    let mut out = format!(
-                        "\n  {badge} · {} ({})\n  {} {} · {} receipt links · 3-PID isolated: {}\n",
-                        ctx.theme.bold(&bundle.bundle_id),
-                        bundle.schema_version,
-                        ctx.theme.muted("claim:"),
-                        bundle.statement,
-                        bundle.links.len(),
-                        bundle.process_isolation.all_distinct
-                    );
-                    for v in &rep.violations {
-                        out.push_str(&format!("    {} {v}\n", ctx.theme.error("!")));
+                        let d = ctx.app.workspace_git_diff(None);
+                        if d.trim().is_empty() { None } else { Some(d) }
                     }
-                    ctx.output_ledger.push(
-                        InspectableKind::Proof,
-                        bundle.bundle_id.clone(),
-                        bundle.schema_version.clone(),
-                        if rep.valid { "verified" } else { "violation" },
-                        serde_json::to_string_pretty(&bundle).unwrap_or_default(),
-                        current_hhmm(),
-                    );
-                    ctx.dock.commit_above(ctx.stdout, &out)?;
+                }
+                _ => {
+                    if ctx.last_assistant_response.trim().is_empty() {
+                        None
+                    } else {
+                        Some(ctx.last_assistant_response.to_string())
+                    }
+                }
+            };
+            if let Some(txt) = payload {
+                let via = copy_text_to_clipboard(ctx.stdout, &txt);
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Copied {} chars via {via}",
+                        ctx.theme.ok("✓"),
+                        txt.chars().count()
+                    ),
+                )?;
+            } else {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Nothing to copy yet (try `/copy last`, `/copy code`, or `/copy diff`).",
+                        ctx.theme.warn("!")
+                    ),
+                )?;
+            }
+        }
+        "/proof" => {
+            let arg = args;
+            if !arg.is_empty() {
+                match fs::read_to_string(arg)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
+                {
+                    Ok(bundle) => {
+                        let rep = bundle.verify_offline(None);
+                        let badge = if rep.valid {
+                            ctx.theme.ok("✓ FORMALLY VERIFIED OFFLINE")
+                        } else {
+                            ctx.theme.error("✗ INTEGRITY VIOLATION DETECTED")
+                        };
+                        let mut out = format!(
+                            "\n  {badge} · {} ({})\n  {} {} · {} receipt links · 3-PID isolated: {}\n",
+                            ctx.theme.bold(&bundle.bundle_id),
+                            bundle.schema_version,
+                            ctx.theme.muted("claim:"),
+                            bundle.statement,
+                            bundle.links.len(),
+                            bundle.process_isolation.all_distinct
+                        );
+                        for v in &rep.violations {
+                            out.push_str(&format!("    {} {v}\n", ctx.theme.error("!")));
+                        }
+                        ctx.output_ledger.push(
+                            InspectableKind::Proof,
+                            bundle.bundle_id.clone(),
+                            bundle.schema_version.clone(),
+                            if rep.valid { "verified" } else { "violation" },
+                            serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                            current_hhmm(),
+                        );
+                        ctx.dock.commit_above(ctx.stdout, &out)?;
+                    }
+                    Err(e) => ctx.dock.commit_above(
+                        ctx.stdout,
+                        &format!("  {} Failed reading bundle: {e}", ctx.theme.error("✗")),
+                    )?,
+                }
+            } else {
+                let bundles = ctx.app.list_proof_bundles();
+                if bundles.is_empty() {
+                    ctx.dock.commit_above(
+                        ctx.stdout,
+                        &format!(
+                            "  {} No proof bundles recorded yet. Pass `/proof <path>` to audit a bundle.",
+                            ctx.theme.muted("◌")
+                        ),
+                    )?;
+                } else {
+                    ctx.dock.commit_above(
+                        ctx.stdout,
+                        &format!(
+                            "  {} Proof bundles ({}): {} (run `/proof <path>` to audit)",
+                            ctx.theme.ok("✓"),
+                            bundles.len(),
+                            bundles.join(", ")
+                        ),
+                    )?;
+                }
+            }
+        }
+        "/doctor" => {
+            let report = ctx.app.doctor_report().await;
+            ctx.dock
+                .commit_above(ctx.stdout, &format_doctor_summary(ctx.theme, &report))?;
+        }
+        "/vfs" => {
+            let uri = args;
+            if uri.is_empty() {
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!(
+                        "  {} Usage: /vfs <uri> (schemes: {})",
+                        ctx.theme.muted("·"),
+                        ctx.vfs_schemes.join(", ")
+                    ),
+                )?;
+                return Ok(());
+            }
+            match ctx.app.services.vfs.read(uri).await {
+                Ok(content) => {
+                    let lines = content.lines().count();
+                    if lines > 16 {
+                        ctx.output_ledger.push(
+                            InspectableKind::Tool,
+                            format!("vfs {uri}"),
+                            "vfs_read",
+                            format!("{lines} lines"),
+                            content.clone(),
+                            current_hhmm(),
+                        );
+                    }
+                    ctx.dock.commit_above(ctx.stdout, &content)?;
                 }
                 Err(e) => ctx.dock.commit_above(
                     ctx.stdout,
-                    &format!("  {} Failed reading bundle: {e}", ctx.theme.error("✗")),
+                    &format!("  {} VFS error: {e}", ctx.theme.error("✗")),
                 )?,
             }
-        } else {
-            let bundles = ctx.app.list_proof_bundles();
-            if bundles.is_empty() {
+        }
+        "/auto-refine" => {
+            handle_auto_refine_tui(ctx.app, ctx.stdout, ctx.dock, ctx.theme, args)?;
+        }
+        "/subagents" => {
+            // Read-only status check while streaming: NEVER drain coalesced inbox mid-turn
+            // so reports stay intact for the active LLM loop.
+            let list = ctx.app.services.subagents.list().await;
+            if list.is_empty() {
                 ctx.dock.commit_above(
                     ctx.stdout,
-                    &format!(
-                        "  {} No proof bundles recorded yet. Pass `/proof <path>` to audit a bundle.",
-                        ctx.theme.muted("◌")
-                    ),
+                    &format!("  {} No active subagents.", ctx.theme.muted("·")),
                 )?;
             } else {
+                let mut out = format!("\n  {}\n", ctx.theme.bold("Active Subagents"));
+                for sa in &list {
+                    out.push_str(&format!(
+                        "  · {} [{:?}] {}\n",
+                        ctx.theme.accent(&sa.subagent_id),
+                        sa.state,
+                        ctx.theme.muted(&sa.role)
+                    ));
+                }
+                out.push_str(&format!(
+                    "  {}\n",
+                    ctx.theme.dim(
+                        "(Inbox reserved for active turn; run /subagents when idle to drain.)"
+                    )
+                ));
+                ctx.dock.commit_above(ctx.stdout, &out)?;
+            }
+        }
+        "/goal" => {
+            let g = args;
+            if g.is_empty() {
                 ctx.dock.commit_above(
                     ctx.stdout,
                     &format!(
-                        "  {} Proof bundles ({}): {} (run `/proof <path>` to audit)",
-                        ctx.theme.ok("✓"),
-                        bundles.len(),
-                        bundles.join(", ")
+                        "  {} Active goal: {:?}",
+                        ctx.theme.accent("·"),
+                        ctx.active_goal
                     ),
+                )?;
+            } else if g.eq_ignore_ascii_case("clear") {
+                *ctx.active_goal = None;
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!("  {} Cleared active goal", ctx.theme.ok("✓")),
+                )?;
+            } else {
+                *ctx.active_goal = Some(g.to_string());
+                ctx.dock.commit_above(
+                    ctx.stdout,
+                    &format!("  {} Goal set: {g}", ctx.theme.ok("✓")),
                 )?;
             }
         }
-        return Ok(());
-    }
-    if line == "/doctor" {
-        let report = ctx.app.doctor_report().await;
-        ctx.dock
-            .commit_above(ctx.stdout, &format_doctor_summary(ctx.theme, &report))?;
-        return Ok(());
-    }
-    if line == "/vfs" || line.starts_with("/vfs ") {
-        let uri = line.strip_prefix("/vfs").unwrap_or("").trim();
-        if uri.is_empty() {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Usage: /vfs <uri> (schemes: {})",
-                    ctx.theme.muted("·"),
-                    ctx.vfs_schemes.join(", ")
-                ),
-            )?;
-            return Ok(());
-        }
-        match ctx.app.services.vfs.read(uri).await {
-            Ok(content) => {
-                let lines = content.lines().count();
-                if lines > 16 {
-                    ctx.output_ledger.push(
-                        InspectableKind::Tool,
-                        format!("vfs {uri}"),
-                        "vfs_read",
-                        format!("{lines} lines"),
-                        content.clone(),
-                        current_hhmm(),
-                    );
-                }
-                ctx.dock.commit_above(ctx.stdout, &content)?;
-            }
-            Err(e) => ctx.dock.commit_above(
-                ctx.stdout,
-                &format!("  {} VFS error: {e}", ctx.theme.error("✗")),
-            )?,
-        }
-        return Ok(());
-    }
-    if line == "/auto-refine" || line.starts_with("/auto-refine ") {
-        let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
-        handle_auto_refine_tui(ctx.app, ctx.stdout, ctx.dock, ctx.theme, args)?;
-        return Ok(());
-    }
-    if line == "/subagents" {
-        let list = ctx.app.services.subagents.list().await;
-        let inbox = ctx.app.services.subagents.drain_coalesced_inbox().await;
-        if list.is_empty() && inbox.is_none() {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} No active subagents or pending inbox messages.",
-                    ctx.theme.muted("·")
-                ),
-            )?;
-        } else {
-            let mut out = format!("\n  {}\n", ctx.theme.bold("Subagents & Coalesced Inbox"));
-            for sa in &list {
-                out.push_str(&format!(
-                    "  · {} [{:?}] {}\n",
-                    ctx.theme.accent(&sa.subagent_id),
-                    sa.state,
-                    ctx.theme.muted(&sa.role)
-                ));
-            }
-            if let Some(msg) = inbox {
-                out.push_str(&format!(
-                    "  {} inbox: {}\n",
-                    ctx.theme.ok("✓"),
-                    truncate_to_width(&msg, 72)
-                ));
-            }
-            ctx.dock.commit_above(ctx.stdout, &out)?;
-        }
-        return Ok(());
-    }
-    if line == "/goal" || line.starts_with("/goal ") {
-        let g = line.strip_prefix("/goal").unwrap_or("").trim();
-        if g.is_empty() {
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!(
-                    "  {} Active goal: {:?}",
-                    ctx.theme.accent("·"),
-                    ctx.active_goal
-                ),
-            )?;
-        } else if g.eq_ignore_ascii_case("clear") {
-            *ctx.active_goal = None;
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!("  {} Cleared active goal", ctx.theme.ok("✓")),
-            )?;
-        } else {
-            *ctx.active_goal = Some(g.to_string());
-            ctx.dock.commit_above(
-                ctx.stdout,
-                &format!("  {} Goal set: {g}", ctx.theme.ok("✓")),
-            )?;
-        }
-        return Ok(());
-    }
-    if line == "/gates" {
-        match ctx.app.services.dag.list_gates(None) {
+        "/gates" => match ctx.app.services.dag.list_gates(None) {
             Ok(gates) if gates.is_empty() => {
                 ctx.dock.commit_above(
                     ctx.stdout,
@@ -2365,28 +2564,27 @@ async fn exec_immediate_streaming_slash_cmd<W: Write>(
                 ctx.stdout,
                 &format!("  {} Gates error: {e}", ctx.theme.error("✗")),
             )?,
+        },
+        "/rollback" => {
+            handle_rollback_tui(
+                ctx.app,
+                ctx.stdout,
+                ctx.dock,
+                ctx.theme,
+                ctx.output_ledger,
+                args,
+            )?;
         }
-        return Ok(());
+        _ => {
+            ctx.dock.commit_above(
+                ctx.stdout,
+                &format!(
+                    "  {} Command '{trimmed}' is not available mid-stream.",
+                    ctx.theme.dim("·")
+                ),
+            )?;
+        }
     }
-    if line == "/rollback" || line.starts_with("/rollback ") {
-        let rev_id = line.strip_prefix("/rollback").unwrap_or("").trim();
-        handle_rollback_tui(
-            ctx.app,
-            ctx.stdout,
-            ctx.dock,
-            ctx.theme,
-            ctx.output_ledger,
-            rev_id,
-        )?;
-        return Ok(());
-    }
-    ctx.dock.commit_above(
-        ctx.stdout,
-        &format!(
-            "  {} Command '{line}' is not available mid-stream.",
-            ctx.theme.dim("·")
-        ),
-    )?;
     Ok(())
 }
 
@@ -2397,7 +2595,7 @@ enum StreamingSlashOutcome {
 
 async fn route_streaming_slash_cmd<W: Write>(
     draft_trimmed: &str,
-    composer: &mut ComposerState,
+    composer: Option<&mut ComposerState>,
     popup: &mut AutocompletePopup,
     pending_post_turn_cmd: &mut Option<String>,
     toast: &mut Option<(String, Instant)>,
@@ -2427,27 +2625,42 @@ async fn route_streaming_slash_cmd<W: Write>(
 
     match streaming_policy_for(cmd_name, sctx.slash_commands) {
         SlashStreamingPolicy::Immediate => {
-            popup.close();
-            let full = composer.submit();
-            exec_immediate_streaming_slash_cmd(sctx, full.trim()).await?;
+            let cmd_str = if let Some(comp) = composer {
+                popup.close();
+                comp.submit().trim().to_string()
+            } else {
+                draft_trimmed.trim().to_string()
+            };
+            exec_immediate_streaming_slash_cmd(sctx, &cmd_str).await?;
             Ok(StreamingSlashOutcome::Handled)
         }
         SlashStreamingPolicy::QueueForBoundary => {
-            popup.close();
-            let full = composer.submit();
-            let cmd_str = full.trim().to_string();
-            *pending_post_turn_cmd = Some(cmd_str.clone());
-            sctx.dock.commit_above(
-                sctx.stdout,
-                &format!(
-                    "  {} Queued '{cmd_str}' to run when this turn finishes.",
-                    sctx.theme.dim("·")
-                ),
-            )?;
-            *toast = Some((
-                format!("Queued '{cmd_str}' for turn boundary"),
-                Instant::now() + Duration::from_secs(3),
-            ));
+            let cmd_str = if let Some(comp) = composer {
+                popup.close();
+                comp.submit().trim().to_string()
+            } else {
+                draft_trimmed.trim().to_string()
+            };
+            let prev = pending_post_turn_cmd.replace(cmd_str.clone());
+            let (notice, toast_msg) = if let Some(old) = prev {
+                (
+                    format!(
+                        "  {} Queued '{cmd_str}' for turn boundary (replaced '{old}').",
+                        sctx.theme.dim("·")
+                    ),
+                    format!("Queued '{cmd_str}' (replaced '{old}')"),
+                )
+            } else {
+                (
+                    format!(
+                        "  {} Queued '{cmd_str}' to run when this turn finishes.",
+                        sctx.theme.dim("·")
+                    ),
+                    format!("Queued '{cmd_str}' for turn boundary"),
+                )
+            };
+            sctx.dock.commit_above(sctx.stdout, &notice)?;
+            *toast = Some((toast_msg, Instant::now() + Duration::from_secs(3)));
             Ok(StreamingSlashOutcome::Handled)
         }
         SlashStreamingPolicy::BlockWhileStreaming => {
@@ -2458,9 +2671,13 @@ async fn route_streaming_slash_cmd<W: Write>(
             Ok(StreamingSlashOutcome::Handled)
         }
         SlashStreamingPolicy::AbortAndExecute => {
-            popup.close();
-            let full = composer.submit();
-            *pending_post_turn_cmd = Some(full.trim().to_string());
+            let cmd_str = if let Some(comp) = composer {
+                popup.close();
+                comp.submit().trim().to_string()
+            } else {
+                draft_trimmed.trim().to_string()
+            };
+            *pending_post_turn_cmd = Some(cmd_str);
             Ok(StreamingSlashOutcome::AbortTurn)
         }
     }
@@ -2623,7 +2840,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 chrome = ChromeSnapshot::capture(&app, guard_ids.len());
             }
 
-            let text_w = width.saturating_sub(4).max(1);
+            let mut text_w = width.saturating_sub(4).max(1);
             let wrapped = composer.wrapped_lines(text_w);
             let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
 
@@ -2667,9 +2884,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             } else {
                 wrapped.len().max(1).min(max_comp_rows)
             };
-            let used_chrome = 3 + vis_comp + banners.len().min(3);
-            let popup_row_budget = max_dock_rows.saturating_sub(used_chrome);
-            popup.set_max_visible(popup_row_budget.saturating_sub(2).clamp(2, 10));
+            let fixed_rows = 3 + vis_comp + banners.len().min(3);
+            let popup_cap = max_dock_rows
+                .saturating_sub(fixed_rows)
+                .saturating_sub(1)
+                .clamp(1, 6);
+            popup.set_max_visible(popup_cap);
             // Seamless fused popup edge (zero double horizontal border!)
             let popup_lines = popup.render_lines_fused(width, &theme, true);
             // Gate ghost hint strictly to cursor-at-EOL (fixes P2-3!)
@@ -2838,6 +3058,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 || keybinds.has_binding_starting_with(&tok))
                         {
                             if k.code == KeyCode::Esc {
+                                let _ = keybinds.feed("__cancel__", |_| false);
                                 pending_chord_prefix = None;
                                 continue;
                             }
@@ -2846,7 +3067,10 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     pending_chord_prefix = Some(prefix);
                                     continue;
                                 }
-                                KeyDispatch::Triggered { actions, .. } => {
+                                KeyDispatch::Triggered {
+                                    actions,
+                                    consume_input,
+                                } => {
                                     pending_chord_prefix = None;
                                     for act in actions {
                                         match act.as_str() {
@@ -2882,7 +3106,9 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     if should_exit || chord_dispatched_command.is_some() {
                                         break;
                                     }
-                                    continue;
+                                    if consume_input {
+                                        continue;
+                                    }
                                 }
                                 KeyDispatch::Ignored => {
                                     pending_chord_prefix = None;
@@ -2916,9 +3142,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                         None,
                                         &mut deferred,
                                     )?;
+                                    break;
                                 }
                             }
-                            (KeyCode::Char('o'), KeyModifiers::ALT) => {
+                            (KeyCode::Char('o'), KeyModifiers::ALT)
+                            | (KeyCode::Char('ø'), KeyModifiers::NONE)
+                            | (KeyCode::Char('ø'), KeyModifiers::ALT) => {
                                 detail_level = detail_level.next();
                                 toast = Some((
                                     format!(
@@ -2951,7 +3180,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                             }
                             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                                 if let Some(stashed) = composer.toggle_stash() {
-                                    popup.close();
+                                    if stashed {
+                                        popup.close();
+                                    } else {
+                                        popup.update(
+                                            composer.text(),
+                                            composer.cursor_char(),
+                                            &slash_commands,
+                                            &tool_tuples,
+                                            &vfs_schemes,
+                                            &workspace_files,
+                                        );
+                                    }
                                     toast = Some((
                                         if stashed {
                                             format!(
@@ -3303,6 +3543,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     }
                     Event::Resize(new_w, _) => {
                         dock.handle_resize(new_w as usize);
+                        text_w = (new_w as usize).max(20).saturating_sub(4).max(1);
                     }
                     _ => {}
                 }
@@ -3327,1485 +3568,1482 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             continue;
         }
 
-        if line == "/quit" || line == "/exit" {
-            dock.clear(&mut stdout)?;
-            break;
-        }
-        // Subtle durable command echo for slash commands (modeled on prime-agent)
-        if line.starts_with('/') && line != "/clear" && line != "/new" {
-            dock.commit_above(
-                &mut stdout,
-                &format!("  {} {}", theme.dim("❯"), theme.accent(line)),
-            )?;
-        }
-        if line == "/clear" {
-            dock.clear(&mut stdout)?;
-            let _ = write!(stdout, "\x1b[2J\x1b[H");
-            let _ = stdout.flush();
-            output_ledger.clear();
-            toast = Some((
-                "Cleared viewport · session context retained (/new for fresh session)".into(),
-                Instant::now() + Duration::from_secs(3),
-            ));
-            continue;
-        }
-        if line == "/new" {
-            match app.switch_session(None) {
-                Ok(new_id) => {
+        if let Some((cmd, args)) = split_slash_command(line) {
+            if cmd == "/quit" || cmd == "/exit" {
+                dock.clear(&mut stdout)?;
+                break;
+            }
+            // Subtle durable command echo for slash commands (modeled on prime-agent)
+            if cmd != "/clear" && cmd != "/new" {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!("  {} {}", theme.dim("❯"), theme.accent(line)),
+                )?;
+            }
+            match cmd.as_str() {
+                "/clear" => {
                     dock.clear(&mut stdout)?;
                     let _ = write!(stdout, "\x1b[2J\x1b[H");
                     let _ = stdout.flush();
-                    last_used_tokens = 0;
-                    last_tokens_label.clear();
-                    last_assistant_response.clear();
-                    last_diff_text.clear();
                     output_ledger.clear();
-                    user_turn_count = 0;
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} Started fresh session {}",
-                            theme.ok("✓"),
-                            theme.accent(&new_id)
-                        ),
-                    )?;
-                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                }
-                Err(e) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Failed starting new session: {e}", theme.error("✗")),
-                )?,
-            }
-            continue;
-        }
-        if line == "/hotkeys" {
-            let hk = format_hotkeys_block(&theme, &active_leader_key, &keybinds);
-            dock.commit_above(&mut stdout, &hk)?;
-            continue;
-        }
-        if line == "/effort" || line.starts_with("/effort ") {
-            let arg = line
-                .strip_prefix("/effort")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let mut p = app.current_provider();
-            let chosen = if arg.is_empty() {
-                let items = vec![
-                    SelectItem {
-                        id: "off".into(),
-                        label: "off".into(),
-                        badge: "Default".into(),
-                        description: "No explicit reasoning effort override".into(),
-                    },
-                    SelectItem {
-                        id: "low".into(),
-                        label: "low".into(),
-                        badge: "2K".into(),
-                        description: "Fast lightweight reasoning".into(),
-                    },
-                    SelectItem {
-                        id: "medium".into(),
-                        label: "medium".into(),
-                        badge: "8K".into(),
-                        description: "Balanced reasoning depth".into(),
-                    },
-                    SelectItem {
-                        id: "high".into(),
-                        label: "high".into(),
-                        badge: "16K".into(),
-                        description: "Deep analytical reasoning".into(),
-                    },
-                    SelectItem {
-                        id: "max".into(),
-                        label: "max".into(),
-                        badge: "32K".into(),
-                        description: "Maximum extended thinking budget".into(),
-                    },
-                ];
-                let mut sel = SelectorState::new(
-                    "Reasoning Effort",
-                    "Also cycle anytime with Shift+Tab",
-                    items,
-                    false,
-                );
-                sel.select_by_id(if p.reasoning_effort.is_empty() {
-                    "off"
-                } else {
-                    &p.reasoning_effort
-                });
-                match run_inline_selector(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &mut sel,
-                    None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                )? {
-                    Some(pick) => pick.id,
-                    None => continue,
-                }
-            } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
-                arg
-            } else {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Effort must be one of: off, low, medium, high, max",
-                        theme.warn("!")
-                    ),
-                )?;
-                continue;
-            };
-            p.reasoning_effort = if chosen == "off" {
-                String::new()
-            } else {
-                chosen.clone()
-            };
-            app.set_active_provider(p.clone());
-            let _ = persist_provider_config(&p);
-            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            dock.commit_above(
-                &mut stdout,
-                &format!(
-                    "  {} Reasoning effort set to {}",
-                    theme.ok("✓"),
-                    theme.accent(&chosen)
-                ),
-            )?;
-            continue;
-        }
-        if line == "/mcp-setup" || line.starts_with("/mcp-setup ") {
-            let arg = line
-                .strip_prefix("/mcp-setup")
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let target = if arg.is_empty() {
-                let items = vec![
-                    SelectItem { id: "antigravity".into(), label: "Google Antigravity (agy / App / IDE)".into(), badge: "Official MCP".into(), description: "Writes .agents/mcp_config.json + Arah SKILL.md so Antigravity uses your subscription + arah-agent tools".into() },
-                    SelectItem { id: "claude".into(), label: "Claude Code CLI".into(), badge: "Pro/Max Safe".into(), description: "Writes .mcp.json + Arah SKILL.md for compliant native Claude Code usage".into() },
-                    SelectItem { id: "codex".into(), label: "OpenAI Codex CLI".into(), badge: "ChatGPT Sub".into(), description: "Writes .codex/config.toml [mcp_servers.arah_agent] + Arah SKILL.md".into() },
-                    SelectItem { id: "kimi".into(), label: "Kimi Code CLI".into(), badge: "Kimi Sub".into(), description: "Writes .kimi/mcp.json + Arah SKILL.md".into() },
-                ];
-                let mut sel = SelectorState::new(
-                    "Install arah-agent MCP Bridge",
-                    "Connect your subscription harness to all arah-agent Arah/Demotic tools",
-                    items,
-                    false,
-                );
-                match run_inline_selector(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &mut sel,
-                    None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                )? {
-                    Some(pick) => pick.id,
-                    None => continue,
-                }
-            } else {
-                arg
-            };
-            match crate::mcp::install_mcp_bridge(
-                &target,
-                &app.workspace,
-                &app.config.profile.name,
-                false,
-            ) {
-                Ok(out) => {
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} Installed MCP bridge ({}) at {}",
-                            theme.ok("✓"),
-                            out.target,
-                            out.config_path.display()
-                        ),
-                    )?;
-                    if let Some(sp) = out.skill_path {
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!(
-                                "  {} Installed Arah paradigm SKILL.md at {}",
-                                theme.ok("✓"),
-                                sp.display()
-                            ),
-                        )?;
-                    }
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!("  {} {}", theme.accent("Next:"), out.next_step),
-                    )?;
-                }
-                Err(e) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} MCP setup failed: {e}", theme.error("✗")),
-                )?,
-            }
-            continue;
-        }
-        if line == "/diff" || line.starts_with("/diff ") {
-            let path = line.strip_prefix("/diff").unwrap_or("").trim();
-            let diff = app.workspace_git_diff(if path.is_empty() { None } else { Some(path) });
-            if diff.trim().is_empty() {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Working tree clean (no uncommitted diff).",
-                        theme.muted("·")
-                    ),
-                )?;
-            } else {
-                last_diff_text = diff.clone();
-                let label = if path.is_empty() {
-                    "workspace (git diff)"
-                } else {
-                    path
-                };
-                output_ledger.push(
-                    InspectableKind::Diff,
-                    label.to_string(),
-                    "git diff",
-                    format!("{} lines", diff.lines().count()),
-                    diff.clone(),
-                    current_hhmm(),
-                );
-                dock.commit_above(
-                    &mut stdout,
-                    &render_unified_diff(&theme, label, &diff, width),
-                )?;
-            }
-            continue;
-        }
-        if line == "/copy" || line.starts_with("/copy ") {
-            let what = line
-                .strip_prefix("/copy")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let payload = match what.as_str() {
-                "code" => extract_last_code_block(&last_assistant_response),
-                "diff" => {
-                    if !last_diff_text.trim().is_empty() {
-                        Some(last_diff_text.clone())
-                    } else {
-                        let d = app.workspace_git_diff(None);
-                        if d.trim().is_empty() { None } else { Some(d) }
-                    }
-                }
-                _ => {
-                    if last_assistant_response.trim().is_empty() {
-                        None
-                    } else {
-                        Some(last_assistant_response.clone())
-                    }
-                }
-            };
-            if let Some(txt) = payload {
-                let via = copy_text_to_clipboard(&mut stdout, &txt);
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Copied {} chars via {via}",
-                        theme.ok("✓"),
-                        txt.chars().count()
-                    ),
-                )?;
-            } else {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Nothing to copy yet (try `/copy last`, `/copy code`, or `/copy diff`).", theme.warn("!")),
-                )?;
-            }
-            continue;
-        }
-        if line == "/context" {
-            let out = format_context_block(&app, &theme, tool_specs.len(), guard_ids.len());
-            dock.commit_above(&mut stdout, &out)?;
-            continue;
-        }
-        if line == "/help" {
-            let help = format_help_block(&theme, &slash_commands, newline_hint);
-            dock.commit_above(&mut stdout, &help)?;
-            continue;
-        }
-        if line == "/login" || line.starts_with("/login ") {
-            let sub = line.strip_prefix("/login").unwrap_or("").trim();
-            let cur = app.current_provider();
-            if sub == "status" {
-                let statuses = provider_auth_status_list(&cur.name);
-                let mut block = format!("\n  {}\n", theme.bold("Provider Authentication Status"));
-                for st in statuses {
-                    let active_mark = if st.active {
-                        theme.accent("▸")
-                    } else {
-                        " ".into()
-                    };
-                    let badge_padded = format!("{:<16}", format!("[{}]", st.auth_badge));
-                    let state_str = match st.source.as_str() {
-                        "sub_ready" => theme.ok(&format!(
-                            "sub ready ({})",
-                            st.fingerprint.unwrap_or_default()
-                        )),
-                        "sub_login" => theme.warn(&format!(
-                            "CLI installed · run `{}`",
-                            st.fingerprint.unwrap_or_default()
-                        )),
-                        "sub_missing" => theme.dim(&format!(
-                            "CLI missing ({})",
-                            st.fingerprint.unwrap_or_default()
-                        )),
-                        "env" => theme.ok(&format!("env ({})", st.fingerprint.unwrap_or_default())),
-                        "saved" => {
-                            theme.ok(&format!("saved ({})", st.fingerprint.unwrap_or_default()))
-                        }
-                        "local" => theme.accent("local (no key required)"),
-                        _ => theme.dim("not configured"),
-                    };
-                    block.push_str(&format!(
-                        "  {active_mark} {:<26} {} {}\n",
-                        st.display_name,
-                        theme.muted(&badge_padded),
-                        state_str
+                    toast = Some((
+                        "Cleared viewport · session context retained (/new for fresh session)"
+                            .into(),
+                        Instant::now() + Duration::from_secs(3),
                     ));
                 }
-                dock.commit_above(&mut stdout, &block)?;
-            } else if sub == "logout" {
-                let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
-                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            } else if let Some(rest) = sub.strip_prefix("logout ") {
-                let target = rest.trim();
-                if let Some(p) = find_preset(target) {
-                    if !p.default_env_key.is_empty() && remove_credential(p.default_env_key)? {
+                "/new" => match app.switch_session(None) {
+                    Ok(new_id) => {
+                        dock.clear(&mut stdout)?;
+                        let _ = write!(stdout, "\x1b[2J\x1b[H");
+                        let _ = stdout.flush();
+                        last_used_tokens = 0;
+                        last_tokens_label.clear();
+                        last_assistant_response.clear();
+                        last_diff_text.clear();
+                        output_ledger.clear();
+                        user_turn_count = 0;
                         dock.commit_above(
                             &mut stdout,
                             &format!(
-                                "  {} Removed saved {} from credentials.env",
+                                "  {} Started fresh session {}",
                                 theme.ok("✓"),
-                                p.default_env_key
+                                theme.accent(&new_id)
                             ),
                         )?;
-                    } else {
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!(
-                                "  {} No saved credential found for '{}'",
-                                theme.muted("·"),
-                                p.display_name
-                            ),
-                        )?;
-                    }
-                } else {
-                    let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
-                }
-                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            } else {
-                let target_opt = if sub.is_empty() { None } else { Some(sub) };
-                match run_interactive_login_with_context(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &cur,
-                    target_opt,
-                    &app.config.profile.name,
-                    &app.workspace,
-                )
-                .await
-                {
-                    Ok(Some(new_cfg)) => {
-                        app.set_active_provider(new_cfg);
                         chrome = ChromeSnapshot::capture(&app, guard_ids.len());
                     }
-                    Ok(None) => {
-                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                    }
-                    Err(e) => {
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!("  {} Login error: {e}", theme.error("✗")),
-                        )?;
-                    }
-                }
-            }
-            continue;
-        }
-        if line == "/model" || line.starts_with("/model ") {
-            let direct = line.strip_prefix("/model").unwrap_or("").trim();
-            let mut cur = app.current_provider();
-            if !direct.is_empty() {
-                cur.model = direct.to_string();
-                let _ = persist_provider_config(&cur);
-                app.set_active_provider(cur.clone());
-                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Active model switched to {}",
-                        theme.ok("✓"),
-                        theme.accent(&cur.model)
-                    ),
-                )?;
-            } else {
-                match run_interactive_model_picker(&mut stdout, &mut dock, &mut theme, &cur).await {
-                    Ok(Some(updated)) => {
-                        app.set_active_provider(updated);
-                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                    }
-                    Ok(None) => {}
                     Err(e) => dock.commit_above(
                         &mut stdout,
-                        &format!("  {} Model switch error: {e}", theme.error("✗")),
+                        &format!("  {} Failed starting new session: {e}", theme.error("✗")),
                     )?,
-                }
-            }
-            continue;
-        }
-        if line == "/theme" || line.starts_with("/theme ") {
-            let target = line.strip_prefix("/theme").unwrap_or("").trim();
-            if !target.is_empty() {
-                theme = ResolvedTheme::resolve_detected(target);
-                let _ = persist_user_theme(&theme.name);
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Theme switched to {}",
-                        theme.ok("✓"),
-                        theme.accent(&theme.name)
-                    ),
-                )?;
-            } else {
-                let original = theme.clone();
-                let items: Vec<SelectItem> = ResolvedTheme::builtin_themes()
-                    .into_iter()
-                    .map(|t| SelectItem {
-                        id: t.name.clone(),
-                        label: t.name.clone(),
-                        badge: t.mode.clone(),
-                        description: if t.name == original.name {
-                            "currently active".into()
-                        } else {
-                            "arrow keys preview live · Enter saves".into()
-                        },
-                    })
-                    .collect();
-                let mut sel = SelectorState::new(
-                    "Select Theme (Live Preview)",
-                    "Move ↑↓ to preview colors live · Enter persists to config.toml",
-                    items,
-                    false,
-                );
-                sel.select_by_id(&original.name);
-                let preview = |item: &SelectItem, th: &mut ResolvedTheme| {
-                    *th = ResolvedTheme::resolve_detected(&item.id);
-                };
-                match run_inline_selector(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &mut sel,
-                    Some(preview),
-                )? {
-                    Some(picked) => {
-                        theme = ResolvedTheme::resolve_detected(&picked.id);
-                        let _ = persist_user_theme(&theme.name);
-                        dock.commit_above(
-                            &mut stdout,
-                            &format!(
-                                "  {} Theme saved: {}",
-                                theme.ok("✓"),
-                                theme.accent(&theme.name)
-                            ),
-                        )?;
-                    }
-                    None => {
-                        theme = original;
-                    }
-                }
-            }
-            continue;
-        }
-        if line == "/profile" || line.starts_with("/profile ") {
-            let target = line.strip_prefix("/profile").unwrap_or("").trim();
-            let chosen_prof = if !target.is_empty() {
-                Some(normalize_profile_name(target))
-            } else {
-                let items = vec![
-                    SelectItem {
-                        id: "core".into(),
-                        label: "core".into(),
-                        badge: "Bare".into(),
-                        description: "Standalone verification-first harness (no Arah/Demotic)"
-                            .into(),
-                    },
-                    SelectItem {
-                        id: "arah".into(),
-                        label: "arah".into(),
-                        badge: "Arah v1.2".into(),
-                        description:
-                            "OS-isolated Author/Verifier, 36-tool MCP, kernel verifier, zero-SGD"
-                                .into(),
-                    },
-                    SelectItem {
-                        id: "demotic".into(),
-                        label: "demotic".into(),
-                        badge: "Demotic v0.15".into(),
-                        description: "98-tool AgentToolbox, 56 Lean-4 proofs, 14 SHA-256 oracles"
-                            .into(),
-                    },
-                    SelectItem {
-                        id: "arah-demotic".into(),
-                        label: "arah-demotic".into(),
-                        badge: "Science".into(),
-                        description:
-                            "Simultaneous Arah v1.2 + Demotic v0.15 + Proof-Carrying Execution"
-                                .into(),
-                    },
-                ];
-                let mut sel = SelectorState::new(
-                    "Default Profile",
-                    format!("Currently running '{}'", app.config.profile.name),
-                    items,
-                    false,
-                );
-                sel.select_by_id(&app.config.profile.name);
-                run_inline_selector(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &mut sel,
-                    None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                )?
-                .map(|s| s.id)
-            };
-            if let Some(norm) = chosen_prof {
-                match set_user_default_profile(&norm) {
-                    Ok((_, path)) => dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} Saved default profile '{}' to {} (restart arah-agent to apply)",
-                            theme.ok("✓"),
-                            norm,
-                            path.display()
-                        ),
-                    )?,
-                    Err(e) => dock.commit_above(
-                        &mut stdout,
-                        &format!("  {} Profile error: {e}", theme.error("✗")),
-                    )?,
-                }
-                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            }
-            continue;
-        }
-        if line == "/verify" {
-            let doc = app.doctor_report().await;
-            let tape_n = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids().len())
-                .unwrap_or(0);
-            let tier = detect_workspace_proof_tier(&app.workspace, guard_ids.len(), tape_n);
-            let lean_ok = doc
-                .pointer("/lean4/available")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let arah_ok = doc
-                .pointer("/venvs/arah/exists")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let dm_ok = doc
-                .pointer("/venvs/demotic/exists")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let pending_g = app.services.dag.unresolved_gate_count().unwrap_or(0);
-            let block = format!(
-                "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates to decide, /proof to audit bundles)\n",
-                theme.bold("Scientific Verification & Provenance"),
-                tier.styled_badge(&theme),
-                theme.muted("·"),
-                app.config.profile.name,
-                guard_ids.len(),
-                tape_n,
-                theme.muted("·"),
-                if arah_ok {
-                    theme.ok("ready (2-PID sandbox)")
-                } else {
-                    theme.dim("inactive")
                 },
-                if dm_ok {
-                    theme.ok("ready (SHA-256 oracles)")
-                } else {
-                    theme.dim("inactive")
-                },
-                if lean_ok {
-                    theme.ok("ready (#print axioms)")
-                } else {
-                    theme.dim("absent")
-                },
-                theme.muted("·"),
-                pending_g,
-            );
-            dock.commit_above(&mut stdout, &block)?;
-            continue;
-        }
-        if line == "/gates" {
-            match app.services.dag.list_gates(None) {
-                Ok(gates) if gates.is_empty() => {
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} No SQLite WAL Decision Gates recorded yet.",
-                            theme.muted("·")
-                        ),
-                    )?;
+                "/hotkeys" => {
+                    let hk = format_hotkeys_block(&theme, &active_leader_key, &keybinds);
+                    dock.commit_above(&mut stdout, &hk)?;
                 }
-                Ok(gates) => {
-                    let items: Vec<SelectItem> = gates
-                        .iter()
-                        .map(|g| SelectItem {
-                            id: g.gate_id.clone(),
-                            label: g.gate_id.clone(),
-                            badge: g
-                                .winner
-                                .clone()
-                                .map(|w| format!("✓ {w}"))
-                                .unwrap_or_else(|| "pending".into()),
-                            description: format!("[{}] {}", g.run_id, g.prompt),
-                        })
-                        .collect();
-                    let mut sel = SelectorState::new(
-                        "First-Write-Wins Decision Gates",
-                        "Select a pending gate to Approve or Reject atomically",
-                        items,
-                        true,
-                    );
-                    if let Some(picked) = run_inline_selector(
-                        &mut stdout,
-                        &mut dock,
-                        &mut theme,
-                        &mut sel,
-                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                    )? {
-                        let d_items = vec![
+                "/effort" => {
+                    let arg = args.to_ascii_lowercase();
+                    let mut p = app.current_provider();
+                    let chosen = if arg.is_empty() {
+                        let items = vec![
                             SelectItem {
-                                id: "approve".into(),
-                                label: "Approve".into(),
-                                badge: "✓ allow".into(),
-                                description: format!("Atomically approve gate '{}'", picked.id),
+                                id: "off".into(),
+                                label: "off".into(),
+                                badge: "Default".into(),
+                                description: "No explicit reasoning effort override".into(),
                             },
                             SelectItem {
-                                id: "reject".into(),
-                                label: "Reject".into(),
-                                badge: "✗ deny".into(),
-                                description: format!("Atomically reject gate '{}'", picked.id),
+                                id: "low".into(),
+                                label: "low".into(),
+                                badge: "2K".into(),
+                                description: "Fast lightweight reasoning".into(),
+                            },
+                            SelectItem {
+                                id: "medium".into(),
+                                label: "medium".into(),
+                                badge: "8K".into(),
+                                description: "Balanced reasoning depth".into(),
+                            },
+                            SelectItem {
+                                id: "high".into(),
+                                label: "high".into(),
+                                badge: "16K".into(),
+                                description: "Deep analytical reasoning".into(),
+                            },
+                            SelectItem {
+                                id: "max".into(),
+                                label: "max".into(),
+                                badge: "32K".into(),
+                                description: "Maximum extended thinking budget".into(),
                             },
                         ];
-                        let mut dsel = SelectorState::new(
-                            format!("Decide Gate: {}", picked.id),
-                            picked.description,
-                            d_items,
+                        let mut sel = SelectorState::new(
+                            "Reasoning Effort",
+                            "Also cycle anytime with Shift+Tab",
+                            items,
                             false,
                         );
-                        if let Some(dec) = run_inline_selector(
+                        sel.select_by_id(if p.reasoning_effort.is_empty() {
+                            "off"
+                        } else {
+                            &p.reasoning_effort
+                        });
+                        match run_inline_selector(
                             &mut stdout,
                             &mut dock,
                             &mut theme,
-                            &mut dsel,
+                            &mut sel,
                             None::<fn(&SelectItem, &mut ResolvedTheme)>,
                         )? {
-                            match app
-                                .services
-                                .dag
-                                .decide_gate(&picked.id, &dec.id, "local_tui")
-                            {
-                                Ok((won, winner)) => {
-                                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                                    dock.commit_above(
-                                        &mut stdout,
-                                        &format!(
-                                            "  {} Gate '{}' -> winner: '{}' ({})",
-                                            if won {
-                                                theme.ok("✓")
-                                            } else {
-                                                theme.warn("·")
-                                            },
-                                            picked.id,
-                                            winner,
-                                            if won {
-                                                "decided by you"
-                                            } else {
-                                                "already decided"
-                                            }
-                                        ),
-                                    )?;
-                                }
-                                Err(e) => dock.commit_above(
-                                    &mut stdout,
-                                    &format!("  {} Gate error: {e}", theme.error("✗")),
-                                )?,
-                            }
+                            Some(pick) => pick.id,
+                            None => continue,
                         }
-                    }
-                }
-                Err(e) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Gates error: {e}", theme.error("✗")),
-                )?,
-            }
-            continue;
-        }
-        if line == "/guards" {
-            let block = format_guards_block(&theme, &guard_ids);
-            dock.commit_above(&mut stdout, &block)?;
-            continue;
-        }
-        if line == "/proof" || line.starts_with("/proof ") {
-            let arg = line.strip_prefix("/proof").unwrap_or("").trim();
-            let bundle_path = if !arg.is_empty() {
-                Some(PathBuf::from(arg))
-            } else {
-                let dir = app.workspace.join(".arah-agent").join("proof_bundles");
-                let mut bundles = Vec::new();
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        let p = e.path();
-                        if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                            bundles.push(p);
-                        }
-                    }
-                }
-                bundles.sort();
-                if bundles.is_empty() {
-                    dock.commit_above(
-                        &mut stdout,
-                        &format!(
-                            "  {} No proof bundles in {}. Run `synergy_proof_carrying_run` or pass `/proof <path>`.",
-                            theme.muted("◌"),
-                            dir.display()
-                        ),
-                    )?;
-                    None
-                } else {
-                    let items: Vec<SelectItem> = bundles
-                        .iter()
-                        .map(|p| SelectItem {
-                            id: p.display().to_string(),
-                            label: p
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("bundle.json")
-                                .to_string(),
-                            badge: "arah-pce-v1".into(),
-                            description: p.display().to_string(),
-                        })
-                        .collect();
-                    let mut sel = SelectorState::new(
-                        "Audit Proof-Carrying Bundle (Offline)",
-                        "100% pure-Rust cryptographic receipt & Lean 4 audit",
-                        items,
-                        true,
-                    );
-                    run_inline_selector(
-                        &mut stdout,
-                        &mut dock,
-                        &mut theme,
-                        &mut sel,
-                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                    )?
-                    .map(|s| PathBuf::from(s.id))
-                }
-            };
-            if let Some(p) = bundle_path {
-                match fs::read_to_string(&p)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
-                {
-                    Ok(bundle) => {
-                        let rep = bundle.verify_offline(None);
-                        let badge = if rep.valid {
-                            theme.ok("✓ FORMALLY VERIFIED OFFLINE")
-                        } else {
-                            theme.error("✗ INTEGRITY VIOLATION DETECTED")
-                        };
-                        let mut out = format!(
-                            "\n  {badge} · {} ({})\n  {} {} · {} receipt links · 3-PID isolated: {}\n",
-                            theme.bold(&bundle.bundle_id),
-                            bundle.schema_version,
-                            theme.muted("claim:"),
-                            bundle.statement,
-                            bundle.links.len(),
-                            bundle.process_isolation.all_distinct
-                        );
-                        for link in &bundle.links {
-                            let st = if link.passed {
-                                theme.ok("✓")
-                            } else {
-                                theme.error("✗")
-                            };
-                            out.push_str(&format!(
-                                "    {st} {:?} (pid {}) · {} · {}\n",
-                                link.stage,
-                                link.worker_pid,
-                                theme.dim(&truncate_to_width(&link.link_hash, 16)),
-                                theme.muted(&link.summary)
-                            ));
-                        }
-                        for v in &rep.violations {
-                            out.push_str(&format!("    {} {v}\n", theme.error("!")));
-                        }
-                        output_ledger.push(
-                            InspectableKind::Proof,
-                            bundle.bundle_id.clone(),
-                            bundle.schema_version.clone(),
-                            if rep.valid { "verified" } else { "violation" },
-                            serde_json::to_string_pretty(&bundle).unwrap_or_default(),
-                            current_hhmm(),
-                        );
-                        dock.commit_above(&mut stdout, &out)?;
-                    }
-                    Err(e) => dock.commit_above(
-                        &mut stdout,
-                        &format!("  {} Failed reading bundle: {e}", theme.error("✗")),
-                    )?,
-                }
-            }
-            continue;
-        }
-        if line == "/doctor" {
-            let report = app.doctor_report().await;
-            dock.commit_above(&mut stdout, &format_doctor_summary(&theme, &report))?;
-            continue;
-        }
-        if line == "/inspect" || line == "/inspect --json" {
-            let summary = app.inspect_summary().await;
-            if line.ends_with("--json") {
-                dock.commit_above(&mut stdout, &serde_json::to_string_pretty(&summary)?)?;
-            } else {
-                let plugins: Vec<&str> = summary["loaded_plugins"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let guards: Vec<&str> = summary["monotonic_guards"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let schemes: Vec<&str> = summary["vfs_schemes"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let tool_n = summary["tools"].as_array().map(Vec::len).unwrap_or(0);
-                let mut out = format!("\n  {}\n", theme.bold("Workspace Harness Inspection"));
-                out.push_str(&format!(
-                    "  ├── Profile:   {} ({})\n",
-                    theme.accent(&app.config.profile.name),
-                    app.workspace.display()
-                ));
-                out.push_str(&format!(
-                    "  ├── Plugins:   {} ({tool_n} tools)\n",
-                    plugins.join(", ")
-                ));
-                out.push_str(&format!("  ├── VFS:       {}\n", schemes.join(", ")));
-                out.push_str(&format!(
-                    "  └── Guards:    {}\n",
-                    if guards.is_empty() {
-                        "none".to_string()
+                    } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                        arg
                     } else {
-                        guards.join(", ")
-                    }
-                ));
-                let byos = probe_all_byos_clis();
-                let installed: Vec<String> = byos
-                    .iter()
-                    .filter(|b| b.installed)
-                    .map(|b| b.binary_name.clone())
-                    .collect();
-                out.push_str(&format!(
-                    "  {} BYOS CLIs detected: {} (run `/inspect --json` for full JSON)\n",
-                    theme.dim("·"),
-                    if installed.is_empty() {
-                        "none".into()
-                    } else {
-                        installed.join(", ")
-                    }
-                ));
-                dock.commit_above(&mut stdout, &out)?;
-            }
-            continue;
-        }
-        // Interactive `/sessions` picker -> hot-switches active session in place!
-        if line == "/sessions" {
-            let cur_id = app
-                .session
-                .read()
-                .map(|s| s.session_id().to_string())
-                .unwrap_or_default();
-            match SessionStore::list_sessions(app.sessions_dir()) {
-                Ok(list) => {
-                    let mut items = vec![SelectItem {
-                        id: "__new__".into(),
-                        label: "+ Start new session".into(),
-                        badge: "New".into(),
-                        description: "Create a fresh JSONL session in this workspace".into(),
-                    }];
-                    for s in list {
-                        items.push(SelectItem {
-                            id: s.session_id.clone(),
-                            label: s.session_id.clone(),
-                            badge: if s.session_id == cur_id {
-                                "✓ active".into()
-                            } else {
-                                "JSONL".into()
-                            },
-                            description: s.title,
-                        });
-                    }
-                    let mut sel = SelectorState::new(
-                        "Workspace Sessions",
-                        "Select a session to switch live (O(1) header scan)",
-                        items,
-                        true,
-                    );
-                    sel.select_by_id(&cur_id);
-                    if let Some(picked) = run_inline_selector(
-                        &mut stdout,
-                        &mut dock,
-                        &mut theme,
-                        &mut sel,
-                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                    )? {
-                        let target = if picked.id == "__new__" {
-                            None
-                        } else {
-                            Some(picked.id.as_str())
-                        };
-                        match app.switch_session(target) {
-                            Ok(new_id) => {
-                                last_used_tokens = 0;
-                                last_tokens_label.clear();
-                                last_assistant_response.clear();
-                                last_diff_text.clear();
-                                output_ledger.clear();
-                                user_turn_count = 0;
-                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-                                dock.commit_above(
-                                    &mut stdout,
-                                    &format!(
-                                        "  {} Active session switched to {}",
-                                        theme.ok("✓"),
-                                        theme.accent(&new_id)
-                                    ),
-                                )?;
-                                replay_recent_session_history(&mut ReplayCtx {
-                                    app: &app,
-                                    stdout: &mut stdout,
-                                    dock: &mut dock,
-                                    theme: &theme,
-                                    detail_level,
-                                    width,
-                                    output_ledger: &mut output_ledger,
-                                    user_turn_count: &mut user_turn_count,
-                                    last_assistant_response: &mut last_assistant_response,
-                                    last_diff_text: &mut last_diff_text,
-                                })?;
-                            }
-                            Err(e) => dock.commit_above(
-                                &mut stdout,
-                                &format!("  {} Session switch error: {e}", theme.error("✗")),
-                            )?,
-                        }
-                    }
-                }
-                Err(e) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Sessions error: {e}", theme.error("✗")),
-                )?,
-            }
-            continue;
-        }
-        // Interactive `/tools` picker (or filtered list) -> prefills `/tool <name> ` into composer!
-        if line == "/tools" || line.starts_with("/tools ") {
-            let q = line.strip_prefix("/tools").unwrap_or("").trim();
-            let items: Vec<SelectItem> = app
-                .services
-                .pipeline
-                .list_specs()
-                .into_iter()
-                .map(|t| SelectItem {
-                    id: t.name.clone(),
-                    label: t.name,
-                    badge: t.owner_plugin,
-                    description: t.description,
-                })
-                .collect();
-            let mut sel = SelectorState::new(
-                format!("Registered Tools ({})", items.len()),
-                "Type to filter · Enter prefills /tool <name> in composer",
-                items,
-                true,
-            );
-            if !q.is_empty() {
-                sel.set_filter(q);
-            }
-            if let Some(picked) = run_inline_selector(
-                &mut stdout,
-                &mut dock,
-                &mut theme,
-                &mut sel,
-                None::<fn(&SelectItem, &mut ResolvedTheme)>,
-            )? {
-                composer.set_text(format!("/tool {} ", picked.id));
-            }
-            continue;
-        }
-        if line == "/tool" || line.starts_with("/tool ") {
-            let trimmed = line.strip_prefix("/tool").unwrap_or("").trim();
-            if trimmed.is_empty() {
-                let items: Vec<SelectItem> = app
-                    .services
-                    .pipeline
-                    .list_specs()
-                    .into_iter()
-                    .map(|t| SelectItem {
-                        id: t.name.clone(),
-                        label: t.name,
-                        badge: t.owner_plugin,
-                        description: t.description,
-                    })
-                    .collect();
-                let mut sel = SelectorState::new(
-                    "Invoke Tool",
-                    "Pick a tool to prefill `/tool <name> ` in the composer",
-                    items,
-                    true,
-                );
-                if let Some(picked) = run_inline_selector(
-                    &mut stdout,
-                    &mut dock,
-                    &mut theme,
-                    &mut sel,
-                    None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                )? {
-                    composer.set_text(format!("/tool {} ", picked.id));
-                }
-                continue;
-            }
-            let (name, args_raw) = match trimmed.split_once(char::is_whitespace) {
-                Some((n, a)) => (n.trim(), a.trim()),
-                None => (trimmed, "{}"),
-            };
-            let parsed_args: Value =
-                match serde_json::from_str(if args_raw.is_empty() { "{}" } else { args_raw }) {
-                    Ok(v) => v,
-                    Err(e) => {
                         dock.commit_above(
                             &mut stdout,
-                            &format!("  {} Invalid JSON args: {e}", theme.error("✗")),
+                            &format!(
+                                "  {} Effort must be one of: off, low, medium, high, max",
+                                theme.warn("!")
+                            ),
                         )?;
                         continue;
-                    }
-                };
-            let out = app.call_tool(name, parsed_args).await;
-            let (w, _) = terminal_size_clamped();
-            let pretty_out = serde_json::to_string_pretty(&out.output)?;
-            let diff_opt = out
-                .output
-                .get("diff")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            if let Some(ref d) = diff_opt {
-                last_diff_text = d.clone();
-            }
-            let total_lines = pretty_out.lines().count();
-            let ledger_body = match &diff_opt {
-                Some(d) if !d.trim().is_empty() => {
-                    format!("{d}\n\n── tool output ──\n{pretty_out}")
-                }
-                _ => pretty_out.clone(),
-            };
-            output_ledger.push(
-                InspectableKind::Tool,
-                name.to_string(),
-                if args_raw == "{}" { "" } else { args_raw },
-                format!(
-                    "{} · {}ms · {total_lines} lines",
-                    if out.ok { "ok" } else { "failed" },
-                    out.elapsed_ms
-                ),
-                ledger_body,
-                current_hhmm(),
-            );
-            let mut card = render_tool_card_compressed(
-                &theme,
-                &ToolCardData {
-                    name,
-                    ok: out.ok,
-                    elapsed_ms: out.elapsed_ms,
-                    args_preview: (args_raw != "{}").then_some(args_raw),
-                    output_text: Some(out.error.as_deref().unwrap_or(&pretty_out)),
-                    total_lines,
-                    diff: diff_opt.as_deref(),
-                    detail: detail_level,
-                },
-                w,
-            );
-            if let Some(guard) = out.blocked_by.as_deref() {
-                card.push_str(&format!(
-                    "  {} Guard blocked: {}\n",
-                    theme.warn("⊘"),
-                    theme.warn(guard)
-                ));
-            }
-            dock.commit_above(&mut stdout, &card)?;
-            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            continue;
-        }
-        if line == "/vfs" || line.starts_with("/vfs ") {
-            let uri = line.strip_prefix("/vfs").unwrap_or("").trim();
-            if uri.is_empty() {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Usage: /vfs <uri> (schemes: {})",
-                        theme.muted("·"),
-                        vfs_schemes.join(", ")
-                    ),
-                )?;
-                continue;
-            }
-            match app.services.vfs.read(uri).await {
-                Ok(content) => dock.commit_above(&mut stdout, &content)?,
-                Err(e) => dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} VFS error: {e}", theme.error("✗")),
-                )?,
-            }
-            continue;
-        }
-        if line == "/branch" || line.starts_with("/branch ") {
-            let entry_arg = line.strip_prefix("/branch").unwrap_or("").trim();
-            let target_entry = if !entry_arg.is_empty() {
-                Some(entry_arg.to_string())
-            } else {
-                let entries: Vec<SelectItem> = app
-                    .session
-                    .read()
-                    .map(|s| {
-                        s.entries()
-                            .iter()
-                            .rev()
-                            .take(30)
-                            .map(|e| SelectItem {
-                                id: e.id.clone(),
-                                label: e.id.clone(),
-                                badge: e.role.clone(),
-                                description: truncate_to_width(
-                                    e.content.lines().next().unwrap_or(""),
-                                    60,
-                                ),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if entries.is_empty() {
+                    };
+                    p.reasoning_effort = if chosen == "off" {
+                        String::new()
+                    } else {
+                        chosen.clone()
+                    };
+                    app.set_active_provider(p.clone());
+                    let _ = persist_provider_config(&p);
+                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
                     dock.commit_above(
                         &mut stdout,
                         &format!(
-                            "  {} No session entries yet to branch from.",
-                            theme.muted("·")
+                            "  {} Reasoning effort set to {}",
+                            theme.ok("✓"),
+                            theme.accent(&chosen)
                         ),
                     )?;
-                    None
-                } else {
-                    let mut sel = SelectorState::new(
-                        "Branch Session Head",
-                        "Pick an earlier entry to rewind/branch non-destructively",
-                        entries,
-                        true,
-                    );
-                    run_inline_selector(
-                        &mut stdout,
-                        &mut dock,
-                        &mut theme,
-                        &mut sel,
-                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
-                    )?
-                    .map(|s| s.id)
                 }
-            };
-            if let Some(entry_id) = target_entry {
-                match app.session.write() {
-                    Ok(mut s) => match s.branch_from(&entry_id) {
-                        Ok(()) => {
-                            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                "/mcp-setup" => {
+                    let arg = args.to_string();
+                    let target = if arg.is_empty() {
+                        let items = vec![
+                            SelectItem {
+                                id: "antigravity".into(),
+                                label: "Google Antigravity (agy / App / IDE)".into(),
+                                badge: "Official MCP".into(),
+                                description: "Writes .agents/mcp_config.json + Arah SKILL.md so Antigravity uses your subscription + arah-agent tools".into(),
+                            },
+                            SelectItem {
+                                id: "claude".into(),
+                                label: "Claude Code CLI".into(),
+                                badge: "Pro/Max Safe".into(),
+                                description: "Writes .mcp.json + Arah SKILL.md for compliant native Claude Code usage".into(),
+                            },
+                            SelectItem {
+                                id: "codex".into(),
+                                label: "OpenAI Codex CLI".into(),
+                                badge: "ChatGPT Sub".into(),
+                                description: "Writes .codex/config.toml [mcp_servers.arah_agent] + Arah SKILL.md".into(),
+                            },
+                            SelectItem {
+                                id: "kimi".into(),
+                                label: "Kimi Code CLI".into(),
+                                badge: "Kimi Sub".into(),
+                                description: "Writes .kimi/mcp.json + Arah SKILL.md".into(),
+                            },
+                        ];
+                        let mut sel = SelectorState::new(
+                            "Install arah-agent MCP Bridge",
+                            "Connect your subscription harness to all arah-agent Arah/Demotic tools",
+                            items,
+                            false,
+                        );
+                        match run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut sel,
+                            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                        )? {
+                            Some(pick) => pick.id,
+                            None => continue,
+                        }
+                    } else {
+                        arg
+                    };
+                    match crate::mcp::install_mcp_bridge(
+                        &target,
+                        &app.workspace,
+                        &app.config.profile.name,
+                        false,
+                    ) {
+                        Ok(out) => {
                             dock.commit_above(
                                 &mut stdout,
                                 &format!(
-                                    "  {} Branched active session head to '{entry_id}'",
-                                    theme.ok("✓")
+                                    "  {} Installed MCP bridge ({}) at {}",
+                                    theme.ok("✓"),
+                                    out.target,
+                                    out.config_path.display()
                                 ),
+                            )?;
+                            if let Some(sp) = out.skill_path {
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Installed Arah paradigm SKILL.md at {}",
+                                        theme.ok("✓"),
+                                        sp.display()
+                                    ),
+                                )?;
+                            }
+                            dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} {}", theme.accent("Next:"), out.next_step),
                             )?;
                         }
                         Err(e) => dock.commit_above(
                             &mut stdout,
-                            &format!("  {} Branch error: {e}", theme.error("✗")),
+                            &format!("  {} MCP setup failed: {e}", theme.error("✗")),
                         )?,
-                    },
-                    Err(_) => dock.commit_above(
+                    }
+                }
+                "/diff" => {
+                    let path = args;
+                    let diff =
+                        app.workspace_git_diff(if path.is_empty() { None } else { Some(path) });
+                    if diff.trim().is_empty() {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Working tree clean (no uncommitted diff).",
+                                theme.muted("·")
+                            ),
+                        )?;
+                    } else {
+                        last_diff_text = diff.clone();
+                        let label = if path.is_empty() {
+                            "workspace (git diff)"
+                        } else {
+                            path
+                        };
+                        output_ledger.push(
+                            InspectableKind::Diff,
+                            label.to_string(),
+                            "git diff",
+                            format!("{} lines", diff.lines().count()),
+                            diff.clone(),
+                            current_hhmm(),
+                        );
+                        dock.commit_above(
+                            &mut stdout,
+                            &render_unified_diff(&theme, label, &diff, width),
+                        )?;
+                    }
+                }
+                "/copy" => {
+                    let what = args.to_ascii_lowercase();
+                    let payload = match what.as_str() {
+                        "code" => extract_last_code_block(&last_assistant_response),
+                        "diff" => {
+                            if !last_diff_text.trim().is_empty() {
+                                Some(last_diff_text.clone())
+                            } else {
+                                let d = app.workspace_git_diff(None);
+                                if d.trim().is_empty() { None } else { Some(d) }
+                            }
+                        }
+                        _ => {
+                            if last_assistant_response.trim().is_empty() {
+                                None
+                            } else {
+                                Some(last_assistant_response.clone())
+                            }
+                        }
+                    };
+                    if let Some(txt) = payload {
+                        let via = copy_text_to_clipboard(&mut stdout, &txt);
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Copied {} chars via {via}",
+                                theme.ok("✓"),
+                                txt.chars().count()
+                            ),
+                        )?;
+                    } else {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Nothing to copy yet (try `/copy last`, `/copy code`, or `/copy diff`).",
+                                theme.warn("!")
+                            ),
+                        )?;
+                    }
+                }
+                "/context" => {
+                    let out = format_context_block(&app, &theme, tool_specs.len(), guard_ids.len());
+                    dock.commit_above(&mut stdout, &out)?;
+                }
+                "/help" => {
+                    let help = format_help_block(&theme, &slash_commands, newline_hint);
+                    dock.commit_above(&mut stdout, &help)?;
+                }
+                "/login" => {
+                    let sub = args;
+                    let cur = app.current_provider();
+                    if sub.eq_ignore_ascii_case("status") {
+                        let statuses = provider_auth_status_list(&cur.name);
+                        let mut block =
+                            format!("\n  {}\n", theme.bold("Provider Authentication Status"));
+                        for st in statuses {
+                            let active_mark = if st.active {
+                                theme.accent("▸")
+                            } else {
+                                " ".into()
+                            };
+                            let badge_padded = format!("{:<16}", format!("[{}]", st.auth_badge));
+                            let state_str = match st.source.as_str() {
+                                "sub_ready" => theme.ok(&format!(
+                                    "sub ready ({})",
+                                    st.fingerprint.unwrap_or_default()
+                                )),
+                                "sub_login" => theme.warn(&format!(
+                                    "CLI installed · run `{}`",
+                                    st.fingerprint.unwrap_or_default()
+                                )),
+                                "sub_missing" => theme.dim(&format!(
+                                    "CLI missing ({})",
+                                    st.fingerprint.unwrap_or_default()
+                                )),
+                                "env" => theme
+                                    .ok(&format!("env ({})", st.fingerprint.unwrap_or_default())),
+                                "saved" => theme
+                                    .ok(&format!("saved ({})", st.fingerprint.unwrap_or_default())),
+                                "local" => theme.accent("local (no key required)"),
+                                _ => theme.dim("not configured"),
+                            };
+                            block.push_str(&format!(
+                                "  {active_mark} {:<26} {} {}\n",
+                                st.display_name,
+                                theme.muted(&badge_padded),
+                                state_str
+                            ));
+                        }
+                        dock.commit_above(&mut stdout, &block)?;
+                    } else if sub.eq_ignore_ascii_case("logout") {
+                        let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
+                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                    } else if let Some(rest) = strip_prefix_ascii_ci(sub, "logout ") {
+                        let target = rest.trim();
+                        if let Some(p) = find_preset(target) {
+                            if !p.default_env_key.is_empty()
+                                && remove_credential(p.default_env_key)?
+                            {
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Removed saved {} from credentials.env",
+                                        theme.ok("✓"),
+                                        p.default_env_key
+                                    ),
+                                )?;
+                            } else {
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} No saved credential found for '{}'",
+                                        theme.muted("·"),
+                                        p.display_name
+                                    ),
+                                )?;
+                            }
+                        } else {
+                            let _ = run_interactive_logout(&mut stdout, &mut dock, &mut theme)?;
+                        }
+                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                    } else {
+                        let target_opt = if sub.is_empty() { None } else { Some(sub) };
+                        match run_interactive_login_with_context(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &cur,
+                            target_opt,
+                            &app.config.profile.name,
+                            &app.workspace,
+                        )
+                        .await
+                        {
+                            Ok(Some(new_cfg)) => {
+                                app.set_active_provider(new_cfg);
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                            }
+                            Ok(None) => {
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                            }
+                            Err(e) => {
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!("  {} Login error: {e}", theme.error("✗")),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                "/model" => {
+                    let direct = args;
+                    let mut cur = app.current_provider();
+                    if !direct.is_empty() {
+                        cur.model = direct.to_string();
+                        let _ = persist_provider_config(&cur);
+                        app.set_active_provider(cur.clone());
+                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Active model switched to {}",
+                                theme.ok("✓"),
+                                theme.accent(&cur.model)
+                            ),
+                        )?;
+                    } else {
+                        match run_interactive_model_picker(&mut stdout, &mut dock, &mut theme, &cur)
+                            .await
+                        {
+                            Ok(Some(updated)) => {
+                                app.set_active_provider(updated);
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                            }
+                            Ok(None) => {}
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Model switch error: {e}", theme.error("✗")),
+                            )?,
+                        }
+                    }
+                }
+                "/theme" => {
+                    let target = args;
+                    if !target.is_empty() {
+                        theme = ResolvedTheme::resolve_detected(target);
+                        let _ = persist_user_theme(&theme.name);
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Theme switched to {}",
+                                theme.ok("✓"),
+                                theme.accent(&theme.name)
+                            ),
+                        )?;
+                    } else {
+                        let original = theme.clone();
+                        let items: Vec<SelectItem> = ResolvedTheme::builtin_themes()
+                            .into_iter()
+                            .map(|t| SelectItem {
+                                id: t.name.clone(),
+                                label: t.name.clone(),
+                                badge: t.mode.clone(),
+                                description: if t.name == original.name {
+                                    "currently active".into()
+                                } else {
+                                    "arrow keys preview live · Enter saves".into()
+                                },
+                            })
+                            .collect();
+                        let mut sel = SelectorState::new(
+                            "Select Theme (Live Preview)",
+                            "Move ↑↓ to preview colors live · Enter persists to config.toml",
+                            items,
+                            false,
+                        );
+                        sel.select_by_id(&original.name);
+                        let preview = |item: &SelectItem, th: &mut ResolvedTheme| {
+                            *th = ResolvedTheme::resolve_detected(&item.id);
+                        };
+                        match run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut sel,
+                            Some(preview),
+                        )? {
+                            Some(picked) => {
+                                theme = ResolvedTheme::resolve_detected(&picked.id);
+                                let _ = persist_user_theme(&theme.name);
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Theme saved: {}",
+                                        theme.ok("✓"),
+                                        theme.accent(&theme.name)
+                                    ),
+                                )?;
+                            }
+                            None => {
+                                theme = original;
+                            }
+                        }
+                    }
+                }
+                "/profile" => {
+                    let target = args;
+                    let chosen_prof = if !target.is_empty() {
+                        Some(normalize_profile_name(target))
+                    } else {
+                        let items = vec![
+                            SelectItem {
+                                id: "core".into(),
+                                label: "core".into(),
+                                badge: "Bare".into(),
+                                description:
+                                    "Standalone verification-first harness (no Arah/Demotic)"
+                                        .into(),
+                            },
+                            SelectItem {
+                                id: "arah".into(),
+                                label: "arah".into(),
+                                badge: "Arah v1.2".into(),
+                                description:
+                                    "OS-isolated Author/Verifier, 36-tool MCP, kernel verifier, zero-SGD"
+                                        .into(),
+                            },
+                            SelectItem {
+                                id: "demotic".into(),
+                                label: "demotic".into(),
+                                badge: "Demotic v0.15".into(),
+                                description:
+                                    "98-tool AgentToolbox, 56 Lean-4 proofs, 14 SHA-256 oracles"
+                                        .into(),
+                            },
+                            SelectItem {
+                                id: "arah-demotic".into(),
+                                label: "arah-demotic".into(),
+                                badge: "Science".into(),
+                                description:
+                                    "Simultaneous Arah v1.2 + Demotic v0.15 + Proof-Carrying Execution"
+                                        .into(),
+                            },
+                        ];
+                        let mut sel = SelectorState::new(
+                            "Default Profile",
+                            format!("Currently running '{}'", app.config.profile.name),
+                            items,
+                            false,
+                        );
+                        sel.select_by_id(&app.config.profile.name);
+                        run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut sel,
+                            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                        )?
+                        .map(|s| s.id)
+                    };
+                    if let Some(norm) = chosen_prof {
+                        match set_user_default_profile(&norm) {
+                            Ok((_, path)) => dock.commit_above(
+                                &mut stdout,
+                                &format!(
+                                    "  {} Saved default profile '{}' to {} (restart arah-agent to apply)",
+                                    theme.ok("✓"),
+                                    norm,
+                                    path.display()
+                                ),
+                            )?,
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Profile error: {e}", theme.error("✗")),
+                            )?,
+                        }
+                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                    }
+                }
+                "/verify" => {
+                    let doc = app.doctor_report().await;
+                    let tape_n = app
+                        .services
+                        .tape
+                        .read()
+                        .map(|t| t.live_drop_uids().len())
+                        .unwrap_or(0);
+                    let tier = detect_workspace_proof_tier(&app.workspace, guard_ids.len(), tape_n);
+                    let lean_ok = doc
+                        .pointer("/lean4/available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let arah_ok = doc
+                        .pointer("/venvs/arah/exists")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let dm_ok = doc
+                        .pointer("/venvs/demotic/exists")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let pending_g = app.services.dag.unresolved_gate_count().unwrap_or(0);
+                    let block = format!(
+                        "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates to decide, /proof to audit bundles)\n",
+                        theme.bold("Scientific Verification & Provenance"),
+                        tier.styled_badge(&theme),
+                        theme.muted("·"),
+                        app.config.profile.name,
+                        guard_ids.len(),
+                        tape_n,
+                        theme.muted("·"),
+                        if arah_ok {
+                            theme.ok("ready (2-PID sandbox)")
+                        } else {
+                            theme.dim("inactive")
+                        },
+                        if dm_ok {
+                            theme.ok("ready (SHA-256 oracles)")
+                        } else {
+                            theme.dim("inactive")
+                        },
+                        if lean_ok {
+                            theme.ok("ready (#print axioms)")
+                        } else {
+                            theme.dim("absent")
+                        },
+                        theme.muted("·"),
+                        pending_g,
+                    );
+                    dock.commit_above(&mut stdout, &block)?;
+                }
+                "/gates" => match app.services.dag.list_gates(None) {
+                    Ok(gates) if gates.is_empty() => {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} No SQLite WAL Decision Gates recorded yet.",
+                                theme.muted("·")
+                            ),
+                        )?;
+                    }
+                    Ok(gates) => {
+                        let items: Vec<SelectItem> = gates
+                            .iter()
+                            .map(|g| SelectItem {
+                                id: g.gate_id.clone(),
+                                label: g.gate_id.clone(),
+                                badge: g
+                                    .winner
+                                    .clone()
+                                    .map(|w| format!("✓ {w}"))
+                                    .unwrap_or_else(|| "pending".into()),
+                                description: format!("[{}] {}", g.run_id, g.prompt),
+                            })
+                            .collect();
+                        let mut sel = SelectorState::new(
+                            "First-Write-Wins Decision Gates",
+                            "Select a pending gate to Approve or Reject atomically",
+                            items,
+                            true,
+                        );
+                        if let Some(picked) = run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut sel,
+                            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                        )? {
+                            let d_items = vec![
+                                SelectItem {
+                                    id: "approve".into(),
+                                    label: "Approve".into(),
+                                    badge: "✓ allow".into(),
+                                    description: format!("Atomically approve gate '{}'", picked.id),
+                                },
+                                SelectItem {
+                                    id: "reject".into(),
+                                    label: "Reject".into(),
+                                    badge: "✗ deny".into(),
+                                    description: format!("Atomically reject gate '{}'", picked.id),
+                                },
+                            ];
+                            let mut dsel = SelectorState::new(
+                                format!("Decide Gate: {}", picked.id),
+                                picked.description,
+                                d_items,
+                                false,
+                            );
+                            if let Some(dec) = run_inline_selector(
+                                &mut stdout,
+                                &mut dock,
+                                &mut theme,
+                                &mut dsel,
+                                None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                            )? {
+                                match app
+                                    .services
+                                    .dag
+                                    .decide_gate(&picked.id, &dec.id, "local_tui")
+                                {
+                                    Ok((won, winner)) => {
+                                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                                        dock.commit_above(
+                                            &mut stdout,
+                                            &format!(
+                                                "  {} Gate '{}' -> winner: '{}' ({})",
+                                                if won {
+                                                    theme.ok("✓")
+                                                } else {
+                                                    theme.warn("·")
+                                                },
+                                                picked.id,
+                                                winner,
+                                                if won {
+                                                    "decided by you"
+                                                } else {
+                                                    "already decided"
+                                                }
+                                            ),
+                                        )?;
+                                    }
+                                    Err(e) => dock.commit_above(
+                                        &mut stdout,
+                                        &format!("  {} Gate error: {e}", theme.error("✗")),
+                                    )?,
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => dock.commit_above(
                         &mut stdout,
-                        &format!("  {} Session lock poisoned", theme.error("✗")),
+                        &format!("  {} Gates error: {e}", theme.error("✗")),
                     )?,
+                },
+                "/guards" => {
+                    let block = format_guards_block(&theme, &guard_ids);
+                    dock.commit_above(&mut stdout, &block)?;
                 }
-            }
-            continue;
-        }
-        if line == "/tier" || line.starts_with("/tier ") {
-            let arg = line
-                .strip_prefix("/tier")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                arg.as_str(),
-                "auto" | "frontier" | "freehand" | "guided" | "structured"
-            ) {
-                app.set_harness_tier(&arg);
-                let (_, norm_tier) = app.current_harness_tier();
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
-                        theme.ok("✓"),
-                        theme.accent(&norm_tier)
-                    ),
-                )?;
-            } else {
-                let (mode, tier_cfg) = app.current_harness_tier();
-                let eff = arah_config::resolve_harness_tier(
-                    &mode,
-                    &tier_cfg,
-                    &app.current_provider().name,
-                    &app.current_provider().model,
-                );
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
-                        theme.accent("◆"),
-                        theme.bold(eff),
-                        tier_cfg,
-                        mode
-                    ),
-                )?;
-            }
-            continue;
-        }
-        if line == "/compact" {
-            let (before_tok, after_tok, masked, uid_cnt, saved) =
-                persist_safe_compaction_checkpoint(&app);
-            if !saved {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Nothing to compact yet (empty session).",
-                        theme.muted("·")
-                    ),
-                )?;
-                continue;
-            }
-            last_used_tokens = after_tok;
-            dock.commit_above(
-                &mut stdout,
-                &format!(
-                    "  {} Compacted context: {} -> {} est tokens ({} observations masked · {} Tape UIDs preserved · checkpoint saved)",
-                    theme.ok("✓"),
-                    before_tok,
-                    after_tok,
-                    masked,
-                    uid_cnt
-                ),
-            )?;
-            continue;
-        }
-        if line == "/auto-refine" || line.starts_with("/auto-refine ") {
-            let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
-            handle_auto_refine_tui(&app, &mut stdout, &mut dock, &theme, args)?;
-            continue;
-        }
-        if line == "/refine" || line.starts_with("/refine ") {
-            let trimmed = line.strip_prefix("/refine").unwrap_or("").trim();
-            handle_refine_tui(
-                &app,
-                &mut stdout,
-                &mut dock,
-                &theme,
-                &mut output_ledger,
-                trimmed,
-            )?;
-            continue;
-        }
-        if line == "/rollback" || line.starts_with("/rollback ") {
-            let rev_id = line.strip_prefix("/rollback").unwrap_or("").trim();
-            handle_rollback_tui(
-                &app,
-                &mut stdout,
-                &mut dock,
-                &theme,
-                &mut output_ledger,
-                rev_id,
-            )?;
-            continue;
-        }
-        if line == "/subagents" {
-            let list = app.services.subagents.list().await;
-            let inbox = app.services.subagents.drain_coalesced_inbox().await;
-            if list.is_empty() && inbox.is_none() {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} No active subagents or pending inbox messages.",
-                        theme.muted("·")
-                    ),
-                )?;
-            } else {
-                let mut out = format!("\n  {}\n", theme.bold("Subagents & Coalesced Inbox"));
-                for sa in &list {
-                    out.push_str(&format!(
-                        "  · {} [{:?}] {}\n",
-                        theme.accent(&sa.subagent_id),
-                        sa.state,
-                        theme.muted(&sa.role)
-                    ));
+                "/proof" => {
+                    let arg = args;
+                    let bundle_path = if !arg.is_empty() {
+                        Some(PathBuf::from(arg))
+                    } else {
+                        let dir = app.workspace.join(".arah-agent").join("proof_bundles");
+                        let mut bundles = Vec::new();
+                        if let Ok(rd) = fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                let p = e.path();
+                                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                                    bundles.push(p);
+                                }
+                            }
+                        }
+                        bundles.sort();
+                        if bundles.is_empty() {
+                            dock.commit_above(
+                                &mut stdout,
+                                &format!(
+                                    "  {} No proof bundles in {}. Run `synergy_proof_carrying_run` or pass `/proof <path>`.",
+                                    theme.muted("◌"),
+                                    dir.display()
+                                ),
+                            )?;
+                            None
+                        } else {
+                            let items: Vec<SelectItem> = bundles
+                                .iter()
+                                .map(|p| SelectItem {
+                                    id: p.display().to_string(),
+                                    label: p
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("bundle.json")
+                                        .to_string(),
+                                    badge: "arah-pce-v1".into(),
+                                    description: p.display().to_string(),
+                                })
+                                .collect();
+                            let mut sel = SelectorState::new(
+                                "Audit Proof-Carrying Bundle (Offline)",
+                                "100% pure-Rust cryptographic receipt & Lean 4 audit",
+                                items,
+                                true,
+                            );
+                            run_inline_selector(
+                                &mut stdout,
+                                &mut dock,
+                                &mut theme,
+                                &mut sel,
+                                None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                            )?
+                            .map(|s| PathBuf::from(s.id))
+                        }
+                    };
+                    if let Some(p) = bundle_path {
+                        match fs::read_to_string(&p)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
+                        {
+                            Ok(bundle) => {
+                                let rep = bundle.verify_offline(None);
+                                let badge = if rep.valid {
+                                    theme.ok("✓ FORMALLY VERIFIED OFFLINE")
+                                } else {
+                                    theme.error("✗ INTEGRITY VIOLATION DETECTED")
+                                };
+                                let mut out = format!(
+                                    "\n  {badge} · {} ({})\n  {} {} · {} receipt links · 3-PID isolated: {}\n",
+                                    theme.bold(&bundle.bundle_id),
+                                    bundle.schema_version,
+                                    theme.muted("claim:"),
+                                    bundle.statement,
+                                    bundle.links.len(),
+                                    bundle.process_isolation.all_distinct
+                                );
+                                for link in &bundle.links {
+                                    let st = if link.passed {
+                                        theme.ok("✓")
+                                    } else {
+                                        theme.error("✗")
+                                    };
+                                    out.push_str(&format!(
+                                        "    {st} {:?} (pid {}) · {} · {}\n",
+                                        link.stage,
+                                        link.worker_pid,
+                                        theme.dim(&truncate_to_width(&link.link_hash, 16)),
+                                        theme.muted(&link.summary)
+                                    ));
+                                }
+                                for v in &rep.violations {
+                                    out.push_str(&format!("    {} {v}\n", theme.error("!")));
+                                }
+                                output_ledger.push(
+                                    InspectableKind::Proof,
+                                    bundle.bundle_id.clone(),
+                                    bundle.schema_version.clone(),
+                                    if rep.valid { "verified" } else { "violation" },
+                                    serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                                    current_hhmm(),
+                                );
+                                dock.commit_above(&mut stdout, &out)?;
+                            }
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Failed reading bundle: {e}", theme.error("✗")),
+                            )?,
+                        }
+                    }
                 }
-                if let Some(msg) = inbox {
-                    out.push_str(&format!(
-                        "  {} inbox: {}\n",
-                        theme.ok("✓"),
-                        truncate_to_width(&msg, 72)
-                    ));
+                "/doctor" => {
+                    let report = app.doctor_report().await;
+                    dock.commit_above(&mut stdout, &format_doctor_summary(&theme, &report))?;
                 }
-                dock.commit_above(&mut stdout, &out)?;
-            }
-            continue;
-        }
-        if line == "/goal" || line.starts_with("/goal ") {
-            let g = line.strip_prefix("/goal").unwrap_or("").trim();
-            if g.is_empty() {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Active goal: {:?}", theme.accent("·"), active_goal),
-                )?;
-            } else if g.eq_ignore_ascii_case("clear") {
-                active_goal = None;
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} Cleared active goal", theme.ok("✓")),
-                )?;
-            } else {
-                active_goal = Some(g.to_string());
-                dock.commit_above(&mut stdout, &format!("  {} Goal set: {g}", theme.ok("✓")))?;
-            }
-            continue;
-        }
-        if line == "/reload" {
-            let reloaded = load_config(&LoadOptions {
-                profile: Some(app.config.profile.name.clone()),
-                workspace: Some(app.workspace.clone()),
-                include_user_global: true,
-                ..Default::default()
-            });
-            app.set_active_provider(reloaded.config.provider.clone());
-            theme = ResolvedTheme::resolve_detected(&reloaded.config.tui.theme);
-            active_leader_key = reloaded.config.tui.leader_key.clone();
-            keybinds = KeybindRouter::with_defaults(&active_leader_key);
-            for (chord, act) in &reloaded.config.tui.keybinds {
-                keybinds.bind(chord, act);
-            }
-            pending_chord_prefix = None;
-            workspace_files = scan_workspace_files_for_completion(&app.workspace, 1200);
-            last_file_scan = Instant::now();
-            chrome = ChromeSnapshot::capture(&app, guard_ids.len());
-            dock.commit_above(
-                &mut stdout,
-                &format!(
-                    "  {} Reloaded config · provider={} / {} · theme={} · leader={}",
-                    theme.ok("✓"),
-                    reloaded.config.provider.name,
-                    reloaded.config.provider.model,
-                    theme.name,
-                    active_leader_key
-                ),
-            )?;
-            for diag in &reloaded.diagnostics {
-                dock.commit_above(
-                    &mut stdout,
-                    &format!("  {} {}", theme.warn("!"), diag.format_line()),
-                )?;
-            }
-            continue;
-        }
-        if line == "/daemon" {
-            if let Some(d) = &active_daemon {
-                let tok = d.state.issue_pairing_token(None).await;
-                let pair_url = format!("{}/#pair={tok}", d.http_url());
-                let link = osc8_hyperlink(&pair_url, &pair_url);
-                dock.commit_above(
-                    &mut stdout,
-                    &format!(
-                        "  {} Daemon running: {link}\n  {} WebSocket: {}\n  {} Pairing token: {}",
-                        theme.ok("●"),
-                        theme.muted("·"),
-                        d.ws_url(),
-                        theme.muted("·"),
-                        theme.bold(&tok)
-                    ),
-                )?;
-            } else {
-                match app.start_remote_daemon().await {
-                    Ok(d) => {
+                "/inspect" => {
+                    let summary = app.inspect_summary().await;
+                    if args.eq_ignore_ascii_case("--json") {
+                        dock.commit_above(&mut stdout, &serde_json::to_string_pretty(&summary)?)?;
+                    } else {
+                        let plugins: Vec<&str> = summary["loaded_plugins"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let guards: Vec<&str> = summary["monotonic_guards"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let schemes: Vec<&str> = summary["vfs_schemes"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let tool_n = summary["tools"].as_array().map(Vec::len).unwrap_or(0);
+                        let mut out =
+                            format!("\n  {}\n", theme.bold("Workspace Harness Inspection"));
+                        out.push_str(&format!(
+                            "  ├── Profile:   {} ({})\n",
+                            theme.accent(&app.config.profile.name),
+                            app.workspace.display()
+                        ));
+                        out.push_str(&format!(
+                            "  ├── Plugins:   {} ({tool_n} tools)\n",
+                            plugins.join(", ")
+                        ));
+                        out.push_str(&format!("  ├── VFS:       {}\n", schemes.join(", ")));
+                        out.push_str(&format!(
+                            "  └── Guards:    {}\n",
+                            if guards.is_empty() {
+                                "none".to_string()
+                            } else {
+                                guards.join(", ")
+                            }
+                        ));
+                        let byos = probe_all_byos_clis();
+                        let installed: Vec<String> = byos
+                            .iter()
+                            .filter(|b| b.installed)
+                            .map(|b| b.binary_name.clone())
+                            .collect();
+                        out.push_str(&format!(
+                            "  {} BYOS CLIs detected: {} (run `/inspect --json` for full JSON)\n",
+                            theme.dim("·"),
+                            if installed.is_empty() {
+                                "none".into()
+                            } else {
+                                installed.join(", ")
+                            }
+                        ));
+                        dock.commit_above(&mut stdout, &out)?;
+                    }
+                }
+                // Interactive `/sessions` picker -> hot-switches active session in place!
+                "/sessions" => {
+                    let cur_id = app
+                        .session
+                        .read()
+                        .map(|s| s.session_id().to_string())
+                        .unwrap_or_default();
+                    match SessionStore::list_sessions(app.sessions_dir()) {
+                        Ok(list) => {
+                            let mut items = vec![SelectItem {
+                                id: "__new__".into(),
+                                label: "+ Start new session".into(),
+                                badge: "New".into(),
+                                description: "Create a fresh JSONL session in this workspace"
+                                    .into(),
+                            }];
+                            for s in list {
+                                items.push(SelectItem {
+                                    id: s.session_id.clone(),
+                                    label: s.session_id.clone(),
+                                    badge: if s.session_id == cur_id {
+                                        "✓ active".into()
+                                    } else {
+                                        "JSONL".into()
+                                    },
+                                    description: s.title,
+                                });
+                            }
+                            let mut sel = SelectorState::new(
+                                "Workspace Sessions",
+                                "Select a session to switch live (O(1) header scan)",
+                                items,
+                                true,
+                            );
+                            sel.select_by_id(&cur_id);
+                            if let Some(picked) = run_inline_selector(
+                                &mut stdout,
+                                &mut dock,
+                                &mut theme,
+                                &mut sel,
+                                None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                            )? {
+                                let target = if picked.id == "__new__" {
+                                    None
+                                } else {
+                                    Some(picked.id.as_str())
+                                };
+                                match app.switch_session(target) {
+                                    Ok(new_id) => {
+                                        last_used_tokens = 0;
+                                        last_tokens_label.clear();
+                                        last_assistant_response.clear();
+                                        last_diff_text.clear();
+                                        output_ledger.clear();
+                                        user_turn_count = 0;
+                                        chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                                        dock.commit_above(
+                                            &mut stdout,
+                                            &format!(
+                                                "  {} Active session switched to {}",
+                                                theme.ok("✓"),
+                                                theme.accent(&new_id)
+                                            ),
+                                        )?;
+                                        replay_recent_session_history(&mut ReplayCtx {
+                                            app: &app,
+                                            stdout: &mut stdout,
+                                            dock: &mut dock,
+                                            theme: &theme,
+                                            detail_level,
+                                            width,
+                                            output_ledger: &mut output_ledger,
+                                            user_turn_count: &mut user_turn_count,
+                                            last_assistant_response: &mut last_assistant_response,
+                                            last_diff_text: &mut last_diff_text,
+                                        })?;
+                                    }
+                                    Err(e) => dock.commit_above(
+                                        &mut stdout,
+                                        &format!(
+                                            "  {} Session switch error: {e}",
+                                            theme.error("✗")
+                                        ),
+                                    )?,
+                                }
+                            }
+                        }
+                        Err(e) => dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} Sessions error: {e}", theme.error("✗")),
+                        )?,
+                    }
+                }
+                // Interactive `/tools` picker (or filtered list) -> prefills `/tool <name> ` into composer!
+                "/tools" => {
+                    let q = args;
+                    let items: Vec<SelectItem> = app
+                        .services
+                        .pipeline
+                        .list_specs()
+                        .into_iter()
+                        .map(|t| SelectItem {
+                            id: t.name.clone(),
+                            label: t.name,
+                            badge: t.owner_plugin,
+                            description: t.description,
+                        })
+                        .collect();
+                    let mut sel = SelectorState::new(
+                        format!("Registered Tools ({})", items.len()),
+                        "Type to filter · Enter prefills /tool <name> in composer",
+                        items,
+                        true,
+                    );
+                    if !q.is_empty() {
+                        sel.set_filter(q);
+                    }
+                    if let Some(picked) = run_inline_selector(
+                        &mut stdout,
+                        &mut dock,
+                        &mut theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )? {
+                        composer.set_text(format!("/tool {} ", picked.id));
+                    }
+                }
+                "/tool" => {
+                    let trimmed = args;
+                    if trimmed.is_empty() {
+                        let items: Vec<SelectItem> = app
+                            .services
+                            .pipeline
+                            .list_specs()
+                            .into_iter()
+                            .map(|t| SelectItem {
+                                id: t.name.clone(),
+                                label: t.name,
+                                badge: t.owner_plugin,
+                                description: t.description,
+                            })
+                            .collect();
+                        let mut sel = SelectorState::new(
+                            "Invoke Tool",
+                            "Pick a tool to prefill `/tool <name> ` in the composer",
+                            items,
+                            true,
+                        );
+                        if let Some(picked) = run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut sel,
+                            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                        )? {
+                            composer.set_text(format!("/tool {} ", picked.id));
+                        }
+                        continue;
+                    }
+                    let (name, args_raw) = match trimmed.split_once(char::is_whitespace) {
+                        Some((n, a)) => (n.trim(), a.trim()),
+                        None => (trimmed, "{}"),
+                    };
+                    let parsed_args: Value = match serde_json::from_str(if args_raw.is_empty() {
+                        "{}"
+                    } else {
+                        args_raw
+                    }) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Invalid JSON args: {e}", theme.error("✗")),
+                            )?;
+                            continue;
+                        }
+                    };
+                    let out = app.call_tool(name, parsed_args).await;
+                    let (w, _) = terminal_size_clamped();
+                    let formatted_out =
+                        format_tool_output_for_display(name, &out.output, out.error.as_deref());
+                    let diff_opt = out
+                        .output
+                        .get("diff")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    if let Some(ref d) = diff_opt {
+                        last_diff_text = d.clone();
+                    }
+                    let total_lines = formatted_out.lines().count();
+                    let ledger_body = match &diff_opt {
+                        Some(d) if !d.trim().is_empty() && !formatted_out.contains(d.as_str()) => {
+                            format!("{d}\n\n── tool output ──\n{formatted_out}")
+                        }
+                        _ => formatted_out.clone(),
+                    };
+                    output_ledger.push(
+                        InspectableKind::Tool,
+                        name.to_string(),
+                        if args_raw == "{}" { "" } else { args_raw },
+                        format!(
+                            "{} · {}ms · {total_lines} lines",
+                            if out.ok { "ok" } else { "failed" },
+                            out.elapsed_ms
+                        ),
+                        ledger_body,
+                        current_hhmm(),
+                    );
+                    let mut card = render_tool_card_compressed(
+                        &theme,
+                        &ToolCardData {
+                            name,
+                            ok: out.ok,
+                            elapsed_ms: out.elapsed_ms,
+                            args_preview: (args_raw != "{}").then_some(args_raw),
+                            output_text: Some(&formatted_out),
+                            total_lines,
+                            diff: diff_opt.as_deref(),
+                            detail: detail_level,
+                        },
+                        w,
+                    );
+                    if let Some(guard) = out.blocked_by.as_deref() {
+                        card.push_str(&format!(
+                            "  {} Guard blocked: {}\n",
+                            theme.warn("⊘"),
+                            theme.warn(guard)
+                        ));
+                    }
+                    dock.commit_above(&mut stdout, &card)?;
+                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                }
+                "/vfs" => {
+                    let uri = args;
+                    if uri.is_empty() {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Usage: /vfs <uri> (schemes: {})",
+                                theme.muted("·"),
+                                vfs_schemes.join(", ")
+                            ),
+                        )?;
+                        continue;
+                    }
+                    match app.services.vfs.read(uri).await {
+                        Ok(content) => dock.commit_above(&mut stdout, &content)?,
+                        Err(e) => dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} VFS error: {e}", theme.error("✗")),
+                        )?,
+                    }
+                }
+                "/branch" => {
+                    let entry_arg = args;
+                    let target_entry = if !entry_arg.is_empty() {
+                        Some(entry_arg.to_string())
+                    } else {
+                        let entries: Vec<SelectItem> = app
+                            .session
+                            .read()
+                            .map(|s| {
+                                s.entries()
+                                    .iter()
+                                    .rev()
+                                    .take(30)
+                                    .map(|e| SelectItem {
+                                        id: e.id.clone(),
+                                        label: e.id.clone(),
+                                        badge: e.role.clone(),
+                                        description: truncate_to_width(
+                                            e.content.lines().next().unwrap_or(""),
+                                            60,
+                                        ),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if entries.is_empty() {
+                            dock.commit_above(
+                                &mut stdout,
+                                &format!(
+                                    "  {} No session entries yet to branch from.",
+                                    theme.muted("·")
+                                ),
+                            )?;
+                            None
+                        } else {
+                            let mut sel = SelectorState::new(
+                                "Branch Session Head",
+                                "Pick an earlier entry to rewind/branch non-destructively",
+                                entries,
+                                true,
+                            );
+                            run_inline_selector(
+                                &mut stdout,
+                                &mut dock,
+                                &mut theme,
+                                &mut sel,
+                                None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                            )?
+                            .map(|s| s.id)
+                        }
+                    };
+                    if let Some(entry_id) = target_entry {
+                        let branch_res = match app.session.write() {
+                            Ok(mut s) => s.branch_from(&entry_id).map_err(|e| format!("{e}")),
+                            Err(_) => Err("Session lock poisoned".to_string()),
+                        };
+                        match branch_res {
+                            Ok(()) => {
+                                app.bump_auto_refine_branch();
+                                chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Branched active session head to '{entry_id}'",
+                                        theme.ok("✓")
+                                    ),
+                                )?;
+                            }
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Branch error: {e}", theme.error("✗")),
+                            )?,
+                        }
+                    }
+                }
+                "/tier" => {
+                    let arg = args.to_ascii_lowercase();
+                    if matches!(
+                        arg.as_str(),
+                        "auto" | "frontier" | "freehand" | "guided" | "structured"
+                    ) {
+                        app.set_harness_tier(&arg);
+                        let (_, norm_tier) = app.current_harness_tier();
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Harness tier set to '{}' (effective next turn; monotonic guards & sandboxes always active)",
+                                theme.ok("✓"),
+                                theme.accent(&norm_tier)
+                            ),
+                        )?;
+                    } else {
+                        let (mode, tier_cfg) = app.current_harness_tier();
+                        let eff = arah_config::resolve_harness_tier(
+                            &mode,
+                            &tier_cfg,
+                            &app.current_provider().name,
+                            &app.current_provider().model,
+                        );
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Active harness tier: {} (configured: {} · mode: {} · usage: /tier auto|frontier|guided)",
+                                theme.accent("◆"),
+                                theme.bold(eff),
+                                tier_cfg,
+                                mode
+                            ),
+                        )?;
+                    }
+                }
+                "/compact" => {
+                    let (before_tok, after_tok, masked, uid_cnt, saved) =
+                        persist_safe_compaction_checkpoint(&app);
+                    if !saved {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} Nothing to compact yet (empty session).",
+                                theme.muted("·")
+                            ),
+                        )?;
+                        continue;
+                    }
+                    last_used_tokens = after_tok;
+                    dock.commit_above(
+                        &mut stdout,
+                        &format!(
+                            "  {} Compacted context: {} -> {} est tokens ({} observations masked · {} Tape UIDs preserved · checkpoint saved)",
+                            theme.ok("✓"),
+                            before_tok,
+                            after_tok,
+                            masked,
+                            uid_cnt
+                        ),
+                    )?;
+                }
+                "/auto-refine" => {
+                    handle_auto_refine_tui(&app, &mut stdout, &mut dock, &theme, args)?;
+                }
+                "/refine" => {
+                    handle_refine_tui(
+                        &app,
+                        &mut stdout,
+                        &mut dock,
+                        &theme,
+                        &mut output_ledger,
+                        args,
+                    )?;
+                }
+                "/rollback" => {
+                    handle_rollback_tui(
+                        &app,
+                        &mut stdout,
+                        &mut dock,
+                        &theme,
+                        &mut output_ledger,
+                        args,
+                    )?;
+                }
+                "/subagents" => {
+                    let list = app.services.subagents.list().await;
+                    let inbox = app.services.subagents.drain_coalesced_inbox().await;
+                    if list.is_empty() && inbox.is_none() {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!(
+                                "  {} No active subagents or pending inbox messages.",
+                                theme.muted("·")
+                            ),
+                        )?;
+                    } else {
+                        let mut out =
+                            format!("\n  {}\n", theme.bold("Subagents & Coalesced Inbox"));
+                        for sa in &list {
+                            out.push_str(&format!(
+                                "  · {} [{:?}] {}\n",
+                                theme.accent(&sa.subagent_id),
+                                sa.state,
+                                theme.muted(&sa.role)
+                            ));
+                        }
+                        if let Some(msg) = inbox {
+                            out.push_str(&format!(
+                                "  {} inbox: {}\n",
+                                theme.ok("✓"),
+                                truncate_to_width(&msg, 72)
+                            ));
+                        }
+                        dock.commit_above(&mut stdout, &out)?;
+                    }
+                }
+                "/goal" => {
+                    let g = args;
+                    if g.is_empty() {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} Active goal: {:?}", theme.accent("·"), active_goal),
+                        )?;
+                    } else if g.eq_ignore_ascii_case("clear") {
+                        active_goal = None;
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} Cleared active goal", theme.ok("✓")),
+                        )?;
+                    } else {
+                        active_goal = Some(g.to_string());
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} Goal set: {g}", theme.ok("✓")),
+                        )?;
+                    }
+                }
+                "/reload" => {
+                    let reloaded = load_config(&LoadOptions {
+                        profile: Some(app.config.profile.name.clone()),
+                        workspace: Some(app.workspace.clone()),
+                        include_user_global: true,
+                        ..Default::default()
+                    });
+                    app.set_active_provider(reloaded.config.provider.clone());
+                    theme = ResolvedTheme::resolve_detected(&reloaded.config.tui.theme);
+                    active_leader_key = reloaded.config.tui.leader_key.clone();
+                    keybinds = KeybindRouter::with_defaults(&active_leader_key);
+                    for (chord, act) in &reloaded.config.tui.keybinds {
+                        keybinds.bind(chord, act);
+                    }
+                    pending_chord_prefix = None;
+                    workspace_files = scan_workspace_files_for_completion(&app.workspace, 1200);
+                    last_file_scan = Instant::now();
+                    chrome = ChromeSnapshot::capture(&app, guard_ids.len());
+                    dock.commit_above(
+                        &mut stdout,
+                        &format!(
+                            "  {} Reloaded config · provider={} / {} · theme={} · leader={}",
+                            theme.ok("✓"),
+                            reloaded.config.provider.name,
+                            reloaded.config.provider.model,
+                            theme.name,
+                            active_leader_key
+                        ),
+                    )?;
+                    for diag in &reloaded.diagnostics {
+                        dock.commit_above(
+                            &mut stdout,
+                            &format!("  {} {}", theme.warn("!"), diag.format_line()),
+                        )?;
+                    }
+                }
+                "/daemon" => {
+                    if let Some(d) = &active_daemon {
                         let tok = d.state.issue_pairing_token(None).await;
                         let pair_url = format!("{}/#pair={tok}", d.http_url());
                         let link = osc8_hyperlink(&pair_url, &pair_url);
                         dock.commit_above(
                             &mut stdout,
                             &format!(
-                                "  {} Started E2EE v2 daemon\n  {} Web/Mobile Console: {link}\n  {} WebSocket         : {}\n  {} Pairing token     : {}",
+                                "  {} Daemon running: {link}\n  {} WebSocket: {}\n  {} Pairing token: {}",
                                 theme.ok("●"),
-                                theme.muted("·"),
                                 theme.muted("·"),
                                 d.ws_url(),
                                 theme.muted("·"),
                                 theme.bold(&tok)
                             ),
                         )?;
-                        active_daemon = Some(d);
+                    } else {
+                        match app.start_remote_daemon().await {
+                            Ok(d) => {
+                                let tok = d.state.issue_pairing_token(None).await;
+                                let pair_url = format!("{}/#pair={tok}", d.http_url());
+                                let link = osc8_hyperlink(&pair_url, &pair_url);
+                                dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Started E2EE v2 daemon\n  {} Web/Mobile Console: {link}\n  {} WebSocket         : {}\n  {} Pairing token     : {}",
+                                        theme.ok("●"),
+                                        theme.muted("·"),
+                                        theme.muted("·"),
+                                        d.ws_url(),
+                                        theme.muted("·"),
+                                        theme.bold(&tok)
+                                    ),
+                                )?;
+                                active_daemon = Some(d);
+                            }
+                            Err(e) => dock.commit_above(
+                                &mut stdout,
+                                &format!("  {} Failed starting daemon: {e}", theme.error("✗")),
+                            )?,
+                        }
                     }
-                    Err(e) => dock.commit_above(
-                        &mut stdout,
-                        &format!("  {} Failed starting daemon: {e}", theme.error("✗")),
-                    )?,
+                }
+                other => {
+                    let cmd_tok = other.trim_start_matches('/');
+                    let msg = if let Some(sug) =
+                        find_slash_command_suggestion(cmd_tok, &slash_commands)
+                    {
+                        format!(
+                            "  {} Unknown command '{line}'. Did you mean '/{sug}'?",
+                            theme.warn("!")
+                        )
+                    } else {
+                        format!(
+                            "  {} Unknown command '{line}'. Type / to browse available commands.",
+                            theme.warn("!")
+                        )
+                    };
+                    dock.commit_above(&mut stdout, &msg)?;
                 }
             }
             continue;
         }
-        if line.starts_with('/') {
-            let cmd_tok = line
-                .trim_start_matches('/')
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            let msg = if let Some(sug) = find_slash_command_suggestion(cmd_tok, &slash_commands) {
-                format!(
-                    "  {} Unknown command '{line}'. Did you mean '/{sug}'?",
-                    theme.warn("!")
-                )
-            } else {
-                format!(
-                    "  {} Unknown command '{line}'. Type / to browse available commands.",
-                    theme.warn("!")
-                )
-            };
-            dock.commit_above(&mut stdout, &msg)?;
+        if line == "/" {
+            toast = Some((
+                "Type a command after / (or /help)".into(),
+                Instant::now() + Duration::from_secs(2),
+            ));
             continue;
         }
 
@@ -4903,16 +5141,21 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         });
 
         let started = Instant::now();
-        let mut spin_i = 0usize;
         let mut stream_state = StreamTurnState::default();
+        let mut pending_commit = String::new();
         let mut cancel_requested = false;
         let mut cancelled = false;
+        let mut abort_for_cmd = false;
+        let mut force_aborted = false;
+        let (mut w, mut term_rows) = terminal_size_clamped();
 
         let turn_res = 'stream_loop: loop {
             if term_stop.load(Ordering::SeqCst) {
+                pending_post_turn_cmd = None;
                 let _ = abort_tx.send(true);
                 handle.abort();
                 cancelled = true;
+                force_aborted = true;
                 break handle.await;
             }
             if let Some((_, exp)) = &toast
@@ -4920,28 +5163,26 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             {
                 toast = None;
             }
-            let (w, term_rows) = terminal_size_clamped();
             while let Ok(ev) = ev_rx.try_recv() {
                 process_stream_event(
                     ev,
                     &mut stream_state,
                     &mut StreamRenderCtx {
-                        stdout: &mut stdout,
-                        dock: &mut dock,
+                        pending_commit: &mut pending_commit,
                         theme: &theme,
                         detail_level,
                         width: w,
                         output_ledger: &mut output_ledger,
                         last_diff_text: &mut last_diff_text,
                     },
-                )?;
+                );
             }
             if handle.is_finished() {
                 break handle.await;
             }
 
-            let sp = BRAILLE_SPINNER[spin_i % BRAILLE_SPINNER.len()];
-            spin_i += 1;
+            let spin_idx = (started.elapsed().as_millis() / 100) as usize;
+            let sp = BRAILLE_SPINNER[spin_idx % BRAILLE_SPINNER.len()];
             let secs = started.elapsed().as_secs_f32();
             let steer_n = live_steer.lock().map(|q| q.len()).unwrap_or(0);
             let follow_n = live_follow.lock().map(|q| q.len()).unwrap_or(0);
@@ -4958,7 +5199,13 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 ""
             };
             let status_detail = if cancel_requested {
-                format!("Cancelling cleanly… · {secs:.1}s (Ctrl+C again to force stop)")
+                if abort_for_cmd {
+                    format!(
+                        "Stopping turn for queued command… · {secs:.1}s (repeat /quit or Ctrl+C to force stop)"
+                    )
+                } else {
+                    format!("Cancelling cleanly… · {secs:.1}s (Ctrl+C again to force stop)")
+                }
             } else if let Some((tname, targs)) = &stream_state.active_tool {
                 if targs.is_empty() {
                     format!("Running {tname} · {secs:.1}s{queue_tag}{refine_tag}")
@@ -4994,6 +5241,16 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 },
                 text: status_detail,
             }];
+            if let Some(prefix) = &pending_chord_prefix {
+                stream_banners.push(DockBanner {
+                    group: BannerGroup::Environment,
+                    tone: SemanticTone::Accent,
+                    badge: "CHORD".into(),
+                    text: format!(
+                        "{prefix}> … (i inspector · t tape · c compact · Shift+R reload · q quit · Esc cancel)"
+                    ),
+                });
+            }
             if !stream_state.live_line_buf.trim().is_empty() {
                 stream_banners.push(DockBanner {
                     group: BannerGroup::Environment,
@@ -5011,7 +5268,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 });
             }
 
-            let text_w = w.saturating_sub(4).max(1);
+            let mut text_w = w.saturating_sub(4).max(1);
             let wrapped = composer.wrapped_lines(text_w);
             let (cv_row, cv_col) = composer.cursor_visual_position(text_w);
             let max_dock_rows = term_rows.saturating_sub(1).max(4);
@@ -5022,7 +5279,10 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 wrapped.len().max(1).min(max_comp_rows)
             };
             let fixed_rows = 3 + vis_comp + stream_banners.len().min(3);
-            let popup_cap = term_rows.saturating_sub(fixed_rows + 2).clamp(3, 6);
+            let popup_cap = max_dock_rows
+                .saturating_sub(fixed_rows)
+                .saturating_sub(1)
+                .clamp(1, 6);
             popup.set_max_visible(popup_cap);
             let popup_lines = popup.render_lines_fused(w, &theme, true);
             let ghost = if !popup.is_open() && composer.cursor_char() == composer.char_len() {
@@ -5065,9 +5325,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     3,
                 ));
             }
+            let stream_newline_key = if kitty_on { "Shift+Enter" } else { "Ctrl+J" };
             let s_footer_right = vec![
                 FooterSegment::new(
-                    "Enter steer · Alt+Enter queue · Shift+Enter newline · Esc cancel",
+                    format!(
+                        "Enter steer · Alt+Enter queue · {stream_newline_key} newline · Esc cancel"
+                    ),
                     SemanticTone::Dim,
                     2,
                 ),
@@ -5094,7 +5357,12 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 &s_footer_left,
                 &s_footer_right,
             );
-            dock.paint(&mut stdout, &s_frame)?;
+            if !pending_commit.is_empty() {
+                dock.commit_above_and_paint(&mut stdout, &pending_commit, &s_frame)?;
+                pending_commit.clear();
+            } else {
+                dock.paint(&mut stdout, &s_frame)?;
+            }
 
             if !event::poll(Duration::from_millis(30))? {
                 continue;
@@ -5123,6 +5391,104 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     Event::Key(k)
                         if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                     {
+                        // Ghostty chord KeybindRouter check during streaming
+                        if let Some(tok) = key_event_to_chord_token(k.code, k.modifiers)
+                            && (pending_chord_prefix.is_some()
+                                || tok == active_leader_key.trim().to_ascii_lowercase()
+                                || keybinds.has_binding_starting_with(&tok))
+                        {
+                            if k.code == KeyCode::Esc {
+                                let _ = keybinds.feed("__cancel__", |_| false);
+                                pending_chord_prefix = None;
+                                continue;
+                            }
+                            match keybinds.feed(&tok, |_| true) {
+                                KeyDispatch::PendingChord { prefix } => {
+                                    pending_chord_prefix = Some(prefix);
+                                    continue;
+                                }
+                                KeyDispatch::Triggered {
+                                    actions,
+                                    consume_input,
+                                } => {
+                                    pending_chord_prefix = None;
+                                    let mut triggered_abort = false;
+                                    for act in actions {
+                                        let chord_cmd: Option<&str> = match act.as_str() {
+                                            "quit" => Some("/quit"),
+                                            "toggle_inspector" => Some("/verify"),
+                                            "show_tape_graph" => Some("/vfs tape://list"),
+                                            "show_remote_status" => Some("/doctor"),
+                                            "compact_context" => Some("/compact"),
+                                            "reload_config" => Some("/reload"),
+                                            "save_state" => {
+                                                toast = Some((
+                                                    "Session & SQLite WAL state synced.".into(),
+                                                    Instant::now() + Duration::from_secs(2),
+                                                ));
+                                                None
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(cmd_str) = chord_cmd {
+                                            let mut sctx = StreamingSlashCtx {
+                                                app: &app,
+                                                stdout: &mut stdout,
+                                                dock: &mut dock,
+                                                theme: &mut theme,
+                                                chrome: &mut chrome,
+                                                active_goal: &mut active_goal,
+                                                output_ledger: &mut output_ledger,
+                                                last_assistant_response: &last_assistant_response,
+                                                last_diff_text: &mut last_diff_text,
+                                                slash_commands: &slash_commands,
+                                                tool_specs_len: tool_specs.len(),
+                                                guard_ids: &guard_ids,
+                                                vfs_schemes: &vfs_schemes,
+                                                active_leader_key: &active_leader_key,
+                                                keybinds: &keybinds,
+                                                newline_hint,
+                                                width: w,
+                                            };
+                                            if matches!(
+                                                route_streaming_slash_cmd(
+                                                    cmd_str,
+                                                    None,
+                                                    &mut popup,
+                                                    &mut pending_post_turn_cmd,
+                                                    &mut toast,
+                                                    &mut sctx,
+                                                )
+                                                .await?,
+                                                StreamingSlashOutcome::AbortTurn
+                                            ) {
+                                                abort_for_cmd = true;
+                                                cancelled = true;
+                                                if cancel_requested {
+                                                    handle.abort();
+                                                    force_aborted = true;
+                                                    break 'stream_loop handle.await;
+                                                }
+                                                let _ = abort_tx.send(true);
+                                                cancel_requested = true;
+                                                triggered_abort = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if triggered_abort {
+                                        break;
+                                    }
+                                    if consume_input {
+                                        continue;
+                                    }
+                                }
+                                KeyDispatch::Ignored => {
+                                    pending_chord_prefix = None;
+                                }
+                            }
+                        }
+
                         match (k.code, k.modifiers) {
                             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
                                 if output_ledger.is_empty() {
@@ -5148,31 +5514,72 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                         Some(&mut ev_rx),
                                         &mut deferred_events,
                                     )?;
-                                    let (fw, _) = terminal_size_clamped();
+                                    (w, term_rows) = terminal_size_clamped();
                                     for dev in deferred_events {
                                         process_stream_event(
                                             dev,
                                             &mut stream_state,
                                             &mut StreamRenderCtx {
-                                                stdout: &mut stdout,
-                                                dock: &mut dock,
+                                                pending_commit: &mut pending_commit,
                                                 theme: &theme,
                                                 detail_level,
-                                                width: fw,
+                                                width: w,
                                                 output_ledger: &mut output_ledger,
                                                 last_diff_text: &mut last_diff_text,
                                             },
-                                        )?;
+                                        );
                                     }
+                                    break;
                                 }
                             }
-                            (KeyCode::Char('o'), KeyModifiers::ALT) => {
+                            (KeyCode::Char('o'), KeyModifiers::ALT)
+                            | (KeyCode::Char('ø'), KeyModifiers::NONE)
+                            | (KeyCode::Char('ø'), KeyModifiers::ALT) => {
                                 detail_level = detail_level.next();
                                 toast = Some((
                                     format!(
                                         "Detail view: {} (Alt+O to cycle)",
                                         detail_level.label()
                                     ),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                            (KeyCode::Char('m'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('m'), KeyModifiers::ALT) => {
+                                let mut sctx = StreamingSlashCtx {
+                                    app: &app,
+                                    stdout: &mut stdout,
+                                    dock: &mut dock,
+                                    theme: &mut theme,
+                                    chrome: &mut chrome,
+                                    active_goal: &mut active_goal,
+                                    output_ledger: &mut output_ledger,
+                                    last_assistant_response: &last_assistant_response,
+                                    last_diff_text: &mut last_diff_text,
+                                    slash_commands: &slash_commands,
+                                    tool_specs_len: tool_specs.len(),
+                                    guard_ids: &guard_ids,
+                                    vfs_schemes: &vfs_schemes,
+                                    active_leader_key: &active_leader_key,
+                                    keybinds: &keybinds,
+                                    newline_hint,
+                                    width: w,
+                                };
+                                let _ = route_streaming_slash_cmd(
+                                    "/model",
+                                    None,
+                                    &mut popup,
+                                    &mut pending_post_turn_cmd,
+                                    &mut toast,
+                                    &mut sctx,
+                                )
+                                .await?;
+                            }
+                            (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                                dock.clear(&mut stdout)?;
+                                toast = Some((
+                                    "Dock refreshed · finish or cancel the active turn to clear viewport"
+                                        .into(),
                                     Instant::now() + Duration::from_secs(2),
                                 ));
                             }
@@ -5194,7 +5601,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                             }
                             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                                 if let Some(stashed) = composer.toggle_stash() {
-                                    popup.close();
+                                    if stashed {
+                                        popup.close();
+                                    } else {
+                                        popup.update(
+                                            composer.text(),
+                                            composer.cursor_char(),
+                                            &slash_commands,
+                                            &tool_tuples,
+                                            &vfs_schemes,
+                                            &workspace_files,
+                                        );
+                                    }
                                     toast = Some((
                                         if stashed {
                                             format!(
@@ -5239,17 +5657,42 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                     popup.dismiss(composer.text());
                                 } else if !composer.is_empty() {
                                     composer.clear();
-                                } else if !cancel_requested {
-                                    let _ = abort_tx.send(true);
-                                    cancel_requested = true;
-                                    cancelled = true;
                                 } else {
-                                    handle.abort();
-                                    cancelled = true;
-                                    break 'stream_loop handle.await;
+                                    if !abort_for_cmd
+                                        && let Some(discarded) = pending_post_turn_cmd.take()
+                                    {
+                                        dock.commit_above(
+                                            &mut stdout,
+                                            &format!(
+                                                "  {} Discarded queued command '{discarded}'.",
+                                                theme.muted("·")
+                                            ),
+                                        )?;
+                                    }
+                                    if !cancel_requested {
+                                        let _ = abort_tx.send(true);
+                                        cancel_requested = true;
+                                        cancelled = true;
+                                    } else {
+                                        handle.abort();
+                                        cancelled = true;
+                                        force_aborted = true;
+                                        break 'stream_loop handle.await;
+                                    }
                                 }
                             }
                             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                if !abort_for_cmd
+                                    && let Some(discarded) = pending_post_turn_cmd.take()
+                                {
+                                    dock.commit_above(
+                                        &mut stdout,
+                                        &format!(
+                                            "  {} Discarded queued command '{discarded}'.",
+                                            theme.muted("·")
+                                        ),
+                                    )?;
+                                }
                                 if !cancel_requested {
                                     let _ = abort_tx.send(true);
                                     cancel_requested = true;
@@ -5257,6 +5700,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 } else {
                                     handle.abort();
                                     cancelled = true;
+                                    force_aborted = true;
                                     break 'stream_loop handle.await;
                                 }
                             }
@@ -5318,10 +5762,46 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 popup.close();
                                 composer.insert_newline();
                             }
-                            // Alt+Enter queues a follow-up (or routes slash commands cleanly)
+                            // Alt+Enter accepts popup completion first, or queues a follow-up / routes slash commands
                             (KeyCode::Enter, m) if m.contains(KeyModifiers::ALT) => {
-                                let draft_trimmed = composer.text().trim().to_string();
-                                if !draft_trimmed.is_empty() {
+                                let mut submit_now = false;
+                                if popup.is_open()
+                                    && let Some(cand) = popup.selected_item().cloned()
+                                {
+                                    if popup.exact_query_matches_selected() {
+                                        popup.close();
+                                        submit_now = true;
+                                    } else {
+                                        let is_slash_trigger = matches!(
+                                            popup.trigger,
+                                            Some(CompletionTrigger::SlashCommand { .. })
+                                                | Some(CompletionTrigger::SlashArg { .. })
+                                        );
+                                        apply_completion(
+                                            &mut composer,
+                                            &popup.trigger,
+                                            &cand.insert_text,
+                                        );
+                                        if is_slash_trigger && cand.execute_immediately {
+                                            popup.close();
+                                            submit_now = true;
+                                        } else {
+                                            popup.update(
+                                                composer.text(),
+                                                composer.cursor_char(),
+                                                &slash_commands,
+                                                &tool_tuples,
+                                                &vfs_schemes,
+                                                &workspace_files,
+                                            );
+                                        }
+                                    }
+                                } else if !composer.text().trim().is_empty() {
+                                    submit_now = true;
+                                }
+
+                                if submit_now {
+                                    let draft_trimmed = composer.text().trim().to_string();
                                     if is_slash_command_input(&draft_trimmed) {
                                         let mut sctx = StreamingSlashCtx {
                                             app: &app,
@@ -5345,7 +5825,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                         if matches!(
                                             route_streaming_slash_cmd(
                                                 &draft_trimmed,
-                                                &mut composer,
+                                                Some(&mut composer),
                                                 &mut popup,
                                                 &mut pending_post_turn_cmd,
                                                 &mut toast,
@@ -5354,16 +5834,23 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                             .await?,
                                             StreamingSlashOutcome::AbortTurn
                                         ) {
+                                            abort_for_cmd = true;
+                                            cancelled = true;
+                                            if cancel_requested {
+                                                handle.abort();
+                                                force_aborted = true;
+                                                break 'stream_loop handle.await;
+                                            }
                                             let _ = abort_tx.send(true);
                                             cancel_requested = true;
-                                            cancelled = true;
+                                            break;
                                         }
                                     } else if draft_trimmed == "/" {
                                         toast = Some((
                                             "Type a command after / (or /help)".into(),
                                             Instant::now() + Duration::from_secs(2),
                                         ));
-                                    } else {
+                                    } else if !draft_trimmed.is_empty() {
                                         popup.close();
                                         let raw = composer.submit();
                                         let msg = raw.trim();
@@ -5467,7 +5954,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                         if matches!(
                                             route_streaming_slash_cmd(
                                                 &draft_trimmed,
-                                                &mut composer,
+                                                Some(&mut composer),
                                                 &mut popup,
                                                 &mut pending_post_turn_cmd,
                                                 &mut toast,
@@ -5476,9 +5963,16 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                             .await?,
                                             StreamingSlashOutcome::AbortTurn
                                         ) {
+                                            abort_for_cmd = true;
+                                            cancelled = true;
+                                            if cancel_requested {
+                                                handle.abort();
+                                                force_aborted = true;
+                                                break 'stream_loop handle.await;
+                                            }
                                             let _ = abort_tx.send(true);
                                             cancel_requested = true;
-                                            cancelled = true;
+                                            break;
                                         }
                                     } else if draft_trimmed == "/" {
                                         toast = Some((
@@ -5690,11 +6184,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                             &workspace_files,
                         );
                     }
-                    Event::Resize(nw, _) => dock.handle_resize(nw as usize),
+                    Event::Resize(nw, nh) => {
+                        dock.handle_resize(nw as usize);
+                        w = (nw as usize).max(20);
+                        term_rows = (nh as usize).max(6);
+                        text_w = w.saturating_sub(4).max(1);
+                    }
                     _ => {}
                 }
             }
         };
+
+        pending_chord_prefix = None;
 
         // Final drain of any trailing StreamEvents (e.g. post-turn AutoRefine cards)
         let (w, _) = terminal_size_clamped();
@@ -5703,15 +6204,18 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 ev,
                 &mut stream_state,
                 &mut StreamRenderCtx {
-                    stdout: &mut stdout,
-                    dock: &mut dock,
+                    pending_commit: &mut pending_commit,
                     theme: &theme,
                     detail_level,
                     width: w,
                     output_ledger: &mut output_ledger,
                     last_diff_text: &mut last_diff_text,
                 },
-            )?;
+            );
+        }
+        if !pending_commit.is_empty() {
+            dock.commit_above(&mut stdout, &pending_commit)?;
+            pending_commit.clear();
         }
 
         // Keep any in-progress draft popup seamlessly alive when returning to idle mode!
@@ -5773,10 +6277,28 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                 osc7501_program_status("idle", None, None, "arah-agent", None)
             );
             let _ = stdout.flush();
-            dock.commit_above(
-                &mut stdout,
-                &format!("  {} Generation cancelled cleanly.", theme.warn("!")),
-            )?;
+            if !abort_for_cmd {
+                if let Some(discarded) = pending_post_turn_cmd.take() {
+                    dock.commit_above(
+                        &mut stdout,
+                        &format!(
+                            "  {} Discarded queued command '{discarded}'.",
+                            theme.muted("·")
+                        ),
+                    )?;
+                }
+                let cancel_msg = if force_aborted {
+                    "Generation force-stopped."
+                } else {
+                    "Generation cancelled cleanly."
+                };
+                dock.commit_above(&mut stdout, &format!("  {} {cancel_msg}", theme.warn("!")))?;
+            } else if force_aborted {
+                dock.commit_above(
+                    &mut stdout,
+                    &format!("  {} Force-stopped turn to exit.", theme.warn("!")),
+                )?;
+            }
             chrome = ChromeSnapshot::capture(&app, guard_ids.len());
             continue;
         }
@@ -5805,15 +6327,19 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         last_diff_text = d.clone();
                     }
                     if stream_state.committed_tool_cards == 0 {
-                        let pretty_out =
-                            serde_json::to_string_pretty(&tr.output).unwrap_or_default();
-                        let output_body = tr.error.as_deref().unwrap_or(&pretty_out);
+                        let output_body = format_tool_output_for_display(
+                            &tr.name,
+                            &tr.output,
+                            tr.error.as_deref(),
+                        );
                         let line_count = output_body.lines().count();
                         let ledger_body = match &diff_opt {
-                            Some(d) if !d.trim().is_empty() => {
+                            Some(d)
+                                if !d.trim().is_empty() && !output_body.contains(d.as_str()) =>
+                            {
                                 format!("{d}\n\n── tool output ──\n{output_body}")
                             }
-                            _ => output_body.to_string(),
+                            _ => output_body.clone(),
                         };
                         output_ledger.push(
                             InspectableKind::Tool,
@@ -5834,7 +6360,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                                 ok: tr.ok,
                                 elapsed_ms: tr.elapsed_ms,
                                 args_preview: None,
-                                output_text: Some(output_body),
+                                output_text: Some(&output_body),
                                 total_lines: line_count,
                                 diff: diff_opt.as_deref(),
                                 detail: detail_level,
@@ -6260,536 +6786,515 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             continue;
         }
 
-        if line == "/quit" || line == "/exit" {
-            break;
-        }
-        if line == "/help" {
-            print_help(writer)?;
-            continue;
-        }
-        if line == "/login status" {
-            let cur = app.current_provider();
-            let statuses = provider_auth_status_list(&cur.name);
-            writeln!(writer, "{}", serde_json::to_string_pretty(&statuses)?)?;
-            continue;
-        }
-        if line == "/login" {
-            match run_login_wizard(reader, writer) {
-                Ok(new_cfg) => {
+        if let Some((cmd, args)) = split_slash_command(line) {
+            match cmd.as_str() {
+                "/quit" | "/exit" => break,
+                "/help" => print_help(writer)?,
+                "/login" => {
+                    if args.eq_ignore_ascii_case("status") {
+                        let cur = app.current_provider();
+                        let statuses = provider_auth_status_list(&cur.name);
+                        writeln!(writer, "{}", serde_json::to_string_pretty(&statuses)?)?;
+                    } else {
+                        match run_login_wizard(reader, writer) {
+                            Ok(new_cfg) => {
+                                writeln!(
+                                    writer,
+                                    "Active provider switched to {} / {}.",
+                                    new_cfg.name, new_cfg.model
+                                )?;
+                                app.set_active_provider(new_cfg);
+                            }
+                            Err(e) => writeln!(writer, "Login error: {e}")?,
+                        }
+                    }
+                }
+                "/new" => match app.switch_session(None) {
+                    Ok(new_id) => writeln!(writer, "Started fresh session: {new_id}")?,
+                    Err(e) => writeln!(writer, "Session error: {e}")?,
+                },
+                "/effort" => {
+                    let arg = args.to_ascii_lowercase();
+                    let mut cur = app.current_provider();
+                    if arg.is_empty() {
+                        let eff = if cur.reasoning_effort.is_empty() {
+                            "off"
+                        } else {
+                            cur.reasoning_effort.as_str()
+                        };
+                        writeln!(writer, "Active reasoning effort: {eff}")?;
+                    } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
+                        cur.reasoning_effort = if arg == "off" {
+                            String::new()
+                        } else {
+                            arg.clone()
+                        };
+                        app.set_active_provider(cur.clone());
+                        let _ = persist_provider_config(&cur);
+                        writeln!(writer, "Reasoning effort set to {arg}")?;
+                    } else {
+                        writeln!(writer, "Usage: /effort <off|low|medium|high|max>")?;
+                    }
+                }
+                "/model" => {
+                    let mut cur = app.current_provider();
+                    if args.is_empty() {
+                        writeln!(writer, "Active model: {} / {}", cur.name, cur.model)?;
+                    } else {
+                        cur.model = args.to_string();
+                        app.set_active_provider(cur.clone());
+                        let _ = persist_provider_config(&cur);
+                        writeln!(writer, "Active model switched to {}", cur.model)?;
+                    }
+                }
+                "/theme" => {
+                    if args.is_empty() {
+                        let names: Vec<String> = ResolvedTheme::builtin_themes()
+                            .into_iter()
+                            .map(|t| t.name)
+                            .collect();
+                        writeln!(writer, "Available themes: {}", names.join(", "))?;
+                    } else {
+                        let resolved = ResolvedTheme::resolve_detected(args);
+                        let _ = persist_user_theme(&resolved.name);
+                        writeln!(writer, "Theme saved: {}", resolved.name)?;
+                    }
+                }
+                "/diff" => {
+                    let diff =
+                        app.workspace_git_diff(if args.is_empty() { None } else { Some(args) });
+                    if diff.trim().is_empty() {
+                        writeln!(writer, "Working tree clean.")?;
+                    } else {
+                        writeln!(writer, "{diff}")?;
+                    }
+                }
+                "/context" => {
+                    let hist = app
+                        .session
+                        .read()
+                        .ok()
+                        .and_then(|s| s.derive_model_messages(None).ok())
+                        .unwrap_or_default();
+                    let live_uids = app
+                        .services
+                        .tape
+                        .read()
+                        .map(|t| t.live_drop_uids())
+                        .unwrap_or_default();
+                    let cm = ContextManager::new(
+                        "arah-agent context",
+                        app.config.loop_cfg.context_token_budget,
+                        app.config.loop_cfg.compaction_trigger_ratio,
+                    );
+                    let built = cm.build_context(&hist, None, &live_uids);
                     writeln!(
                         writer,
-                        "Active provider switched to {} / {}.",
-                        new_cfg.name, new_cfg.model
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "history_messages": hist.len(),
+                            "estimated_tokens": built.estimated_tokens,
+                            "budget": app.config.loop_cfg.context_token_budget,
+                            "live_tape_uids": live_uids.len(),
+                        }))?
                     )?;
-                    app.set_active_provider(new_cfg);
                 }
-                Err(e) => writeln!(writer, "Login error: {e}")?,
-            }
-            continue;
-        }
-        if line == "/new" {
-            match app.switch_session(None) {
-                Ok(new_id) => writeln!(writer, "Started fresh session: {new_id}")?,
-                Err(e) => writeln!(writer, "Session error: {e}")?,
-            }
-            continue;
-        }
-        if line == "/effort" || line.starts_with("/effort ") {
-            let arg = line
-                .strip_prefix("/effort")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let mut cur = app.current_provider();
-            if arg.is_empty() {
-                let eff = if cur.reasoning_effort.is_empty() {
-                    "off"
-                } else {
-                    cur.reasoning_effort.as_str()
-                };
-                writeln!(writer, "Active reasoning effort: {eff}")?;
-            } else if matches!(arg.as_str(), "off" | "low" | "medium" | "high" | "max") {
-                cur.reasoning_effort = if arg == "off" {
-                    String::new()
-                } else {
-                    arg.clone()
-                };
-                app.set_active_provider(cur.clone());
-                let _ = persist_provider_config(&cur);
-                writeln!(writer, "Reasoning effort set to {arg}")?;
-            } else {
-                writeln!(writer, "Usage: /effort <off|low|medium|high|max>")?;
-            }
-            continue;
-        }
-        if line == "/model" || line.starts_with("/model ") {
-            let arg = line.strip_prefix("/model").unwrap_or("").trim();
-            let mut cur = app.current_provider();
-            if arg.is_empty() {
-                writeln!(writer, "Active model: {} / {}", cur.name, cur.model)?;
-            } else {
-                cur.model = arg.to_string();
-                app.set_active_provider(cur.clone());
-                let _ = persist_provider_config(&cur);
-                writeln!(writer, "Active model switched to {}", cur.model)?;
-            }
-            continue;
-        }
-        if line == "/theme" || line.starts_with("/theme ") {
-            let arg = line.strip_prefix("/theme").unwrap_or("").trim();
-            if arg.is_empty() {
-                let names: Vec<String> = ResolvedTheme::builtin_themes()
-                    .into_iter()
-                    .map(|t| t.name)
-                    .collect();
-                writeln!(writer, "Available themes: {}", names.join(", "))?;
-            } else {
-                let resolved = ResolvedTheme::resolve_detected(arg);
-                let _ = persist_user_theme(&resolved.name);
-                writeln!(writer, "Theme saved: {}", resolved.name)?;
-            }
-            continue;
-        }
-        if line == "/diff" || line.starts_with("/diff ") {
-            let path = line.strip_prefix("/diff").unwrap_or("").trim();
-            let diff = app.workspace_git_diff(if path.is_empty() { None } else { Some(path) });
-            if diff.trim().is_empty() {
-                writeln!(writer, "Working tree clean.")?;
-            } else {
-                writeln!(writer, "{diff}")?;
-            }
-            continue;
-        }
-        if line == "/context" {
-            let hist = app
-                .session
-                .read()
-                .ok()
-                .and_then(|s| s.derive_model_messages(None).ok())
-                .unwrap_or_default();
-            let live_uids = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids())
-                .unwrap_or_default();
-            let cm = ContextManager::new(
-                "arah-agent context",
-                app.config.loop_cfg.context_token_budget,
-                app.config.loop_cfg.compaction_trigger_ratio,
-            );
-            let built = cm.build_context(&hist, None, &live_uids);
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "history_messages": hist.len(),
-                    "estimated_tokens": built.estimated_tokens,
-                    "budget": app.config.loop_cfg.context_token_budget,
-                    "live_tape_uids": live_uids.len(),
-                }))?
-            )?;
-            continue;
-        }
-        if line == "/hotkeys" {
-            let mut kb = KeybindRouter::with_defaults(&app.config.tui.leader_key);
-            for (c, a) in &app.config.tui.keybinds {
-                kb.bind(c, a);
-            }
-            for (chord, act) in kb.list_bindings() {
-                writeln!(writer, "{chord:<18} = {}", act.action)?;
-            }
-            continue;
-        }
-        if line == "/mcp-setup" || line.starts_with("/mcp-setup ") {
-            let target = line.strip_prefix("/mcp-setup").unwrap_or("").trim();
-            if target.is_empty() {
-                writeln!(writer, "Usage: /mcp-setup <antigravity|claude|codex|kimi>")?;
-            } else {
-                match crate::mcp::install_mcp_bridge(
-                    target,
-                    &app.workspace,
-                    &app.config.profile.name,
-                    false,
-                ) {
-                    Ok(out) => writeln!(
+                "/hotkeys" => {
+                    let mut kb = KeybindRouter::with_defaults(&app.config.tui.leader_key);
+                    for (c, a) in &app.config.tui.keybinds {
+                        kb.bind(c, a);
+                    }
+                    for (chord, act) in kb.list_bindings() {
+                        writeln!(writer, "{chord:<18} = {}", act.action)?;
+                    }
+                }
+                "/mcp-setup" => {
+                    if args.is_empty() {
+                        writeln!(writer, "Usage: /mcp-setup <antigravity|claude|codex|kimi>")?;
+                    } else {
+                        match crate::mcp::install_mcp_bridge(
+                            args,
+                            &app.workspace,
+                            &app.config.profile.name,
+                            false,
+                        ) {
+                            Ok(out) => writeln!(
+                                writer,
+                                "Installed MCP bridge ({}) at {}\nNext: {}",
+                                out.target,
+                                out.config_path.display(),
+                                out.next_step
+                            )?,
+                            Err(e) => writeln!(writer, "MCP setup error: {e}")?,
+                        }
+                    }
+                }
+                "/proof" => {
+                    if args.is_empty() {
+                        let bundles = app.list_proof_bundles();
+                        writeln!(writer, "{}", serde_json::to_string_pretty(&bundles)?)?;
+                    } else {
+                        match fs::read_to_string(args)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
+                        {
+                            Ok(bundle) => {
+                                let rep = bundle.verify_offline(None);
+                                writeln!(writer, "{}", serde_json::to_string_pretty(&rep)?)?;
+                            }
+                            Err(e) => writeln!(writer, "Proof error: {e}")?,
+                        }
+                    }
+                }
+                "/copy" => {
+                    writeln!(writer, "Clipboard copy requires an interactive TTY.")?;
+                }
+                "/inspect" => {
+                    let summary = app.inspect_summary().await;
+                    writeln!(writer, "{}", serde_json::to_string_pretty(&summary)?)?;
+                }
+                "/doctor" => {
+                    let report = app.doctor_report().await;
+                    writeln!(writer, "{}", serde_json::to_string_pretty(&report)?)?;
+                }
+                "/verify" => {
+                    let tape_n = app
+                        .services
+                        .tape
+                        .read()
+                        .map(|t| t.live_drop_uids().len())
+                        .unwrap_or(0);
+                    let tier = detect_workspace_proof_tier(&app.workspace, guards.len(), tape_n);
+                    writeln!(
                         writer,
-                        "Installed MCP bridge ({}) at {}\nNext: {}",
-                        out.target,
-                        out.config_path.display(),
-                        out.next_step
-                    )?,
-                    Err(e) => writeln!(writer, "MCP setup error: {e}")?,
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "proof_tier": tier.plain_badge(),
+                            "profile": app.config.profile.name,
+                            "guards": guards,
+                            "tape_drops": tape_n,
+                            "unresolved_gates": app.services.dag.unresolved_gate_count().unwrap_or(0),
+                        }))?
+                    )?;
                 }
-            }
-            continue;
-        }
-        if line == "/proof" || line.starts_with("/proof ") {
-            let arg = line.strip_prefix("/proof").unwrap_or("").trim();
-            if arg.is_empty() {
-                let bundles = app.list_proof_bundles();
-                writeln!(writer, "{}", serde_json::to_string_pretty(&bundles)?)?;
-            } else {
-                match fs::read_to_string(arg)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|raw| Ok(serde_json::from_str::<ProofCarryingBundle>(&raw)?))
-                {
-                    Ok(bundle) => {
-                        let rep = bundle.verify_offline(None);
-                        writeln!(writer, "{}", serde_json::to_string_pretty(&rep)?)?;
-                    }
-                    Err(e) => writeln!(writer, "Proof error: {e}")?,
+                "/gates" => {
+                    let gates = app.services.dag.list_gates(None).unwrap_or_default();
+                    writeln!(writer, "{}", serde_json::to_string_pretty(&gates)?)?;
                 }
-            }
-            continue;
-        }
-        if line == "/copy" || line.starts_with("/copy ") {
-            writeln!(writer, "Clipboard copy requires an interactive TTY.")?;
-            continue;
-        }
-        if line == "/inspect" {
-            let summary = app.inspect_summary().await;
-            writeln!(writer, "{}", serde_json::to_string_pretty(&summary)?)?;
-            continue;
-        }
-        if line == "/doctor" {
-            let report = app.doctor_report().await;
-            writeln!(writer, "{}", serde_json::to_string_pretty(&report)?)?;
-            continue;
-        }
-        if line == "/verify" {
-            let tape_n = app
-                .services
-                .tape
-                .read()
-                .map(|t| t.live_drop_uids().len())
-                .unwrap_or(0);
-            let tier = detect_workspace_proof_tier(&app.workspace, guards.len(), tape_n);
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "proof_tier": tier.plain_badge(),
-                    "profile": app.config.profile.name,
-                    "guards": guards,
-                    "tape_drops": tape_n,
-                    "unresolved_gates": app.services.dag.unresolved_gate_count().unwrap_or(0),
-                }))?
-            )?;
-            continue;
-        }
-        if line == "/gates" {
-            let gates = app.services.dag.list_gates(None).unwrap_or_default();
-            writeln!(writer, "{}", serde_json::to_string_pretty(&gates)?)?;
-            continue;
-        }
-        if line == "/guards" {
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&app.services.pipeline.guard_ids())?
-            )?;
-            continue;
-        }
-        if line == "/sessions" {
-            match SessionStore::list_sessions(app.sessions_dir()) {
-                Ok(list) => writeln!(writer, "{}", serde_json::to_string_pretty(&list)?)?,
-                Err(e) => writeln!(writer, "Sessions error: {e}")?,
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/branch") {
-            let entry_id = rest.trim();
-            if entry_id.is_empty() {
-                writeln!(writer, "Usage: /branch <entry_id>")?;
-                continue;
-            }
-            match app.session.write() {
-                Ok(mut s) => match s.branch_from(entry_id) {
-                    Ok(()) => writeln!(writer, "Branched active session head to '{entry_id}'.")?,
-                    Err(e) => writeln!(writer, "Branch error: {e}")?,
+                "/guards" => {
+                    writeln!(
+                        writer,
+                        "{}",
+                        serde_json::to_string_pretty(&app.services.pipeline.guard_ids())?
+                    )?;
+                }
+                "/sessions" => match SessionStore::list_sessions(app.sessions_dir()) {
+                    Ok(list) => writeln!(writer, "{}", serde_json::to_string_pretty(&list)?)?,
+                    Err(e) => writeln!(writer, "Sessions error: {e}")?,
                 },
-                Err(_) => writeln!(writer, "Session lock poisoned")?,
-            }
-            continue;
-        }
-        if line == "/tier" || line.starts_with("/tier ") {
-            let arg = line
-                .strip_prefix("/tier")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                arg.as_str(),
-                "auto" | "frontier" | "freehand" | "guided" | "structured"
-            ) {
-                app.set_harness_tier(&arg);
-                let (_, norm_tier) = app.current_harness_tier();
-                writeln!(writer, "Harness tier set to '{norm_tier}'.")?;
-            } else {
-                let (mode, tier_cfg) = app.current_harness_tier();
-                let eff = arah_config::resolve_harness_tier(
-                    &mode,
-                    &tier_cfg,
-                    &app.current_provider().name,
-                    &app.current_provider().model,
-                );
-                writeln!(
-                    writer,
-                    "Active harness tier: {eff} (configured: {tier_cfg}, mode: {mode})"
-                )?;
-            }
-            continue;
-        }
-        if line == "/compact" {
-            let (before_tok, after_tok, masked, uid_cnt, saved) =
-                persist_safe_compaction_checkpoint(&app);
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "before_tokens": before_tok,
-                    "after_tokens": after_tok,
-                    "masked_observations": masked,
-                    "compacted": saved,
-                    "preserved_tape_uids": uid_cnt,
-                }))?
-            )?;
-            continue;
-        }
-        if line == "/auto-refine" || line.starts_with("/auto-refine ") {
-            let args = line.strip_prefix("/auto-refine").unwrap_or("").trim();
-            write_auto_refine_outcome(writer, apply_auto_refine_command(&app, args))?;
-            continue;
-        }
-        if line == "/refine" || line.starts_with("/refine ") {
-            let trimmed = line.strip_prefix("/refine").unwrap_or("").trim();
-            if trimmed.eq_ignore_ascii_case("auto on") {
-                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "on"))?;
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ascii_ci(trimmed, "auto on ") {
-                write_auto_refine_outcome(
-                    writer,
-                    apply_auto_refine_command(&app, &format!("on {}", rest.trim())),
-                )?;
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case("auto off") {
-                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "off"))?;
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case("status") || trimmed.eq_ignore_ascii_case("auto status")
-            {
-                write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "status"))?;
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case("list") {
-                match app.services.continual.read() {
-                    Ok(c) => {
-                        let revs = c.list_revisions();
-                        writeln!(writer, "{}", serde_json::to_string_pretty(&revs)?)?;
-                    }
-                    Err(_) => writeln!(writer, "Continual lock poisoned")?,
-                }
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case("rollback") {
-                writeln!(writer, "Usage: /refine rollback <revision_id>")?;
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ascii_ci(trimmed, "rollback ") {
-                let rev_id = rest.trim();
-                if rev_id.is_empty() {
-                    writeln!(writer, "Usage: /refine rollback <revision_id>")?;
-                    continue;
-                }
-                match app.services.continual.write() {
-                    Ok(mut c) => match c.rollback(rev_id) {
-                        Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
-                        Err(e) => writeln!(writer, "Rollback error: {e}")?,
-                    },
-                    Err(_) => writeln!(writer, "Continual lock poisoned")?,
-                }
-                continue;
-            }
-            let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
-                writeln!(
-                    writer,
-                    "Usage: /refine <key> <value> | auto on | auto off | status | list | rollback <rev_id>"
-                )?;
-                continue;
-            };
-            match app.services.continual.write() {
-                Ok(mut c) => match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
-                    Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
-                    Err(e) => writeln!(writer, "Refine error: {e}")?,
-                },
-                Err(_) => writeln!(writer, "Continual lock poisoned")?,
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/rollback") {
-            let rev_id = rest.trim();
-            if rev_id.is_empty() {
-                writeln!(writer, "Usage: /rollback <revision_id>")?;
-                continue;
-            }
-            match app.services.continual.write() {
-                Ok(mut c) => match c.rollback(rev_id) {
-                    Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
-                    Err(e) => writeln!(writer, "Rollback error: {e}")?,
-                },
-                Err(_) => writeln!(writer, "Continual lock poisoned")?,
-            }
-            continue;
-        }
-        if line == "/subagents" {
-            let list = app.services.subagents.list().await;
-            let inbox = app.services.subagents.drain_coalesced_inbox().await;
-            writeln!(
-                writer,
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "subagents": list,
-                    "inbox": inbox,
-                }))?
-            )?;
-            continue;
-        }
-        if line == "/tools" {
-            for t in app.services.pipeline.list_specs() {
-                writeln!(
-                    writer,
-                    "  {:<32} [{}] {}",
-                    t.name, t.owner_plugin, t.description
-                )?;
-            }
-            writeln!(writer)?;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/tool") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                writeln!(writer, "Usage: /tool <name> [json_args]")?;
-                continue;
-            }
-            let (name, args_raw) = match trimmed.split_once(char::is_whitespace) {
-                Some((n, a)) => (n.trim(), a.trim()),
-                None => (trimmed, "{}"),
-            };
-            let parsed_args: Value =
-                match serde_json::from_str(if args_raw.is_empty() { "{}" } else { args_raw }) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        writeln!(writer, "Invalid JSON arguments: {e}")?;
+                "/branch" => {
+                    let entry_id = args;
+                    if entry_id.is_empty() {
+                        writeln!(writer, "Usage: /branch <entry_id>")?;
                         continue;
                     }
-                };
-            let out = app.call_tool(name, parsed_args).await;
-            writeln!(writer, "{}", serde_json::to_string_pretty(&out)?)?;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/vfs") {
-            let uri = rest.trim();
-            if uri.is_empty() {
-                writeln!(
-                    writer,
-                    "Usage: /vfs <uri>  (schemes: {})",
-                    app.services.vfs.list_schemes().join(", ")
-                )?;
-                continue;
-            }
-            match app.services.vfs.read(uri).await {
-                Ok(content) => writeln!(writer, "{content}")?,
-                Err(e) => writeln!(writer, "VFS error: {e}")?,
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/goal") {
-            let g = rest.trim();
-            if g.is_empty() {
-                writeln!(writer, "Active goal: {:?}", active_goal)?;
-            } else if g.eq_ignore_ascii_case("clear") {
-                active_goal = None;
-                writeln!(writer, "Cleared active goal.")?;
-            } else {
-                active_goal = Some(g.to_string());
-                writeln!(writer, "Active goal set: {g}")?;
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("/profile") {
-            let target = rest.trim();
-            if target.is_empty() {
-                writeln!(writer, "Active profile: {}", app.config.profile.name)?;
-            } else {
-                match set_user_default_profile(target) {
-                    Ok((norm, path)) => writeln!(
-                        writer,
-                        "Saved default profile '{norm}' to {}. Restart arah-agent to apply.",
-                        path.display()
-                    )?,
-                    Err(e) => writeln!(writer, "Failed to save profile: {e}")?,
+                    let branch_res = match app.session.write() {
+                        Ok(mut s) => s.branch_from(entry_id).map_err(|e| format!("{e}")),
+                        Err(_) => Err("Session lock poisoned".to_string()),
+                    };
+                    match branch_res {
+                        Ok(()) => {
+                            app.bump_auto_refine_branch();
+                            writeln!(writer, "Branched active session head to '{entry_id}'.")?;
+                        }
+                        Err(e) => writeln!(writer, "Branch error: {e}")?,
+                    }
                 }
-            }
-            continue;
-        }
-        if line == "/reload" {
-            let reloaded = load_config(&LoadOptions {
-                profile: Some(app.config.profile.name.clone()),
-                workspace: Some(app.workspace.clone()),
-                include_user_global: true,
-                ..Default::default()
-            });
-            app.set_active_provider(reloaded.config.provider.clone());
-            renderer = NonBlockingRenderer::new("arah-agent").with_settings(
-                &reloaded.config.tui.theme,
-                reloaded.config.tui.fps_cap,
-                reloaded.config.tui.inline_scrollback,
-            );
-            writeln!(
-                writer,
-                "Reloaded config: provider={} / {}, theme={}, fps_cap={}, diagnostics={}",
-                reloaded.config.provider.name,
-                reloaded.config.provider.model,
-                reloaded.config.tui.theme,
-                reloaded.config.tui.fps_cap,
-                reloaded.diagnostics.len()
-            )?;
-            continue;
-        }
-        if line == "/daemon" {
-            if let Some(d) = &active_daemon {
-                let tok = d.state.issue_pairing_token(None).await;
-                writeln!(
-                    writer,
-                    "Daemon running at {} (ws: {})\nNew pairing token: {tok}",
-                    d.http_url(),
-                    d.ws_url()
-                )?;
-            } else {
-                match app.start_remote_daemon().await {
-                    Ok(d) => {
+                "/tier" => {
+                    let arg = args.to_ascii_lowercase();
+                    if matches!(
+                        arg.as_str(),
+                        "auto" | "frontier" | "freehand" | "guided" | "structured"
+                    ) {
+                        app.set_harness_tier(&arg);
+                        let (_, norm_tier) = app.current_harness_tier();
+                        writeln!(writer, "Harness tier set to '{norm_tier}'.")?;
+                    } else {
+                        let (mode, tier_cfg) = app.current_harness_tier();
+                        let eff = arah_config::resolve_harness_tier(
+                            &mode,
+                            &tier_cfg,
+                            &app.current_provider().name,
+                            &app.current_provider().model,
+                        );
+                        writeln!(
+                            writer,
+                            "Active harness tier: {eff} (configured: {tier_cfg}, mode: {mode})"
+                        )?;
+                    }
+                }
+                "/compact" => {
+                    let (before_tok, after_tok, masked, uid_cnt, saved) =
+                        persist_safe_compaction_checkpoint(&app);
+                    writeln!(
+                        writer,
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "before_tokens": before_tok,
+                            "after_tokens": after_tok,
+                            "masked_observations": masked,
+                            "compacted": saved,
+                            "preserved_tape_uids": uid_cnt,
+                        }))?
+                    )?;
+                }
+                "/auto-refine" => {
+                    write_auto_refine_outcome(writer, apply_auto_refine_command(&app, args))?;
+                }
+                "/refine" => {
+                    let trimmed = args;
+                    if trimmed.eq_ignore_ascii_case("auto on") {
+                        write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "on"))?;
+                        continue;
+                    }
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "auto on ") {
+                        write_auto_refine_outcome(
+                            writer,
+                            apply_auto_refine_command(&app, &format!("on {}", rest.trim())),
+                        )?;
+                        continue;
+                    }
+                    if trimmed.eq_ignore_ascii_case("auto off") {
+                        write_auto_refine_outcome(writer, apply_auto_refine_command(&app, "off"))?;
+                        continue;
+                    }
+                    if trimmed.eq_ignore_ascii_case("status")
+                        || trimmed.eq_ignore_ascii_case("auto status")
+                    {
+                        write_auto_refine_outcome(
+                            writer,
+                            apply_auto_refine_command(&app, "status"),
+                        )?;
+                        continue;
+                    }
+                    if trimmed.eq_ignore_ascii_case("list") {
+                        match app.services.continual.read() {
+                            Ok(c) => {
+                                let revs = c.list_revisions();
+                                writeln!(writer, "{}", serde_json::to_string_pretty(&revs)?)?;
+                            }
+                            Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                        }
+                        continue;
+                    }
+                    if trimmed.eq_ignore_ascii_case("rollback") {
+                        writeln!(writer, "Usage: /refine rollback <revision_id>")?;
+                        continue;
+                    }
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "rollback ") {
+                        let rev_id = rest.trim();
+                        if rev_id.is_empty() {
+                            writeln!(writer, "Usage: /refine rollback <revision_id>")?;
+                            continue;
+                        }
+                        match app.services.continual.write() {
+                            Ok(mut c) => match c.rollback(rev_id) {
+                                Ok(rev) => {
+                                    writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?
+                                }
+                                Err(e) => writeln!(writer, "Rollback error: {e}")?,
+                            },
+                            Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                        }
+                        continue;
+                    }
+                    let Some((key, val)) = trimmed.split_once(char::is_whitespace) else {
+                        writeln!(
+                            writer,
+                            "Usage: /refine <key> <value> | auto on | auto off | status | list | rollback <rev_id>"
+                        )?;
+                        continue;
+                    };
+                    match app.services.continual.write() {
+                        Ok(mut c) => {
+                            match c.refine(key.trim(), val.trim(), true, "interactive /refine") {
+                                Ok(rev) => {
+                                    writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?
+                                }
+                                Err(e) => writeln!(writer, "Refine error: {e}")?,
+                            }
+                        }
+                        Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                    }
+                }
+                "/rollback" => {
+                    let rev_id = args;
+                    if rev_id.is_empty() {
+                        writeln!(writer, "Usage: /rollback <revision_id>")?;
+                        continue;
+                    }
+                    match app.services.continual.write() {
+                        Ok(mut c) => match c.rollback(rev_id) {
+                            Ok(rev) => writeln!(writer, "{}", serde_json::to_string_pretty(&rev)?)?,
+                            Err(e) => writeln!(writer, "Rollback error: {e}")?,
+                        },
+                        Err(_) => writeln!(writer, "Continual lock poisoned")?,
+                    }
+                }
+                "/subagents" => {
+                    let list = app.services.subagents.list().await;
+                    let inbox = app.services.subagents.drain_coalesced_inbox().await;
+                    writeln!(
+                        writer,
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "subagents": list,
+                            "inbox": inbox,
+                        }))?
+                    )?;
+                }
+                "/tools" => {
+                    let q = args.to_ascii_lowercase();
+                    for t in app.services.pipeline.list_specs() {
+                        if q.is_empty()
+                            || t.name.to_ascii_lowercase().contains(&q)
+                            || t.owner_plugin.to_ascii_lowercase().contains(&q)
+                            || t.description.to_ascii_lowercase().contains(&q)
+                        {
+                            writeln!(
+                                writer,
+                                "  {:<32} [{}] {}",
+                                t.name, t.owner_plugin, t.description
+                            )?;
+                        }
+                    }
+                    writeln!(writer)?;
+                }
+                "/tool" => {
+                    let trimmed = args;
+                    if trimmed.is_empty() {
+                        writeln!(writer, "Usage: /tool <name> [json_args]")?;
+                        continue;
+                    }
+                    let (name, args_raw) = match trimmed.split_once(char::is_whitespace) {
+                        Some((n, a)) => (n.trim(), a.trim()),
+                        None => (trimmed, "{}"),
+                    };
+                    let parsed_args: Value = match serde_json::from_str(if args_raw.is_empty() {
+                        "{}"
+                    } else {
+                        args_raw
+                    }) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            writeln!(writer, "Invalid JSON arguments: {e}")?;
+                            continue;
+                        }
+                    };
+                    let out = app.call_tool(name, parsed_args).await;
+                    writeln!(writer, "{}", serde_json::to_string_pretty(&out)?)?;
+                }
+                "/vfs" => {
+                    let uri = args;
+                    if uri.is_empty() {
+                        writeln!(
+                            writer,
+                            "Usage: /vfs <uri>  (schemes: {})",
+                            app.services.vfs.list_schemes().join(", ")
+                        )?;
+                        continue;
+                    }
+                    match app.services.vfs.read(uri).await {
+                        Ok(content) => writeln!(writer, "{content}")?,
+                        Err(e) => writeln!(writer, "VFS error: {e}")?,
+                    }
+                }
+                "/goal" => {
+                    let g = args;
+                    if g.is_empty() {
+                        writeln!(writer, "Active goal: {:?}", active_goal)?;
+                    } else if g.eq_ignore_ascii_case("clear") {
+                        active_goal = None;
+                        writeln!(writer, "Cleared active goal.")?;
+                    } else {
+                        active_goal = Some(g.to_string());
+                        writeln!(writer, "Active goal set: {g}")?;
+                    }
+                }
+                "/profile" => {
+                    let target = args;
+                    if target.is_empty() {
+                        writeln!(writer, "Active profile: {}", app.config.profile.name)?;
+                    } else {
+                        match set_user_default_profile(target) {
+                            Ok((norm, path)) => writeln!(
+                                writer,
+                                "Saved default profile '{norm}' to {}. Restart arah-agent to apply.",
+                                path.display()
+                            )?,
+                            Err(e) => writeln!(writer, "Failed to save profile: {e}")?,
+                        }
+                    }
+                }
+                "/reload" => {
+                    let reloaded = load_config(&LoadOptions {
+                        profile: Some(app.config.profile.name.clone()),
+                        workspace: Some(app.workspace.clone()),
+                        include_user_global: true,
+                        ..Default::default()
+                    });
+                    app.set_active_provider(reloaded.config.provider.clone());
+                    renderer = NonBlockingRenderer::new("arah-agent").with_settings(
+                        &reloaded.config.tui.theme,
+                        reloaded.config.tui.fps_cap,
+                        reloaded.config.tui.inline_scrollback,
+                    );
+                    writeln!(
+                        writer,
+                        "Reloaded config: provider={} / {}, theme={}, fps_cap={}, diagnostics={}",
+                        reloaded.config.provider.name,
+                        reloaded.config.provider.model,
+                        reloaded.config.tui.theme,
+                        reloaded.config.tui.fps_cap,
+                        reloaded.diagnostics.len()
+                    )?;
+                }
+                "/daemon" => {
+                    if let Some(d) = &active_daemon {
                         let tok = d.state.issue_pairing_token(None).await;
                         writeln!(
                             writer,
-                            "Started E2EE v2 daemon:\n  Web/Mobile UI : {}\n  WebSocket     : {}\n  Pairing token : {tok}",
+                            "Daemon running at {} (ws: {})\nNew pairing token: {tok}",
                             d.http_url(),
                             d.ws_url()
                         )?;
-                        active_daemon = Some(d);
+                    } else {
+                        match app.start_remote_daemon().await {
+                            Ok(d) => {
+                                let tok = d.state.issue_pairing_token(None).await;
+                                writeln!(
+                                    writer,
+                                    "Started E2EE v2 daemon:\n  Web/Mobile UI : {}\n  WebSocket     : {}\n  Pairing token : {tok}",
+                                    d.http_url(),
+                                    d.ws_url()
+                                )?;
+                                active_daemon = Some(d);
+                            }
+                            Err(e) => writeln!(writer, "Failed to start daemon: {e}")?,
+                        }
                     }
-                    Err(e) => writeln!(writer, "Failed to start daemon: {e}")?,
+                }
+                _ => {
+                    writeln!(
+                        writer,
+                        "Unknown command '{line}'. Type /help for available commands."
+                    )?;
                 }
             }
             continue;
         }
-        if line.starts_with('/') {
-            writeln!(
-                writer,
-                "Unknown command '{line}'. Type /help for available commands."
-            )?;
+        if line == "/" {
+            writeln!(writer, "Type a command after / (or /help).")?;
             continue;
         }
 

@@ -344,6 +344,28 @@ impl ToolExecutionPipeline {
         results
     }
 
+    /// Evaluates every append-only monotonic guard in `snapshot` in exact registration order.
+    /// Returns `Err((guard_id, reason))` on the first blocking or errored guard, or `Ok(())`
+    /// if all guards allow the request.
+    pub async fn evaluate_guards(
+        &self,
+        snapshot: &ToolStepSnapshot,
+        req: &ToolCallRequest,
+    ) -> std::result::Result<(), (String, String)> {
+        for g in &snapshot.guards {
+            match (g.guard)(req).await {
+                Ok(GuardVerdict::Allow) => {}
+                Ok(GuardVerdict::Block(reason)) => {
+                    return Err((g.id.clone(), reason));
+                }
+                Err(err) => {
+                    return Err((g.id.clone(), format!("guard '{}' errored: {err}", g.id)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn execute_one(
         &self,
         snapshot: &ToolStepSnapshot,
@@ -386,34 +408,17 @@ impl ToolExecutionPipeline {
     ) -> ToolExecutionResult {
         let t0 = std::time::Instant::now();
         // 1. Evaluate append-only monotonic guards in exact registration order.
-        for g in &snapshot.guards {
-            match (g.guard)(&req).await {
-                Ok(GuardVerdict::Allow) => {}
-                Ok(GuardVerdict::Block(reason)) => {
-                    return ToolExecutionResult {
-                        call_id: req.call_id,
-                        name: req.name,
-                        ok: false,
-                        output: Value::Null,
-                        error: Some(reason),
-                        blocked_by: Some(g.id.clone()),
-                        conclude_turn: false,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    };
-                }
-                Err(err) => {
-                    return ToolExecutionResult {
-                        call_id: req.call_id,
-                        name: req.name,
-                        ok: false,
-                        output: Value::Null,
-                        error: Some(format!("guard '{}' errored: {err}", g.id)),
-                        blocked_by: Some(g.id.clone()),
-                        conclude_turn: false,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    };
-                }
-            }
+        if let Err((guard_id, reason)) = self.evaluate_guards(snapshot, &req).await {
+            return ToolExecutionResult {
+                call_id: req.call_id,
+                name: req.name,
+                ok: false,
+                output: Value::Null,
+                error: Some(reason),
+                blocked_by: Some(guard_id),
+                conclude_turn: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            };
         }
 
         // 2. Tools-as-Commands `--help` shortcut

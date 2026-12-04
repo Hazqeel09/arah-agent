@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -116,10 +116,11 @@ impl AutoRefineTriggerState {
         self.last_distilled_digest = Some(content_digest.into());
     }
 
-    /// Increments the logical session branch version (clearing the last digest cache so
-    /// post-branch lessons are evaluated freshly).
+    /// Increments the logical session branch version (clearing the last digest cache and
+    /// cooldown timestamp so post-branch lessons are evaluated freshly).
     pub fn bump_branch_version(&mut self) -> u64 {
         self.branch_version = self.branch_version.saturating_add(1);
+        self.last_distill_ms = 0;
         self.last_distilled_digest = None;
         self.branch_version
     }
@@ -145,26 +146,77 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
 
 fn is_ignored_worktree_path(rel: &str) -> bool {
     let cleaned = rel.trim().trim_matches('"');
-    cleaned
-        .split(['/', '\\'])
-        .any(|seg| seg == ".arah-agent" || seg == "target")
+    cleaned.split(['/', '\\']).any(|seg| {
+        matches!(
+            seg,
+            ".arah-agent" | "target" | ".pytest_cache" | "__pycache__"
+        )
+    })
+}
+
+fn run_git_bounded_stdout(cwd: &Path, args: &[&str], max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remain = max_bytes.saturating_sub(out.len());
+                let take = n.min(remain);
+                out.extend_from_slice(&buf[..take]);
+                if take < n {
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    drop(stdout);
+    if truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Some((out, true));
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some((out, false))
 }
 
 /// Captures a read-only, zero-side-effect SHA-256 fingerprint of a git worktree
 /// (`status --porcelain=v1` + `diff --no-ext-diff` + staged diff + up to 64 untracked files),
-/// ignoring `.arah-agent/` and `target/`. Returns `None` if `workspace` is not inside a git
-/// repository or if `git` is unavailable.
+/// ignoring `.arah-agent/`, `target/`, `.pytest_cache/`, and `__pycache__/`, and bounding
+/// `git diff` hashing at 4 MiB so giant binary diffs cannot OOM. Returns `None` if `workspace`
+/// is not inside a git repository or if `git` is unavailable.
 pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
     const MAX_UNTRACKED_FILES: usize = 64;
     const MAX_UNTRACKED_CONTENT_BYTES: u64 = 64 * 1024;
+    const MAX_GIT_DIFF_BYTES: usize = 4 * 1024 * 1024;
 
     let resolved = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let git_root = find_git_root(&resolved)?;
 
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(&resolved)
-        .args([
+    let (status_bytes, status_trunc) = run_git_bounded_stdout(
+        &resolved,
+        &[
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -179,17 +231,15 @@ pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
             ".",
             ":(exclude).arah-agent",
             ":(exclude)target",
-        ])
-        .output()
-        .ok()?;
-    if !status_out.status.success() {
-        return None;
-    }
+            ":(exclude).pytest_cache",
+            ":(exclude)__pycache__",
+        ],
+        MAX_GIT_DIFF_BYTES,
+    )?;
 
-    let diff_out = Command::new("git")
-        .arg("-C")
-        .arg(&resolved)
-        .args([
+    let (diff_bytes, diff_trunc) = run_git_bounded_stdout(
+        &resolved,
+        &[
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -201,17 +251,15 @@ pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
             ".",
             ":(exclude).arah-agent",
             ":(exclude)target",
-        ])
-        .output()
-        .ok()?;
-    if !diff_out.status.success() {
-        return None;
-    }
+            ":(exclude).pytest_cache",
+            ":(exclude)__pycache__",
+        ],
+        MAX_GIT_DIFF_BYTES,
+    )?;
 
-    let cached_diff_out = Command::new("git")
-        .arg("-C")
-        .arg(&resolved)
-        .args([
+    let cached_diff = run_git_bounded_stdout(
+        &resolved,
+        &[
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -224,14 +272,16 @@ pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
             ".",
             ":(exclude).arah-agent",
             ":(exclude)target",
-        ])
-        .output()
-        .ok();
+            ":(exclude).pytest_cache",
+            ":(exclude)__pycache__",
+        ],
+        MAX_GIT_DIFF_BYTES,
+    );
 
     let mut hasher = Sha256::new();
     hasher.update(b"status:\n");
 
-    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let status_text = String::from_utf8_lossy(&status_bytes);
     let mut untracked: Vec<String> = Vec::new();
     for line in status_text.lines() {
         if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
@@ -250,6 +300,9 @@ pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
                 untracked.push(clean);
             }
         }
+    }
+    if status_trunc {
+        hasher.update(b"\0status_truncated\n");
     }
 
     untracked.sort();
@@ -286,14 +339,111 @@ pub fn capture_worktree_fingerprint(workspace: &Path) -> Option<String> {
     }
 
     hasher.update(b"\0diff:\n");
-    hasher.update(&diff_out.stdout);
-    if let Some(cached) = cached_diff_out
-        && cached.status.success()
-    {
+    hasher.update(&diff_bytes);
+    if diff_trunc {
+        hasher.update(b"\0diff_truncated\n");
+    }
+    if let Some((cached_bytes, cached_trunc)) = cached_diff {
         hasher.update(b"\0cached_diff:\n");
-        hasher.update(&cached.stdout);
+        hasher.update(&cached_bytes);
+        if cached_trunc {
+            hasher.update(b"\0cached_diff_truncated\n");
+        }
     }
 
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn is_ignored_walk_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".arah-agent"
+            | "target"
+            | ".venv"
+            | "node_modules"
+            | ".pytest_cache"
+            | "__pycache__"
+    )
+}
+
+fn walk_workspace_fingerprint_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64, u64, u32)>,
+) {
+    const MAX_WALK_FILES: usize = 512;
+    const MAX_WALK_DEPTH: usize = 6;
+
+    if out.len() >= MAX_WALK_FILES || depth > MAX_WALK_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        if out.len() >= MAX_WALK_FILES {
+            break;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_ignored_walk_entry(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if depth < MAX_WALK_DEPTH {
+                walk_workspace_fingerprint_files(root, &path, depth + 1, out);
+            }
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            out.push((rel, meta.len(), secs, nanos));
+        }
+    }
+}
+
+/// Captures a deterministic SHA-256 workspace fingerprint for anti-spin detection.
+/// Prefers `capture_worktree_fingerprint` inside git repositories and falls back to a
+/// bounded metadata walk (up to 512 files, depth <= 6) in non-git workspaces.
+pub fn capture_workspace_fingerprint(workspace: &Path) -> Option<String> {
+    if let Some(git_fp) = capture_worktree_fingerprint(workspace) {
+        return Some(git_fp);
+    }
+    if !workspace.is_dir() {
+        return None;
+    }
+    let resolved = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut files: Vec<(String, u64, u64, u32)> = Vec::new();
+    walk_workspace_fingerprint_files(&resolved, &resolved, 0, &mut files);
+    let mut hasher = Sha256::new();
+    hasher.update(b"workspace_walk_v1:\n");
+    for (rel, len, secs, nanos) in &files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(b"\n");
+    }
     Some(hex::encode(hasher.finalize()))
 }
 

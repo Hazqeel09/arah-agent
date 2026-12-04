@@ -100,14 +100,17 @@ impl ArahAgentApp {
         )?);
         let _ = dag.reconcile_orphaned_dispatches();
         let continual = Arc::new(RwLock::new(ContinualHarness::open(&state_dir)?));
-        let subagents = Arc::new(SubagentSupervisor::new(
-            config.clone(),
-            sessions_dir,
-            Arc::clone(&pipeline),
-            Arc::clone(&tape),
-            Arc::clone(&ttsr),
-            Some(Arc::clone(&continual)),
-        ));
+        let subagents = Arc::new(
+            SubagentSupervisor::new(
+                config.clone(),
+                sessions_dir,
+                Arc::clone(&pipeline),
+                Arc::clone(&tape),
+                Arc::clone(&ttsr),
+                Some(Arc::clone(&continual)),
+            )
+            .with_workspace(ws.clone()),
+        );
 
         let services = Arc::new(CoreServices {
             workspace: ws.clone(),
@@ -289,9 +292,15 @@ impl ArahAgentApp {
             .read()
             .map(|c| c.list_revisions().len())
             .unwrap_or(0);
+        let mode = if verifier_commands.is_empty() {
+            "self_review"
+        } else {
+            "verifier_commands"
+        };
         json!({
             "enabled": turn_verification,
             "turn_verification": turn_verification,
+            "mode": mode,
             "max_passes": max_passes,
             "max_iterations": max_passes,
             "verifier_commands": verifier_commands,
@@ -1100,6 +1109,31 @@ impl ArahAgentApp {
     }
 }
 
+const MAX_EVENT_TEXT_BYTES: usize = 32 * 1024;
+
+fn cap_event_text(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const MARKER: &str = "\n...[truncated]...";
+    if max_bytes <= MARKER.len() {
+        let mut end = max_bytes.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let budget = max_bytes - MARKER.len();
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&s[..end]);
+    out.push_str(MARKER);
+    out
+}
+
 struct ActiveTurnGuard {
     abort_slot: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     queues_slot: Arc<Mutex<Option<LiveQueuePair>>>,
@@ -1470,7 +1504,7 @@ impl AppRpcHandler {
             }
             "refine.status" => Ok(self.app.auto_refine_status_json()),
             "refine.configure" => {
-                if let Some(val) = params
+                let parsed_enabled = if let Some(val) = params
                     .get("turn_verification")
                     .or_else(|| params.get("enabled"))
                     && !val.is_null()
@@ -1480,22 +1514,33 @@ impl AppRpcHandler {
                             "refine.configure 'turn_verification' must be a boolean".into(),
                         )
                     })?;
-                    self.app.set_auto_refine_enabled(enabled);
-                }
-                if let Some(val) = params
+                    Some(enabled)
+                } else {
+                    None
+                };
+                let parsed_max_passes = if let Some(val) = params
                     .get("max_passes")
                     .or_else(|| params.get("max_iterations"))
                     && !val.is_null()
                 {
-                    let passes = val.as_u64().ok_or_else(|| {
-                        ArahError::Remote(
-                            "refine.configure 'max_passes' must be a positive integer".into(),
-                        )
-                    })?;
-                    let clamped = usize::try_from(passes).unwrap_or(6);
-                    self.app.set_auto_refine_max_passes(clamped);
-                }
-                if let Some(val) = params.get("verifier_commands")
+                    let passes_i64 = val
+                        .as_i64()
+                        .or_else(|| val.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX)))
+                        .ok_or_else(|| {
+                            ArahError::Remote(
+                                "refine.configure 'max_passes' must be a positive integer".into(),
+                            )
+                        })?;
+                    if !(1..=6).contains(&passes_i64) {
+                        return Err(ArahError::Config(
+                            "refine.configure max_passes must be between 1 and 6".into(),
+                        ));
+                    }
+                    Some(passes_i64 as usize)
+                } else {
+                    None
+                };
+                let parsed_verifiers = if let Some(val) = params.get("verifier_commands")
                     && !val.is_null()
                 {
                     let arr = val.as_array().ok_or_else(|| {
@@ -1512,8 +1557,43 @@ impl AppRpcHandler {
                                     .into(),
                             )
                         })?;
-                        cmds.push(s.to_string());
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            cmds.push(trimmed.to_string());
+                        }
                     }
+                    if !cmds.is_empty() {
+                        if !self.app.config.security.allow_shell_tool {
+                            return Err(ArahError::Security(
+                                "refine.configure verifier_commands rejected: allow_shell_tool=false"
+                                    .into(),
+                            ));
+                        }
+                        for cmd in &cmds {
+                            let cmd_lower = cmd.to_ascii_lowercase();
+                            for pat in &self.app.config.security.blocked_shell_patterns {
+                                let pat_trimmed = pat.trim();
+                                if !pat_trimmed.is_empty()
+                                    && cmd_lower.contains(&pat_trimmed.to_ascii_lowercase())
+                                {
+                                    return Err(ArahError::Security(format!(
+                                        "refine.configure verifier command matches blocked shell pattern '{pat_trimmed}'"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    Some(cmds)
+                } else {
+                    None
+                };
+                if let Some(enabled) = parsed_enabled {
+                    self.app.set_auto_refine_enabled(enabled);
+                }
+                if let Some(passes) = parsed_max_passes {
+                    self.app.set_auto_refine_max_passes(passes);
+                }
+                if let Some(cmds) = parsed_verifiers {
                     self.app.set_auto_refine_verifiers(cmds);
                 }
                 Ok(self.app.auto_refine_status_json())
@@ -1766,6 +1846,15 @@ impl AppRpcHandler {
                             output_full,
                             output_lines,
                         } => {
+                            let capped_diff = diff
+                                .as_deref()
+                                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
+                            let capped_preview = output_preview
+                                .as_deref()
+                                .map(|p| cap_event_text(p, MAX_EVENT_TEXT_BYTES));
+                            let capped_output_full = output_full
+                                .as_deref()
+                                .map(|o| cap_event_text(o, MAX_EVENT_TEXT_BYTES));
                             ev_ring.publish(
                                 "tool.end",
                                 json!({
@@ -1775,9 +1864,9 @@ impl AppRpcHandler {
                                     "blocked_by": blocked_by,
                                     "elapsed_ms": elapsed_ms,
                                     "summary": summary,
-                                    "diff": diff,
-                                    "output_preview": output_preview,
-                                    "output_full": output_full,
+                                    "diff": capped_diff,
+                                    "output_preview": capped_preview,
+                                    "output_full": capped_output_full,
                                     "output_lines": output_lines,
                                 }),
                             );
@@ -1798,17 +1887,22 @@ impl AppRpcHandler {
                                 "stopped" | "failed" => Some(false),
                                 _ => None,
                             };
-                            let is_distilled = phase == "distilled";
-                            let output_full = if is_distilled {
-                                None
+                            let looks_like_diff = details.as_deref().is_some_and(|d| {
+                                d.contains("\n+++ ")
+                                    || d.contains("\n@@ ")
+                                    || d.starts_with("--- ")
+                            });
+                            let capped_details = details
+                                .as_deref()
+                                .map(|d| cap_event_text(d, MAX_EVENT_TEXT_BYTES));
+                            let (diff, output_full) = if looks_like_diff {
+                                (capped_details, None)
                             } else {
-                                details.as_deref()
+                                (None, capped_details)
                             };
-                            let diff = if is_distilled {
-                                details.as_deref()
-                            } else {
-                                None
-                            };
+                            let refine_id = revision_id
+                                .clone()
+                                .unwrap_or_else(|| format!("pass_{pass}"));
                             ev_ring.publish(
                                 "turn.auto_refine",
                                 json!({
@@ -1819,10 +1913,9 @@ impl AppRpcHandler {
                                     "verifier_passed": verifier_passed,
                                     "summary": &summary,
                                     "revision_id": &revision_id,
-                                    "details": &details,
                                     "iteration": pass,
                                     "max_iterations": max_passes,
-                                    "refine_id": &revision_id,
+                                    "refine_id": refine_id,
                                     "ok": ok_flag,
                                     "output_full": output_full,
                                     "diff": diff,

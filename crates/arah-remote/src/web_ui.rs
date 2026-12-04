@@ -555,6 +555,24 @@ kbd {
   padding: 7px 11px;
   font-size: var(--text-sm);
 }
+.msg.compaction {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  padding: 6px 11px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.msg.compaction details { margin: 0; }
+.msg.compaction summary {
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
 .msg-head {
   display: flex;
   justify-content: space-between;
@@ -1373,6 +1391,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ['doctor', '{}', 'Full environment, Lean 4 & venv health check'],
     ['status', '{}', 'Daemon status, profile & pending gates'],
     ['agent.list', '{}', 'List managed multi-harness agent sessions'],
+    ['refine.status', '{}', 'Inspect auto-refine config, passes & verifiers'],
+    ['refine.list', '{"limit":20}', 'List continual auto-refine revisions and diffs'],
+    ['refine.rollback', '{"revision_id":""}', 'Roll back an auto-refine revision by ID'],
     ['list_sessions', '{}', 'List workspace JSONL sessions'],
     ['list_gates', '{}', 'List active & decided SQLite Decision Gates'],
     ['list_guards', '{}', 'Locked monotonic security & scientific guards'],
@@ -1440,6 +1461,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   let streamLeafNodes = null;
   let rpcTabNodes = null;
   let userScrolledAway = false;
+  let lastServerEntryId = '';
+  let syncInFlight = null;
+  let syncInFlightTurnFinished = false;
+  let syncPendingOpts = null;
+  let lastTurnFinishedSyncAt = 0;
+  const MAX_AUTO_REFINE_CARDS = 50;
 
   const el = (id) => document.getElementById(id);
   const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
@@ -1568,27 +1595,137 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   }
 
   function normalizeUserContent(raw) {
-    const s = String(raw || '').trim();
+    const s = String(raw || '').replace(/\r\n?/g, '\n').trim();
     return s.startsWith('[STEERING] ') ? s.slice('[STEERING] '.length).trim() : s;
   }
 
-  function isOptimisticMatched(entries, opt) {
+  function isCompactionEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const kind = String(entry.kind || '');
+    if (kind === 'compaction_summary' || kind === 'compaction') return true;
+    return String(entry.content || '').startsWith('[NON-DESTRUCTIVE COMPACTION SUMMARY');
+  }
+
+  function isOptimisticMatched(entries, opt, consumedIds) {
     if (!opt || !Array.isArray(entries) || !entries.length) return false;
     let start = 0;
     if (opt.afterEntryId) {
-      const idx = entries.findIndex((e) => e.id === opt.afterEntryId);
+      const idx = entries.findIndex((e) => String(e.id || '') === String(opt.afterEntryId));
       start = idx >= 0 ? idx + 1 : Math.max(0, entries.length - 10);
     }
     const target = normalizeUserContent(opt.content);
+    const hasMention = /[@$#]/.test(target);
     for (let i = start; i < entries.length; i++) {
       const e = entries[i];
-      if ((e.role || 'assistant') !== 'user') continue;
+      if ((e.role || 'assistant') !== 'user' || isCompactionEntry(e)) continue;
+      const eid = (e.id !== undefined && e.id !== null && String(e.id)) ? String(e.id) : ('idx_' + i);
+      if (consumedIds && consumedIds.has(eid)) continue;
       const norm = normalizeUserContent(e.content);
-      if (norm === target || (target.includes('@') && norm.startsWith(target))) {
+      if (
+        norm === target ||
+        norm.startsWith(target + '\n') ||
+        (hasMention && norm.startsWith(target))
+      ) {
+        if (consumedIds) consumedIds.add(eid);
         return true;
       }
     }
     return false;
+  }
+
+  function formatToolOutputForDisplay(toolName, raw, depth = 0) {
+    const rawStr = String(raw || '');
+    const trimmed = rawStr.trim();
+    if (!trimmed) return { text: '', ok: null };
+    if (!trimmed.startsWith('{')) return { text: rawStr, ok: null };
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (_) {
+      return { text: rawStr, ok: null };
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return { text: rawStr, ok: null };
+    }
+
+    const hasError = typeof obj.error === 'string'
+      ? obj.error.trim().length > 0
+      : (obj.error !== undefined && obj.error !== null && obj.error !== false);
+    const hasBlocked = typeof obj.blocked_by === 'string' && obj.blocked_by.trim().length > 0;
+    let parsedOk = null;
+    if (obj.ok === false || hasError || hasBlocked) parsedOk = false;
+    else if (obj.ok === true) parsedOk = true;
+
+    if (parsedOk === false) {
+      const lines = [];
+      if (hasBlocked) lines.push(`[blocked by ${obj.blocked_by.trim()}]`);
+      if (hasError) {
+        lines.push(typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error, null, 2));
+      }
+      if (obj.output !== undefined && obj.output !== null) {
+        if (typeof obj.output === 'string') {
+          if (obj.output.trim()) lines.push(obj.output.replace(/\n$/, ''));
+        } else if (depth < 2) {
+          const nested = formatToolOutputForDisplay(toolName, JSON.stringify(obj.output), depth + 1).text;
+          if (nested) lines.push(nested);
+        } else {
+          lines.push(JSON.stringify(obj.output, null, 2));
+        }
+      }
+      if (typeof obj.stdout === 'string' && obj.stdout) lines.push(obj.stdout.replace(/\n$/, ''));
+      if (typeof obj.stderr === 'string' && obj.stderr) lines.push('stderr:\n' + obj.stderr.replace(/\n$/, ''));
+      if (typeof obj.exit_code === 'number') lines.push(`exit_code: ${obj.exit_code}`);
+      if (lines.length) return { text: lines.join('\n'), ok: false };
+      return { text: JSON.stringify(obj, null, 2), ok: false };
+    }
+
+    if ('stdout' in obj || 'stderr' in obj || 'exit_code' in obj) {
+      const parts = [];
+      if (typeof obj.exit_code === 'number') parts.push(`exit_code: ${obj.exit_code}`);
+      if (typeof obj.stdout === 'string' && obj.stdout) parts.push(obj.stdout.replace(/\n$/, ''));
+      if (typeof obj.stderr === 'string' && obj.stderr) parts.push('stderr:\n' + obj.stderr.replace(/\n$/, ''));
+      if (typeof obj.full_output_path === 'string' && obj.full_output_path) {
+        parts.push(`full_output_path: ${obj.full_output_path}`);
+      }
+      if (parts.length) return { text: parts.join('\n'), ok: parsedOk };
+    }
+
+    if (typeof obj.tagged === 'string') {
+      const hdr = (typeof obj.path === 'string' && obj.path) ? `# ${obj.path}\n` : '';
+      return { text: hdr + obj.tagged, ok: parsedOk };
+    }
+
+    if (typeof obj.content === 'string') {
+      const hdr = (typeof obj.uri === 'string' && obj.uri)
+        ? `# ${obj.uri}\n`
+        : ((typeof obj.path === 'string' && obj.path) ? `# ${obj.path}\n` : '');
+      return { text: hdr + obj.content, ok: parsedOk };
+    }
+
+    if (Array.isArray(obj.matches)) {
+      const hdrParts = [];
+      if (typeof obj.pattern === 'string' && obj.pattern) hdrParts.push(`pattern: ${obj.pattern}`);
+      hdrParts.push(`${obj.matches.length} match${obj.matches.length === 1 ? '' : 'es'}${obj.truncated ? ' (truncated)' : ''}`);
+      const mLines = obj.matches.map((m) => {
+        if (typeof m === 'string') return m;
+        if (m && typeof m === 'object') {
+          const loc = m.path
+            ? `${m.path}${m.anchor ? ':' + m.anchor : (m.line !== undefined ? ':' + m.line : '')}`
+            : '';
+          const txt = m.text !== undefined ? String(m.text) : JSON.stringify(m);
+          return loc ? `${loc} ${txt}` : txt;
+        }
+        return String(m);
+      });
+      return { text: [hdrParts.join(' · '), ...mLines].join('\n'), ok: parsedOk };
+    }
+
+    if (typeof obj.diff === 'string' && obj.diff.trim()) {
+      const hdr = (typeof obj.path === 'string' && obj.path) ? `# ${obj.path}\n` : '';
+      return { text: hdr + obj.diff.replace(/\n$/, ''), ok: parsedOk };
+    }
+
+    return { text: JSON.stringify(obj, null, 2), ok: parsedOk };
   }
 
   function isAutoRefineEntry(entry) {
@@ -1601,10 +1738,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function normalizeAutoRefinePayload(p, fallbackId) {
     const src = (p && typeof p === 'object') ? p : {};
     const iteration = typeof src.iteration === 'number' ? src.iteration
+      : (typeof src.pass === 'number' ? src.pass
       : (typeof src.round === 'number' ? src.round
-      : (typeof src.attempt === 'number' ? src.attempt : null));
+      : (typeof src.attempt === 'number' ? src.attempt : null)));
     const maxIterations = typeof src.max_iterations === 'number' ? src.max_iterations
-      : (typeof src.max_rounds === 'number' ? src.max_rounds : null);
+      : (typeof src.max_passes === 'number' ? src.max_passes
+      : (typeof src.max_rounds === 'number' ? src.max_rounds : null));
     const verifier = String(src.verifier || src.command || src.name || '').trim();
     const rawStatus = String(src.status || src.phase || src.outcome || '').trim();
     const ok = typeof src.ok === 'boolean' ? src.ok
@@ -1642,7 +1781,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       ? '#' + r.iteration + (r.max_iterations ? '/' + r.max_iterations : '')
       : '';
     const detailCombined = [r.verifier_output, r.diff].filter(Boolean).join('\n');
-    const lines = typeof r.output_lines === 'number'
+    const lines = (typeof r.output_lines === 'number' && r.output_lines > 0)
       ? r.output_lines
       : countLines(detailCombined || r.summary);
     const parts = ['◆ Auto-refine' + (iterLabel ? ' ' + iterLabel : '')];
@@ -1651,12 +1790,13 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (lines > 0) parts.push(formatLineCount(lines));
     parts.push('Ctrl+O');
     const stLower = String(r.status || '').toLowerCase();
-    const isErr = r.ok === false || stLower === 'failed' || stLower === 'error' || stLower === 'rejected';
-    const isOk = r.ok === true || stLower === 'passed' || stLower === 'fixed' || stLower === 'converged' || stLower === 'ok';
+    const isActive = stLower === 'running' || stLower === 'verifying' || stLower === 'checking' || stLower === 'retrying';
+    const isErr = !isActive && (r.ok === false || stLower === 'failed' || stLower === 'error' || stLower === 'rejected' || stLower === 'stopped');
+    const isOk = !isActive && !isErr && (r.ok === true || stLower === 'passed' || stLower === 'fixed' || stLower === 'converged' || stLower === 'distilled' || stLower === 'ok');
     const cls = 't-label ' + (isErr ? 't-err' : (isOk ? 't-ok' : 't-refine'));
     const rightText = r.elapsed_ms !== null
       ? `${r.elapsed_ms}ms`
-      : (stLower === 'running' || stLower === 'verifying' ? 'running' : formatMsgTime(r.ts));
+      : (isActive ? stLower : formatMsgTime(r.ts));
     return { leftText: parts.join(' · '), cls, rightText };
   }
 
@@ -2019,11 +2159,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         }
       }
       const displayEntries = committed.slice();
-      if (s.optimisticUserMsg && !isOptimisticMatched(committed, s.optimisticUserMsg)) {
+      const matchedEntryIds = new Set();
+      if (s.optimisticUserMsg && !isOptimisticMatched(committed, s.optimisticUserMsg, matchedEntryIds)) {
         displayEntries.push(s.optimisticUserMsg);
       }
       for (const st of (s.optimisticSteers || [])) {
-        if (!isOptimisticMatched(committed, st)) {
+        if (!isOptimisticMatched(committed, st, matchedEntryIds)) {
           displayEntries.push(st);
         }
       }
@@ -2053,19 +2194,37 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
             String(entry.id || 'entry_refine'),
           );
           entriesEl.appendChild(buildAutoRefineCardEl(norm, expanded));
+        } else if (isCompactionEntry(entry)) {
+          const card = mk('div', 'msg compaction');
+          const det = document.createElement('details');
+          const sum = document.createElement('summary');
+          const contentText = String(entry.content || '');
+          const lineCount = countLines(contentText);
+          const leftLabel = lineCount > 0
+            ? `◆ Context compacted · ${formatLineCount(lineCount)}`
+            : '◆ Context compacted';
+          sum.appendChild(mk('span', '', leftLabel));
+          const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
+          const tsLabel = formatMsgTime(entry.timestamp_ms || meta.timestamp_ms || entry.ts);
+          const rightLabel = tsLabel || (entry.id ? String(entry.id).slice(0, 10) : '');
+          if (rightLabel) sum.appendChild(mk('span', 'mono', rightLabel));
+          det.appendChild(sum);
+          if (contentText) det.appendChild(mk('pre', 'code-pre', contentText));
+          card.appendChild(det);
+          entriesEl.appendChild(card);
         } else if (role === 'tool') {
           const det = mk('details', 'tool-details');
           det.open = expanded;
           const sum = document.createElement('summary');
           const meta = (entry.meta && typeof entry.meta === 'object') ? entry.meta : {};
           const tname = meta.tool_name || meta.name || 'tool';
-          const ok = meta.ok !== false;
-          const fullOut = (typeof meta.output_full === 'string' && meta.output_full)
+          const rawOut = (typeof meta.output_full === 'string' && meta.output_full)
             ? meta.output_full
             : String(entry.content || '');
-          const lineCount = typeof meta.output_lines === 'number'
-            ? meta.output_lines
-            : countLines(fullOut);
+          const formatted = formatToolOutputForDisplay(tname, rawOut);
+          const displayOut = formatted.text;
+          const ok = meta.ok !== false && formatted.ok !== false;
+          const lineCount = countLines(displayOut);
           const icon = ok ? '✓ ' : '✗ ';
           const summaryLabel = `${icon}${tname} · ${formatLineCount(lineCount)} · Ctrl+O`;
           sum.appendChild(mk('span', 't-label ' + (ok ? 't-ok' : 't-err'), summaryLabel));
@@ -2074,7 +2233,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
             : (entry.id ? String(entry.id).slice(0, 10) : '');
           if (rightLabel) sum.appendChild(mk('span', 'mono t-meta', rightLabel));
           det.appendChild(sum);
-          det.appendChild(mk('pre', 'code-pre', fullOut));
+          det.appendChild(mk('pre', 'code-pre', displayOut));
           const wrap = mk('div', 'msg tool');
           wrap.appendChild(det);
           entriesEl.appendChild(wrap);
@@ -2702,13 +2861,19 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function syncAllToolDetailsOpen(expand) {
     const tl = el('timeline');
+    const wasScrolledAway = userScrolledAway;
     const savedScrollTop = tl ? tl.scrollTop : 0;
     const isOpen = Boolean(expand);
     document.querySelectorAll('#timeline-entries details.tool-details, #stream-leaf details.tool-details').forEach((det) => {
       det.open = isOpen;
     });
-    if (tl && userScrolledAway) {
-      tl.scrollTop = savedScrollTop;
+    if (tl) {
+      if (wasScrolledAway) {
+        tl.scrollTop = savedScrollTop;
+      } else {
+        userScrolledAway = false;
+        scrollTimelineIfPinned();
+      }
     }
   }
 
@@ -2744,11 +2909,11 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       entry = { det, left, right, pre };
       nodes.toolNodes.set(t.call_id, entry);
     }
-    const bodyOut = t.output_full || t.output_preview || '';
-    const detailText = [t.args_preview, t.summary, t.diff, bodyOut].filter(Boolean).join('\n');
-    const lineCount = typeof t.output_lines === 'number'
-      ? t.output_lines
-      : countLines(bodyOut || detailText);
+    const rawBodyOut = t.output_full || t.output_preview || '';
+    const formattedOut = rawBodyOut ? formatToolOutputForDisplay(t.name, rawBodyOut).text : '';
+    const includeDiff = t.diff && (!formattedOut || !formattedOut.includes(t.diff));
+    const detailText = [t.args_preview, t.summary, includeDiff ? t.diff : '', formattedOut].filter(Boolean).join('\n');
+    const lineCount = countLines(formattedOut || detailText);
     const icon = !t.done ? '⋯ ' : (t.ok ? '✓ ' : '✗ ');
     entry.left.className = 't-label ' + (!t.done ? 't-run' : (t.ok ? 't-ok' : 't-err'));
     entry.left.textContent = t.done
@@ -2815,12 +2980,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
     if (connectingClient) { connectingClient.close(); connectingClient = null; }
     if (activeClient) { activeClient.close(); activeClient = null; }
+    lastServerEntryId = '';
+    lastTurnFinishedSyncAt = 0;
+    syncPendingOpts = null;
     store.update({ transport: 'connecting', transportError: '' });
     const client = new ArahE2eeClient(wsUrl, clean, {
       onEvent: handleLiveEvent,
       onClose: (intentional) => {
         if (connectingClient === client) connectingClient = null;
         if (activeClient === client) activeClient = null;
+        lastServerEntryId = '';
+        lastTurnFinishedSyncAt = 0;
+        syncPendingOpts = null;
         store.update({
           transport: intentional ? 'disconnected' : 'error',
           transportError: intentional ? '' : 'E2EE connection closed. Re-enter token to reconnect.',
@@ -2913,8 +3084,25 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     ) {
       const item = normalizeAutoRefinePayload(p, 'refine_' + activeRefines.length);
       const idx = activeRefines.findIndex((r) => r.key === item.key);
-      if (idx >= 0) activeRefines[idx] = { ...activeRefines[idx], ...item };
-      else activeRefines.push(item);
+      if (idx >= 0) {
+        const prev = activeRefines[idx];
+        const mergedOutput = item.verifier_output || prev.verifier_output || '';
+        const mergedDiff = item.diff || prev.diff || '';
+        const mergedLines = (typeof item.output_lines === 'number' && item.output_lines > 0)
+          ? item.output_lines
+          : ((typeof prev.output_lines === 'number' && prev.output_lines > 0) ? prev.output_lines : null);
+        activeRefines[idx] = {
+          ...prev,
+          ...item,
+          verifier_output: mergedOutput,
+          diff: mergedDiff,
+          output_lines: mergedLines,
+          verifier: item.verifier || prev.verifier || '',
+          summary: item.summary || prev.summary || '',
+        };
+      } else {
+        activeRefines.push(item);
+      }
       upsertStreamAutoRefineCard(idx >= 0 ? activeRefines[idx] : item);
     } else if (topic === 'gate.opened' || topic === 'gate.decided') {
       syncGates();
@@ -2952,27 +3140,82 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         noticeBanner: 'Follow-up queued: ' + String(p.text || '').slice(0, 80),
         noticeTone: '',
       });
-    } else if (topic === 'session.updated' || topic === 'turn.completed') {
+    } else if (topic === 'turn.completed') {
       const completedRefines = activeRefines.slice();
       resetStreamLeaf();
-      syncAllData({ turnFinished: topic === 'turn.completed', completedRefines });
+      syncAllData({ turnFinished: true, completedRefines });
+    } else if (topic === 'session.updated') {
+      if (store.getSnapshot().turnRunning) {
+        syncAllData({ turnFinished: false });
+      } else {
+        const completedRefines = activeRefines.slice();
+        resetStreamLeaf();
+        syncAllData({ turnFinished: false, completedRefines });
+      }
     }
+  }
+
+  function mergeSyncOpts(a, b) {
+    const refA = Array.isArray(a && a.completedRefines) ? a.completedRefines : [];
+    const refB = Array.isArray(b && b.completedRefines) ? b.completedRefines : [];
+    return {
+      turnFinished: Boolean((a && a.turnFinished) || (b && b.turnFinished)),
+      completedRefines: (refA.length || refB.length) ? [...refA, ...refB] : [],
+    };
   }
 
   async function syncAllData(opts = {}) {
     if (!activeClient) return;
+    const safeOpts = (opts && typeof opts === 'object' && !(typeof Event !== 'undefined' && opts instanceof Event))
+      ? opts
+      : {};
+    const hasRefines = Array.isArray(safeOpts.completedRefines) && safeOpts.completedRefines.length > 0;
+    if (syncInFlight) {
+      if (safeOpts.turnFinished && syncInFlightTurnFinished && !hasRefines) {
+        return syncInFlight;
+      }
+      syncPendingOpts = syncPendingOpts ? mergeSyncOpts(syncPendingOpts, safeOpts) : safeOpts;
+      return syncInFlight;
+    }
+    if (safeOpts.turnFinished && !hasRefines && (Date.now() - lastTurnFinishedSyncAt) < 250) {
+      return;
+    }
+    syncInFlightTurnFinished = Boolean(safeOpts.turnFinished);
+    syncInFlight = (async () => {
+      try {
+        await runSyncAllDataOnce(safeOpts);
+        if (safeOpts.turnFinished) {
+          lastTurnFinishedSyncAt = Date.now();
+        }
+      } finally {
+        const nextOpts = syncPendingOpts;
+        syncPendingOpts = null;
+        syncInFlight = null;
+        syncInFlightTurnFinished = false;
+        if (nextOpts && activeClient) {
+          await syncAllData(nextOpts);
+        }
+      }
+    })();
+    return syncInFlight;
+  }
+
+  async function runSyncAllDataOnce(opts = {}) {
+    const client = activeClient;
+    if (!client) return;
     const results = await Promise.allSettled([
-      activeClient.call('doctor', {}),
-      activeClient.call('list_sessions', {}),
-      activeClient.call('list_gates', {}),
-      activeClient.call('list_guards', {}),
-      activeClient.call('workspace_diff', {}),
-      activeClient.call('list_proof_bundles', {}),
-      activeClient.call('byos_status', {}),
-      activeClient.call('list_models', {}),
-      activeClient.call('list_files', { limit: 120 }),
-      activeClient.call('agent.list', {}),
+      client.call('doctor', {}),
+      client.call('list_sessions', {}),
+      client.call('list_gates', {}),
+      client.call('list_guards', {}),
+      client.call('workspace_diff', {}),
+      client.call('list_proof_bundles', {}),
+      client.call('byos_status', {}),
+      client.call('list_models', {}),
+      client.call('list_files', { limit: 120 }),
+      client.call('agent.list', {}),
     ]);
+    if (client !== activeClient) return;
     const val = (i) => (results[i] && results[i].status === 'fulfilled' ? results[i].value : null);
     const doc = val(0);
     const sessions = val(1);
@@ -2991,9 +3234,17 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     let entries = cur.entries;
     if (activeId) {
       try {
-        const er = await activeClient.call('get_session_entries', { session_id: activeId, limit: 80 });
+        const er = await client.call('get_session_entries', { session_id: activeId, limit: 80 });
+        if (client !== activeClient) return;
         if (er && Array.isArray(er.entries)) entries = er.entries;
       } catch (_) {}
+    }
+    if (sessionChanged) {
+      lastServerEntryId = (entries.length && entries[entries.length - 1].id)
+        ? String(entries[entries.length - 1].id)
+        : '';
+    } else if (entries.length && entries[entries.length - 1].id) {
+      lastServerEntryId = String(entries[entries.length - 1].id);
     }
     const latest = store.getSnapshot();
     const patch = {
@@ -3008,11 +3259,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       patch.optimisticUserMsg = null;
       patch.optimisticSteers = [];
     } else {
-      if (latest.optimisticUserMsg && isOptimisticMatched(entries, latest.optimisticUserMsg)) {
+      const matchedEntryIds = new Set();
+      if (latest.optimisticUserMsg && isOptimisticMatched(entries, latest.optimisticUserMsg, matchedEntryIds)) {
         patch.optimisticUserMsg = null;
       }
       if (Array.isArray(latest.optimisticSteers) && latest.optimisticSteers.length) {
-        const remaining = latest.optimisticSteers.filter((st) => !isOptimisticMatched(entries, st));
+        const remaining = latest.optimisticSteers.filter((st) => !isOptimisticMatched(entries, st, matchedEntryIds));
         if (remaining.length !== latest.optimisticSteers.length) {
           patch.optimisticSteers = remaining;
         }
@@ -3033,7 +3285,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
             merged.push({ ...r, _afterEntryId: anchorId, _dedupKey: dk });
           }
         }
-        patch.autoRefineCards = merged;
+        patch.autoRefineCards = merged.length > MAX_AUTO_REFINE_CARDS
+          ? merged.slice(-MAX_AUTO_REFINE_CARDS)
+          : merged;
       }
     }
     if (doc && doc.provider) {
@@ -3168,11 +3422,16 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     try {
       await activeClient.call('switch_session', { session_id: sessionId });
       const res = await activeClient.call('get_session_entries', { session_id: sessionId, limit: 80 });
+      const fetchedEntries = (res && Array.isArray(res.entries)) ? res.entries : [];
+      lastServerEntryId = (fetchedEntries.length && fetchedEntries[fetchedEntries.length - 1].id)
+        ? String(fetchedEntries[fetchedEntries.length - 1].id)
+        : '';
+      lastTurnFinishedSyncAt = 0;
       userScrolledAway = false;
       resetStreamLeaf();
       store.update({
         activeSessionId: sessionId,
-        entries: (res && Array.isArray(res.entries)) ? res.entries : [],
+        entries: fetchedEntries,
         optimisticUserMsg: null,
         optimisticSteers: [],
         autoRefineCards: [],
@@ -3186,6 +3445,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     try {
       const created = await activeClient.call('create_session', {});
       const sid = created && created.session_id ? created.session_id : '';
+      lastServerEntryId = '';
+      lastTurnFinishedSyncAt = 0;
       userScrolledAway = false;
       resetStreamLeaf();
       store.update({
@@ -3219,7 +3480,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   async function handleAutoRefineCommand(mode) {
     const rpcMethod = mode === 'status' ? 'refine.status' : 'refine.configure';
-    const params = mode === 'status' ? {} : { enabled: mode === 'on' };
+    const params = mode === 'status' ? {} : { enabled: mode === 'on', turn_verification: mode === 'on' };
     try {
       const res = await activeClient.call(rpcMethod, params);
       const parts = [];
@@ -3232,9 +3493,18 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       } else {
         parts.push('ready');
       }
-      if (res && typeof res.max_iterations === 'number') parts.push(`max_iterations: ${res.max_iterations}`);
-      if (res && typeof res.verifier === 'string' && res.verifier) parts.push(`verifier: ${res.verifier}`);
+      const maxPasses = res && typeof res.max_passes === 'number'
+        ? res.max_passes
+        : (res && typeof res.max_iterations === 'number' ? res.max_iterations : null);
+      if (maxPasses !== null) parts.push(`max_passes: ${maxPasses}`);
+      if (res && Array.isArray(res.verifier_commands)) {
+        const cmds = res.verifier_commands.map((c) => String(c || '').trim()).filter(Boolean);
+        parts.push(cmds.length ? `verifiers: ${cmds.join(', ')}` : 'verifiers: none');
+      } else if (res && typeof res.verifier === 'string' && res.verifier) {
+        parts.push(`verifier: ${res.verifier}`);
+      }
       if (res && typeof res.mode === 'string' && res.mode) parts.push(`mode: ${res.mode}`);
+      if (res && typeof res.revision_count === 'number') parts.push(`revisions: ${res.revision_count}`);
       store.update({
         noticeBanner: 'Auto-refine: ' + parts.join(' · '),
         noticeTone: 'ok',
@@ -3338,6 +3608,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         return true;
       }
       clearDraft();
+      const curEntries = store.getSnapshot().entries;
+      if (Array.isArray(curEntries) && curEntries.length && curEntries[curEntries.length - 1].id) {
+        lastServerEntryId = String(curEntries[curEntries.length - 1].id);
+      }
       resetStreamLeaf();
       userScrolledAway = false;
       store.update({
@@ -3369,6 +3643,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     if (!activeClient) return;
     const snap = store.getSnapshot();
     const lastEntry = snap.entries.length ? snap.entries[snap.entries.length - 1] : null;
+    const afterEntryId = (lastEntry && lastEntry.id) ? String(lastEntry.id) : lastServerEntryId;
     const optId = 'opt_s_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     const optSteer = {
       id: optId,
@@ -3376,7 +3651,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       content: text,
       ts: Date.now(),
       badge: asFollowup ? 'Queued' : 'Steered',
-      afterEntryId: lastEntry && lastEntry.id ? String(lastEntry.id) : '',
+      afterEntryId,
       _optimistic: true,
     };
     inp.value = '';
@@ -3424,19 +3699,21 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
 
     const lastEntry = s.entries.length ? s.entries[s.entries.length - 1] : null;
+    const afterEntryId = (lastEntry && lastEntry.id) ? String(lastEntry.id) : lastServerEntryId;
     const optimisticUserMsg = {
       id: 'opt_' + Date.now(),
       role: 'user',
       content: text,
       ts: Date.now(),
       badge: '',
-      afterEntryId: lastEntry && lastEntry.id ? String(lastEntry.id) : '',
+      afterEntryId,
       _optimistic: true,
     };
 
     inp.value = '';
     resizeComposer();
     userScrolledAway = false;
+    lastTurnFinishedSyncAt = 0;
     store.update({
       turnRunning: true,
       noticeBanner: '',
@@ -3545,7 +3822,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   });
   el('new-session-btn').addEventListener('click', createNewSession);
   el('toggle-outputs-btn').addEventListener('click', () => toggleOutputsExpanded());
-  el('refresh-all-btn').addEventListener('click', syncAllData);
+  el('refresh-all-btn').addEventListener('click', () => syncAllData());
   el('send-btn').addEventListener('click', sendPrompt);
   el('steer-btn').addEventListener('click', () => sendLiveSteer(false));
   el('queue-btn').addEventListener('click', () => sendLiveSteer(true));
@@ -3685,7 +3962,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       if (store.getSnapshot().paletteOpen) closePalette(); else openPalette();
       return;
     }
-    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'o') {
+    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o') {
       e.preventDefault();
       toggleOutputsExpanded();
       return;
@@ -3839,7 +4116,7 @@ pub const MCP_APP_HTML: &str = r###"<!DOCTYPE html>
         }
       });
       postRpc('ui/initialize', {
-        appInfo: { name: 'arah-agent-console', version: '0.5.0' },
+        appInfo: { name: 'arah-agent-console', version: '0.5.1' },
         appCapabilities: {},
         protocolVersion: '2026-01-26'
       }).then((res) => {

@@ -25,7 +25,7 @@ pub use context_mgr::{
 };
 pub use continual::{
     AutoRefineEvent, AutoRefineTriggerState, ContinualHarness, EntryKind, EntryScope,
-    HarnessRevision, capture_worktree_fingerprint,
+    HarnessRevision, capture_workspace_fingerprint, capture_worktree_fingerprint,
 };
 pub use edit::{
     HashlineEditOp, HashlineEditOutcome, HashlineEditor, compute_line_tag, format_tagged_lines,
@@ -85,7 +85,7 @@ mod tests {
 
         // Update title with multi-byte UTF-8 + newlines -> file length must NOT change!
         store
-            .set_title_o1("🚀 Experiment\nAlpha — 日本語テスト".repeat(6).as_str())
+            .set_title_o1("🚀 Experiment\nAlpha - 日本語テスト".repeat(6).as_str())
             .unwrap();
         let file_len_after = fs::metadata(store.path()).unwrap().len();
         assert_eq!(file_len_before, file_len_after);
@@ -961,11 +961,15 @@ mod tests {
         let fp2 = capture_worktree_fingerprint(&ws).expect("noop fingerprint");
         assert_eq!(fp1, fp2);
 
-        // Internal state & build directories must NOT perturb the worktree fingerprint
+        // Internal state, build, and Python cache directories must NOT perturb the worktree fingerprint
         fs::create_dir_all(ws.join(".arah-agent")).unwrap();
         fs::write(ws.join(".arah-agent/continual_history.jsonl"), "noise\n").unwrap();
         fs::create_dir_all(ws.join("target")).unwrap();
         fs::write(ws.join("target/artifact.bin"), "noise\n").unwrap();
+        fs::create_dir_all(ws.join(".pytest_cache")).unwrap();
+        fs::write(ws.join(".pytest_cache/README.md"), "cache\n").unwrap();
+        fs::create_dir_all(ws.join("__pycache__")).unwrap();
+        fs::write(ws.join("__pycache__/mod.pyc"), "pyc\n").unwrap();
         assert_eq!(
             capture_worktree_fingerprint(&ws).as_deref(),
             Some(fp1.as_str())
@@ -1001,7 +1005,9 @@ mod tests {
         assert!(st.should_distill_now(301_000, 300_000, None));
 
         assert_eq!(st.bump_branch_version(), 1);
+        assert_eq!(st.last_distill_ms, 0);
         assert!(!st.is_duplicate_digest(&d1));
+        assert!(st.should_distill_now(100_000, 300_000, None));
 
         let hits: Vec<bool> = (0..6).map(|_| st.record_settled_turn(3)).collect();
         assert_eq!(hits, vec![false, false, true, false, false, true]);
@@ -1191,6 +1197,20 @@ mod tests {
             *phases.lock().unwrap(),
             vec!["checking", "retrying", "checking", "passed", "distilled"]
         );
+        assert!(out.auto_refine_events.iter().all(|e| e.pass >= 1));
+        assert_eq!(
+            out.auto_refine_events
+                .iter()
+                .map(|e| (e.phase.as_str(), e.pass))
+                .collect::<Vec<_>>(),
+            vec![
+                ("checking", 1),
+                ("retrying", 1),
+                ("checking", 2),
+                ("passed", 2),
+                ("distilled", 2),
+            ]
+        );
         {
             let ends = tool_ends.lock().unwrap();
             assert_eq!(ends.len(), 1);
@@ -1204,6 +1224,18 @@ mod tests {
             saved_msgs.iter().any(|m| m.role == "user"
                 && m.content.contains("[AUTO-REFINE VERIFIER FAILED pass 1/2]"))
         );
+        assert!(session.read().unwrap().entries().iter().any(|e| {
+            e.role == "user"
+                && e.content.contains("[AUTO-REFINE VERIFIER FAILED pass 1/2]")
+                && e.metadata
+                    .get("auto_refine")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && e.metadata
+                    .get("internal")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        }));
         assert!(
             continual
                 .read()
@@ -1353,6 +1385,329 @@ mod tests {
                 .auto_refine_events
                 .iter()
                 .any(|e| e.phase == "stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn iter2_tool_display_formatter_and_loop_tool_end_multiline_metadata() {
+        let stdout_50 = (1..=50)
+            .map(|i| format!("output line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shell_json = serde_json::json!({
+            "exit_code": 0,
+            "stdout": stdout_50,
+            "stderr": "",
+            "timed_out": false
+        });
+        let formatted = arah_types::format_tool_output_for_display("shell_run", &shell_json, None);
+        assert_eq!(formatted.lines().count(), 50);
+
+        let stored_text = serde_json::to_string(&shell_json).unwrap();
+        let stored_fmt = arah_types::format_stored_tool_text_for_display("shell_run", &stored_text);
+        assert_eq!(stored_fmt.lines().count(), 50);
+
+        let err_shell = serde_json::json!({
+            "exit_code": 1,
+            "stdout": "line a\nline b",
+            "stderr": "fatal error",
+            "timed_out": false
+        });
+        let err_fmt = arah_types::format_tool_output_for_display("shell_run", &err_shell, None);
+        assert!(err_fmt.contains("line a\nline b"));
+        assert!(err_fmt.contains("[stderr]\nfatal error"));
+        assert!(err_fmt.contains("[exit_code: 1]"));
+
+        // End-to-end through AgentLoop: ToolEnd emits output_lines == 50 and SessionStore
+        // persists ok, elapsed_ms, and output_lines metadata while keeping compact model JSON.
+        let tmp = TempDir::new().unwrap();
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        let shell_payload = shell_json.clone();
+        pipe.register_tool(
+            ToolSpec {
+                name: "shell_run".into(),
+                description: "mock shell".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(move |_| {
+                let val = shell_payload.clone();
+                Box::pin(async move { Ok(val) })
+            }),
+        )
+        .unwrap();
+
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_shell".into(),
+                    name: "shell_run".into(),
+                    arguments: serde_json::json!({"command": "seq 1 50"}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("Done running shell command."),
+        ]));
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess"), Some("s_fmt"), "fmt").unwrap(),
+        ));
+        let observed_lines = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+        let obs_c = Arc::clone(&observed_lines);
+
+        let mut agent = AgentLoop::new(
+            Config::default(),
+            provider,
+            pipe,
+            Arc::clone(&session),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("blobs"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_stream_sink(Arc::new(move |ev| {
+            if let StreamEvent::ToolEnd {
+                output_lines,
+                output_full,
+                ..
+            } = ev
+            {
+                obs_c.lock().unwrap().push((output_lines, output_full));
+            }
+        }));
+
+        let _ = agent.run_turn("run seq", None).await.unwrap();
+        let obs = observed_lines.lock().unwrap();
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].0, 50);
+        assert!(
+            obs[0]
+                .1
+                .as_deref()
+                .is_some_and(|s| s.starts_with("output line 1\noutput line 2"))
+        );
+
+        let store = session.read().unwrap();
+        let tool_entry = store
+            .entries()
+            .iter()
+            .find(|e| e.role == "tool")
+            .expect("persisted tool entry");
+        assert_eq!(
+            tool_entry
+                .metadata
+                .get("ok")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            tool_entry
+                .metadata
+                .get("elapsed_ms")
+                .and_then(serde_json::Value::as_u64)
+                .is_some()
+        );
+        assert_eq!(
+            tool_entry
+                .metadata
+                .get("output_lines")
+                .and_then(serde_json::Value::as_u64),
+            Some(50)
+        );
+    }
+
+    #[tokio::test]
+    async fn iter2_auto_refine_verifier_blocked_by_monotonic_guard_and_nongit_antispin() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Mode 1A verifier command MUST be blocked by a registered MonotonicGuard.
+        let ws_guard = tmp.path().join("ws_guard");
+        fs::create_dir_all(&ws_guard).unwrap();
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.add_monotonic_guard(
+            "deny_touch_verifier",
+            Arc::new(|req| {
+                let is_blocked = req.name == "shell_run"
+                    && req
+                        .arguments
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|c| c.contains("touch"));
+                Box::pin(async move {
+                    if is_blocked {
+                        Ok(GuardVerdict::Block(
+                            "touch forbidden by policy guard".into(),
+                        ))
+                    } else {
+                        Ok(GuardVerdict::Allow)
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+        let mut guard_cfg = Config::default();
+        guard_cfg.loop_cfg.auto_refine_turn_verification = true;
+        guard_cfg.loop_cfg.auto_refine_verifier_commands = vec!["touch leaked.flag".into()];
+
+        let mut guard_agent = AgentLoop::new(
+            guard_cfg,
+            Arc::new(MockProvider::new(vec![ModelResponse::text_only("Done.")])),
+            pipe,
+            Arc::new(RwLock::new(
+                SessionStore::open_or_create(tmp.path().join("sess_g"), Some("s_g"), "g").unwrap(),
+            )),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b_g"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws_guard, true, Vec::new());
+
+        let guard_out = guard_agent.run_turn("Verify", None).await.unwrap();
+        assert!(!ws_guard.join("leaked.flag").exists());
+        assert!(guard_out.auto_refine_events.iter().any(|e| {
+            e.phase == "stopped"
+                && !e.verifier_passed
+                && e.summary.contains("deny_touch_verifier")
+                && e.summary.contains("touch forbidden by policy guard")
+        }));
+
+        // 2. Non-git workspace stops immediately on unchanged workspace anti-spin.
+        let ws_nongit = tmp.path().join("ws_nongit");
+        fs::create_dir_all(&ws_nongit).unwrap();
+        fs::write(ws_nongit.join("main.txt"), "hello\n").unwrap();
+        assert!(capture_worktree_fingerprint(&ws_nongit).is_none());
+        assert!(capture_workspace_fingerprint(&ws_nongit).is_some());
+
+        let mut nongit_cfg = Config::default();
+        nongit_cfg.loop_cfg.auto_refine_turn_verification = true;
+        nongit_cfg.loop_cfg.auto_refine_max_passes = 4;
+        nongit_cfg.loop_cfg.auto_refine_verifier_commands = vec!["test -f never_created.ok".into()];
+
+        let mut nongit_agent = AgentLoop::new(
+            nongit_cfg,
+            Arc::new(MockProvider::new(vec![
+                ModelResponse::text_only("Attempt 1."),
+                ModelResponse::text_only("Attempt 2 without edits."),
+                ModelResponse::text_only("Should never execute."),
+            ])),
+            Arc::new(ToolExecutionPipeline::new(None)),
+            Arc::new(RwLock::new(
+                SessionStore::open_or_create(tmp.path().join("sess_ng"), Some("s_ng"), "ng")
+                    .unwrap(),
+            )),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b_ng"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws_nongit, true, Vec::new());
+
+        let nongit_out = nongit_agent.run_turn("Try non-git", None).await.unwrap();
+        assert_eq!(nongit_out.turns_executed, 2);
+        assert_eq!(nongit_out.auto_refine_passes, 1);
+        assert!(
+            nongit_out
+                .auto_refine_events
+                .iter()
+                .any(|e| e.phase == "stopped" && e.summary.contains("unchanged"))
+        );
+    }
+
+    #[tokio::test]
+    async fn iter2_auto_refine_ok_stripped_before_session_persistence_and_internal_meta() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_meta");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.loop_cfg.auto_refine_turn_verification = true;
+        cfg.loop_cfg.auto_refine_verifier_commands.clear();
+
+        let initial_answer = format!("Detailed answer: {}", "B".repeat(220));
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        pipe.register_tool(
+            ToolSpec {
+                name: "quick_read".into(),
+                description: "read only check".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "core".into(),
+            },
+            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"content": "verified"})) })),
+        )
+        .unwrap();
+
+        // Turn 1 produces initial_answer (>200 chars -> triggers Mode 1B self-review).
+        // Turn 2 emits interim tool narration + tool call.
+        // Turn 3 replies ONLY `[AUTO_REFINE_OK]` -> stripped before SessionStore persistence
+        // and restores `initial_answer` (NOT the interim tool narration).
+        let provider = Arc::new(MockProvider::new(vec![
+            ModelResponse::text_only(initial_answer.clone()),
+            ModelResponse {
+                content: "Checking file before confirming...".into(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c_chk".into(),
+                    name: "quick_read".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("[AUTO_REFINE_OK]"),
+        ]));
+
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path().join("sess_m"), Some("s_m"), "m").unwrap(),
+        ));
+        let mut agent = AgentLoop::new(
+            cfg,
+            provider,
+            pipe,
+            Arc::clone(&session),
+            Arc::new(RwLock::new(TapeStore::new(tmp.path().join("b_m"), 1024))),
+            ContextManager::new("Stable prefix.", 64_000, 0.8),
+            Arc::new(RwLock::new(TtsrEngine::new())),
+            None,
+        )
+        .with_auto_refine_env(&ws, true, Vec::new());
+
+        let out = agent.run_turn("Summarize and check", None).await.unwrap();
+        assert_eq!(out.final_response, initial_answer);
+        assert!(!out.final_response.contains("[AUTO_REFINE_OK]"));
+
+        let store = session.read().unwrap();
+        assert!(
+            !store
+                .entries()
+                .iter()
+                .any(|e| e.role == "assistant" && e.content.contains("[AUTO_REFINE_OK]"))
+        );
+        let review_entry = store
+            .entries()
+            .iter()
+            .find(|e| e.role == "user" && e.content.contains("[AUTO-REFINE REVIEW"))
+            .expect("persisted internal auto-refine review prompt");
+        assert_eq!(
+            review_entry
+                .metadata
+                .get("auto_refine")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            review_entry
+                .metadata
+                .get("internal")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
         );
     }
 }
