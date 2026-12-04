@@ -32,11 +32,12 @@ use arah_remote::RunningDaemon;
 use arah_tape::ProofCarryingBundle;
 use arah_tui::{
     AutocompletePopup, BRAILLE_SPINNER, CompletionTrigger, ComposerState, DockFrame, InlineDock,
-    NonBlockingRenderer, ResolvedTheme, SelectItem, SelectorState, TerminalGuard,
-    build_composer_dock_frame_bounded, builtin_slash_commands, ghost_arg_hint, normalize_crlf,
-    osc7_cwd, osc8_hyperlink, osc9_4_progress, osc7501_program_status, render_markdown,
-    render_tool_card, render_unified_diff, render_user_message, render_welcome_header,
-    run_inline_selector, terminal_size_clamped, truncate_to_width,
+    NonBlockingRenderer, ProofTier, ResolvedTheme, SelectItem, SelectorState, TerminalGuard,
+    build_composer_dock_frame_bounded, builtin_slash_commands, emergency_restore_terminal,
+    ghost_arg_hint, normalize_crlf, osc7_cwd, osc8_hyperlink, osc9_4_progress,
+    osc7501_program_status, render_context_bar, render_markdown, render_tool_card,
+    render_unified_diff, render_user_message, render_welcome_header, run_inline_selector,
+    terminal_size_clamped, truncate_to_width,
 };
 
 use crate::app::ArahAgentApp;
@@ -211,9 +212,72 @@ pub fn expand_at_file_mentions(workspace: &Path, prompt: &str) -> (String, Vec<(
     }
 }
 
+/// Spawns a Unix `SIGTERM` + `SIGHUP` watcher that immediately restores cooked terminal
+/// mode via `emergency_restore_terminal()` and sets `stop_flag` so the TUI exits cleanly.
+fn spawn_termination_watcher() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let stop_c = Arc::clone(&stop);
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(s) = sighup.as_mut() {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+            stop_c.store(true, Ordering::SeqCst);
+            emergency_restore_terminal();
+        });
+    }
+    stop
+}
+
+/// Computes the honest 3-tier scientific verification badge for the current workspace:
+/// `Certified` ONLY if a valid offline-verified `arah-pce-v1` proof bundle exists;
+/// `Structural` if monotonic guards or live TapeStore drops are active; else `Unverified`.
+fn detect_workspace_proof_tier(
+    workspace: &Path,
+    guard_count: usize,
+    tape_drops: usize,
+) -> ProofTier {
+    let dir = workspace.join(".arah-agent").join("proof_bundles");
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(bundle) = serde_json::from_str::<ProofCarryingBundle>(&raw)
+                && bundle.verify_offline(None).valid
+            {
+                return ProofTier::Certified;
+            }
+        }
+    }
+    if guard_count > 0 || tape_drops > 0 {
+        ProofTier::Structural
+    } else {
+        ProofTier::Unverified
+    }
+}
+
 /// Standalone interactive TTY `/login` (`arah-agent login` when attached to a terminal).
 pub async fn run_standalone_login_tui(current: &ProviderConfig, theme_name: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
+    let _term_stop = spawn_termination_watcher();
     let mut stdout = io::stdout();
     let mut dock = InlineDock::new();
     let mut theme = ResolvedTheme::resolve_detected(theme_name);
@@ -225,6 +289,7 @@ pub async fn run_standalone_login_tui(current: &ProviderConfig, theme_name: &str
 /// Full raw-mode inline-viewport interactive TUI session (`arah-agent` / `arah-agent chat`).
 pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
     let guard = TerminalGuard::enter()?;
+    let term_stop = spawn_termination_watcher();
     let kitty_on = guard.kitty_enabled();
     let mut stdout = io::stdout();
     let mut dock = InlineDock::new();
@@ -305,7 +370,13 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         "Alt+Enter / Ctrl+J newline"
     };
 
+    let mut last_used_tokens: usize = 0;
+
     loop {
+        if term_stop.load(Ordering::SeqCst) {
+            dock.clear(&mut stdout)?;
+            break;
+        }
         if let Some((_, exp)) = &toast
             && Instant::now() >= *exp
         {
@@ -339,20 +410,31 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             .read()
             .map(|t| t.live_drop_uids().len())
             .unwrap_or(0);
+        let proof_tier = detect_workspace_proof_tier(&app.workspace, guard_ids.len(), tape_drops);
+        let pending_gates = app.services.dag.unresolved_gate_count().unwrap_or(0);
         let mut footer_left = format!(
-            "{} · {} · {} guards",
+            "{} · {} · {} · {} guards",
             app.config.profile.name,
+            proof_tier.plain_badge(),
             prov_short,
             guard_ids.len()
         );
         if tape_drops > 0 {
             footer_left.push_str(&format!(" · {tape_drops} tape"));
         }
+        if pending_gates > 0 {
+            footer_left.push_str(&format!(" · {pending_gates} gate(s) (/gates)"));
+        }
         if let Some(g) = &active_goal {
             footer_left.push_str(&format!(" · goal:{}", truncate_to_width(g, 20)));
         }
         let footer_right = if !last_tokens_label.is_empty() {
-            format!("{last_tokens_label} · / commands")
+            let ctx_bar = render_context_bar(
+                last_used_tokens,
+                app.config.loop_cfg.context_token_budget,
+                6,
+            );
+            format!("{ctx_bar} · {last_tokens_label}")
         } else {
             format!("/ commands · @ files · {newline_hint}")
         };
@@ -391,9 +473,21 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
 
         let mut submitted_line: Option<String> = None;
 
-        // Detect unbracketed burst paste: >= 4 rapid char/enter keys with an embedded Enter
-        let is_burst_paste = batch.len() >= 4
-            && batch.iter().all(|e| {
+        // Detect unbracketed multiline paste burst: >= 4 rapid keys with an EMBEDDED Enter
+        // (either >= 2 Enters, or an Enter followed by additional chars — never a single trailing Enter!).
+        let enter_positions: Vec<usize> = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                matches!(e, Event::Key(k) if k.code == KeyCode::Enter).then_some(i)
+            })
+            .collect();
+        let has_embedded_newline = enter_positions.len() >= 2
+            || enter_positions
+                .first()
+                .is_some_and(|&pos| pos + 1 < batch.len());
+        let is_burst_paste =
+            batch.len() >= 4 && has_embedded_newline && batch.iter().all(|e| {
                 matches!(
                     e,
                     Event::Key(k)
@@ -402,10 +496,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                             && !k.modifiers.contains(KeyModifiers::CONTROL)
                             && !k.modifiers.contains(KeyModifiers::ALT)
                 )
-            })
-            && batch
-                .iter()
-                .any(|e| matches!(e, Event::Key(k) if k.code == KeyCode::Enter));
+            });
 
         if is_burst_paste {
             let mut pasted = String::new();
@@ -996,6 +1087,161 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                         &format!("  {} Profile error: {e}", theme.error("✗")),
                     )?,
                 }
+            }
+            continue;
+        }
+        if line == "/verify" {
+            let doc = app.doctor_report().await;
+            let tape_n = app
+                .services
+                .tape
+                .read()
+                .map(|t| t.live_drop_uids().len())
+                .unwrap_or(0);
+            let tier = detect_workspace_proof_tier(&app.workspace, guard_ids.len(), tape_n);
+            let lean_ok = doc
+                .pointer("/lean4/available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let arah_ok = doc
+                .pointer("/venvs/arah/exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dm_ok = doc
+                .pointer("/venvs/demotic/exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pending_g = app.services.dag.unresolved_gate_count().unwrap_or(0);
+            let block = format!(
+                "\n  {}  {}\n  {} Profile: {} · Monotonic guards locked: {} · TapeStore drops: {}\n  {} OS Isolation (Arah): {} · Demotic Oracles: {} · Lean 4 Prover: {}\n  {} Pending Decision Gates: {} (type /gates to decide, /proof to audit bundles)\n",
+                theme.bold("Scientific Verification & Provenance"),
+                tier.styled_badge(&theme),
+                theme.muted("·"),
+                app.config.profile.name,
+                guard_ids.len(),
+                tape_n,
+                theme.muted("·"),
+                if arah_ok {
+                    theme.ok("ready (2-PID sandbox)")
+                } else {
+                    theme.dim("inactive")
+                },
+                if dm_ok {
+                    theme.ok("ready (SHA-256 oracles)")
+                } else {
+                    theme.dim("inactive")
+                },
+                if lean_ok {
+                    theme.ok("ready (#print axioms)")
+                } else {
+                    theme.dim("absent")
+                },
+                theme.muted("·"),
+                pending_g,
+            );
+            dock.commit_above(&mut stdout, &block)?;
+            continue;
+        }
+        if line == "/gates" {
+            match app.services.dag.list_gates(None) {
+                Ok(gates) if gates.is_empty() => {
+                    dock.commit_above(
+                        &mut stdout,
+                        &format!(
+                            "  {} No SQLite WAL Decision Gates recorded yet.",
+                            theme.muted("·")
+                        ),
+                    )?;
+                }
+                Ok(gates) => {
+                    let items: Vec<SelectItem> = gates
+                        .iter()
+                        .map(|g| SelectItem {
+                            id: g.gate_id.clone(),
+                            label: g.gate_id.clone(),
+                            badge: g
+                                .winner
+                                .clone()
+                                .map(|w| format!("✓ {w}"))
+                                .unwrap_or_else(|| "pending".into()),
+                            description: format!("[{}] {}", g.run_id, g.prompt),
+                        })
+                        .collect();
+                    let mut sel = SelectorState::new(
+                        "First-Write-Wins Decision Gates",
+                        "Select a pending gate to Approve or Reject atomically",
+                        items,
+                        true,
+                    );
+                    if let Some(picked) = run_inline_selector(
+                        &mut stdout,
+                        &mut dock,
+                        &mut theme,
+                        &mut sel,
+                        None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                    )? {
+                        let d_items = vec![
+                            SelectItem {
+                                id: "approve".into(),
+                                label: "Approve".into(),
+                                badge: "✓ allow".into(),
+                                description: format!("Atomically approve gate '{}'", picked.id),
+                            },
+                            SelectItem {
+                                id: "reject".into(),
+                                label: "Reject".into(),
+                                badge: "✗ deny".into(),
+                                description: format!("Atomically reject gate '{}'", picked.id),
+                            },
+                        ];
+                        let mut dsel = SelectorState::new(
+                            format!("Decide Gate: {}", picked.id),
+                            picked.description,
+                            d_items,
+                            false,
+                        );
+                        if let Some(dec) = run_inline_selector(
+                            &mut stdout,
+                            &mut dock,
+                            &mut theme,
+                            &mut dsel,
+                            None::<fn(&SelectItem, &mut ResolvedTheme)>,
+                        )? {
+                            match app
+                                .services
+                                .dag
+                                .decide_gate(&picked.id, &dec.id, "local_tui")
+                            {
+                                Ok((won, winner)) => dock.commit_above(
+                                    &mut stdout,
+                                    &format!(
+                                        "  {} Gate '{}' -> winner: '{}' ({})",
+                                        if won {
+                                            theme.ok("✓")
+                                        } else {
+                                            theme.warn("·")
+                                        },
+                                        picked.id,
+                                        winner,
+                                        if won {
+                                            "decided by you"
+                                        } else {
+                                            "already decided"
+                                        }
+                                    ),
+                                )?,
+                                Err(e) => dock.commit_above(
+                                    &mut stdout,
+                                    &format!("  {} Gate error: {e}", theme.error("✗")),
+                                )?,
+                            }
+                        }
+                    }
+                }
+                Err(e) => dock.commit_above(
+                    &mut stdout,
+                    &format!("  {} Gates error: {e}", theme.error("✗")),
+                )?,
             }
             continue;
         }
@@ -1661,18 +1907,27 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
         let mut thinking_chars = 0usize;
         let mut active_tool: Option<String> = None;
         let mut live_line_buf = String::new();
+        let mut block_buf = String::new();
         let mut in_fence = false;
+        let mut in_table = false;
         let mut committed_any_stream_lines = false;
         let mut committed_tool_cards = 0usize;
         let mut cancelled = false;
 
         let turn_res = loop {
+            if term_stop.load(Ordering::SeqCst) {
+                let _ = abort_tx.send(true);
+                cancelled = true;
+                break handle.await;
+            }
             let (w, _) = terminal_size_clamped();
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
                     StreamEvent::TurnStart { .. } => {
                         live_line_buf.clear();
+                        block_buf.clear();
                         in_fence = false;
+                        in_table = false;
                         active_tool = None;
                     }
                     StreamEvent::ThinkingDelta(t) => {
@@ -1680,25 +1935,56 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     }
                     StreamEvent::TextDelta(t) => {
                         live_line_buf.push_str(&t);
-                        // Smoothly commit completed lines above the dock in real time!
+                        // O(tail) block-freezing streaming: buffers open fenced code blocks
+                        // & contiguous GFM pipe tables until complete, commits prose immediately!
                         while let Some(nl) = live_line_buf.find('\n') {
                             let settled_line = live_line_buf[..nl].to_string();
                             live_line_buf.drain(..=nl);
-                            if settled_line.trim_start().starts_with("```") {
-                                in_fence = !in_fence;
-                            }
-                            let rendered =
-                                if in_fence && !settled_line.trim_start().starts_with("```") {
-                                    format!(
-                                        "  {} {}",
-                                        theme.paint(&theme.border_sgr, "│"),
-                                        theme.paint(&theme.fg_sgr, &settled_line)
-                                    )
+                            let trimmed_l = settled_line.trim_start();
+                            if trimmed_l.starts_with("```") {
+                                if in_table && !block_buf.is_empty() {
+                                    let tbl = std::mem::take(&mut block_buf);
+                                    in_table = false;
+                                    dock.commit_above(
+                                        &mut stdout,
+                                        &render_markdown(&theme, &tbl, w),
+                                    )?;
+                                    committed_any_stream_lines = true;
+                                }
+                                block_buf.push_str(&settled_line);
+                                block_buf.push('\n');
+                                if in_fence {
+                                    in_fence = false;
+                                    let blk = std::mem::take(&mut block_buf);
+                                    dock.commit_above(
+                                        &mut stdout,
+                                        &render_markdown(&theme, &blk, w),
+                                    )?;
+                                    committed_any_stream_lines = true;
                                 } else {
-                                    render_markdown(&theme, &settled_line, w)
-                                        .trim_end_matches('\n')
-                                        .to_string()
-                                };
+                                    in_fence = true;
+                                }
+                                continue;
+                            }
+                            if in_fence {
+                                block_buf.push_str(&settled_line);
+                                block_buf.push('\n');
+                                continue;
+                            }
+                            if trimmed_l.starts_with('|') && trimmed_l.contains('|') {
+                                in_table = true;
+                                block_buf.push_str(&settled_line);
+                                block_buf.push('\n');
+                                continue;
+                            }
+                            if in_table && !block_buf.is_empty() {
+                                let tbl = std::mem::take(&mut block_buf);
+                                in_table = false;
+                                dock.commit_above(&mut stdout, &render_markdown(&theme, &tbl, w))?;
+                            }
+                            let rendered = render_markdown(&theme, &settled_line, w)
+                                .trim_end_matches('\n')
+                                .to_string();
                             dock.commit_above(&mut stdout, &rendered)?;
                             committed_any_stream_lines = true;
                         }
@@ -1710,6 +1996,13 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     }
                     StreamEvent::ToolCallDelta { .. } => {}
                     StreamEvent::ToolStart { name } => {
+                        if !block_buf.is_empty() {
+                            let blk = std::mem::take(&mut block_buf);
+                            in_fence = false;
+                            in_table = false;
+                            dock.commit_above(&mut stdout, &render_markdown(&theme, &blk, w))?;
+                            committed_any_stream_lines = true;
+                        }
                         if !live_line_buf.trim().is_empty() {
                             let rem = std::mem::take(&mut live_line_buf);
                             dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
@@ -1794,12 +2087,17 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
             }
         };
 
-        // Drain any remaining buffered stream line
+        // Drain any remaining buffered stream block/line (e.g. final table row without trailing newline)
         let (w, _) = terminal_size_clamped();
-        if !live_line_buf.trim().is_empty() && !cancelled {
-            let rem = std::mem::take(&mut live_line_buf);
-            dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
-            committed_any_stream_lines = true;
+        if !cancelled {
+            if !live_line_buf.trim().is_empty() {
+                block_buf.push_str(&std::mem::take(&mut live_line_buf));
+            }
+            if !block_buf.trim().is_empty() {
+                let rem = std::mem::take(&mut block_buf);
+                dock.commit_above(&mut stdout, &render_markdown(&theme, &rem, w))?;
+                committed_any_stream_lines = true;
+            }
         }
         dock.clear(&mut stdout)?;
 
@@ -1861,6 +2159,7 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     dock.commit_above(&mut stdout, &rendered)?;
                 }
                 if !out.tool_results.is_empty() || out.usage.input_tokens > 0 {
+                    last_used_tokens = out.usage.input_tokens as usize;
                     last_tokens_label = format!(
                         "{}in/{}out · ${:.4}",
                         out.usage.input_tokens,
@@ -2272,6 +2571,32 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
         if line == "/doctor" {
             let report = app.doctor_report().await;
             writeln!(writer, "{}", serde_json::to_string_pretty(&report)?)?;
+            continue;
+        }
+        if line == "/verify" {
+            let tape_n = app
+                .services
+                .tape
+                .read()
+                .map(|t| t.live_drop_uids().len())
+                .unwrap_or(0);
+            let tier = detect_workspace_proof_tier(&app.workspace, guards.len(), tape_n);
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "proof_tier": tier.plain_badge(),
+                    "profile": app.config.profile.name,
+                    "guards": guards,
+                    "tape_drops": tape_n,
+                    "unresolved_gates": app.services.dag.unresolved_gate_count().unwrap_or(0),
+                }))?
+            )?;
+            continue;
+        }
+        if line == "/gates" {
+            let gates = app.services.dag.list_gates(None).unwrap_or_default();
+            writeln!(writer, "{}", serde_json::to_string_pretty(&gates)?)?;
             continue;
         }
         if line == "/guards" {

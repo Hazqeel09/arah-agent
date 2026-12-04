@@ -8,6 +8,48 @@ use crate::theme::{
 
 pub const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// 3-tier scientific verification badge modeled on Orca's honest `unverifiable` taxonomy:
+/// never claims "verified" unless an offline-auditable `arah-pce-v1` receipt exists!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofTier {
+    /// Offline-verified `arah-pce-v1` cryptographic proof bundle (Lean 4 + 3-PID isolated).
+    Certified,
+    /// Monotonic guards and/or live TapeStore structural verification active.
+    Structural,
+    /// No cryptographic proof receipt or active tape drop yet.
+    Unverified,
+}
+
+impl ProofTier {
+    pub fn plain_badge(self) -> &'static str {
+        match self {
+            Self::Certified => "✓ certified",
+            Self::Structural => "◆ structural",
+            Self::Unverified => "◌ unverified",
+        }
+    }
+
+    pub fn styled_badge(self, theme: &ResolvedTheme) -> String {
+        match self {
+            Self::Certified => theme.ok("✓ certified"),
+            Self::Structural => theme.accent("◆ structural"),
+            Self::Unverified => theme.warn("◌ unverified"),
+        }
+    }
+}
+
+/// Renders a compact visual context-window usage bar (`████░░░░ 42%`).
+pub fn render_context_bar(used_tokens: usize, budget_tokens: usize, slots: usize) -> String {
+    let w = slots.clamp(4, 16);
+    if budget_tokens == 0 {
+        return format!("{} 0%", "░".repeat(w));
+    }
+    let ratio = (used_tokens as f64 / budget_tokens as f64).clamp(0.0, 1.0);
+    let filled = ((ratio * w as f64).round() as usize).min(w);
+    let pct = (ratio * 100.0).round() as u8;
+    format!("{}{} {pct}%", "█".repeat(filled), "░".repeat(w - filled))
+}
+
 /// Renders a refined, uncluttered welcome header block committed once into scrollback.
 /// Safely clamps down to narrow terminals (`width.min(92)` without ever exceeding `width`).
 #[allow(clippy::too_many_arguments)]

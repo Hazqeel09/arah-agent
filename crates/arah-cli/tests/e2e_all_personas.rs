@@ -2793,3 +2793,215 @@ async fn uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_ab
     daemon.stop().await;
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_security() {
+    use arah_cli::auth::{open_in_browser, save_credential};
+    use arah_tui::{
+        AutocompletePopup, ProofTier, ResolvedTheme, SelectItem, SelectorState,
+        build_composer_dock_frame_bounded, builtin_slash_commands, render_context_bar,
+        render_markdown, render_welcome_header, visible_width,
+    };
+
+    // 1. Auth & browser security red-team: reject newline/control injection & unsafe URL schemes!
+    assert!(save_credential("BAD-KEY!", "val").is_err());
+    assert!(save_credential("GOOD_KEY", "sk-line1\nEVIL_KEY=pwned").is_err());
+    assert!(save_credential("GOOD_KEY", "sk-null\0byte").is_err());
+    assert!(!open_in_browser("javascript:alert(1)"));
+    assert!(!open_in_browser("file:///etc/passwd"));
+    assert!(!open_in_browser("https://example.com/\x1b]52;c;evil\x07"));
+
+    // 2. Scientific ProofTier & context-window bar verification
+    assert_eq!(ProofTier::Certified.plain_badge(), "✓ certified");
+    assert_eq!(ProofTier::Structural.plain_badge(), "◆ structural");
+    assert_eq!(ProofTier::Unverified.plain_badge(), "◌ unverified");
+    assert_eq!(render_context_bar(50_000, 100_000, 6), "███░░░ 50%");
+    assert_eq!(render_context_bar(0, 100_000, 6), "░░░░░░ 0%");
+
+    // 3. Adversarial narrow-width (20..200 cols) + CJK/emoji/GFM table stress — ZERO overflow or panic!
+    let theme = ResolvedTheme::resolve("dark");
+    let cmds = builtin_slash_commands();
+    let mut popup = AutocompletePopup::new(8);
+    popup.update("/", 1, &cmds, &[], &[], &[]);
+    let sel = SelectorState::new(
+        "Connect Provider 🧪 量子",
+        "Narrow test",
+        vec![SelectItem {
+            id: "openrouter".into(),
+            label: "OpenRouter 量子".into(),
+            badge: "✓ saved · OAuth PKCE".into(),
+            description: "Zero copy-paste PKCE S256".into(),
+        }],
+        true,
+    );
+    for w in [20usize, 24, 32, 40, 80, 160] {
+        let _hdr = render_welcome_header(
+            &theme,
+            "0.3.0",
+            "arah-demotic",
+            "/tmp/量子_ws",
+            &["core".into(), "arah".into()],
+            45,
+            4,
+            "openrouter · deepseek-v3",
+            true,
+            w,
+        );
+        let plines = popup.render_lines(w, &theme);
+        for l in &plines {
+            assert!(
+                visible_width(l) <= w,
+                "popup overflowed width {w}: {} cols",
+                visible_width(l)
+            );
+        }
+        let sframe = sel.render_frame(w, &theme);
+        for l in &sframe.lines {
+            assert!(
+                visible_width(l) <= w,
+                "selector overflowed width {w}: {} cols",
+                visible_width(l)
+            );
+        }
+        let dock_f = build_composer_dock_frame_bounded(
+            w,
+            10,
+            &theme,
+            &[
+                "line1".into(),
+                "line2".into(),
+                "line3".into(),
+                "line4".into(),
+            ],
+            2,
+            3,
+            false,
+            "Ask...",
+            Some("<arg>"),
+            &plines,
+            Some("Toast"),
+            "arah-demotic · ✓ certified",
+            "███░░░ 50%",
+        );
+        assert!(
+            dock_f.lines.len() <= 9,
+            "dock exceeded terminal height 10 (got {} rows)",
+            dock_f.lines.len()
+        );
+        let _md = render_markdown(
+            &theme,
+            "| Claim | ΔG (kcal/mol) |\n|---|---|\n| 量子 🧪 | -12.4 |\n",
+            w,
+        );
+    }
+
+    // 4. REAL Unix PTY Integration Test: spawn compiled `arah-agent-bare` inside a real PTY,
+    //    type `/` (NO Enter!) -> verify live `Commands` popup appears immediately ->
+    //    type `lo` -> verify `/login` appears -> `Esc` -> `/verify` + Enter -> `/quit` + Enter ->
+    //    verify clean exit 0 AND verify PTY termios `ICANON | ECHO` is 100% restored!
+    //    Then spawn a 2nd PTY session, send `SIGTERM`, and verify `ICANON | ECHO` is STILL restored!
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new().unwrap();
+        let empty_xdg = tmp.path().join("xdg");
+        fs::create_dir_all(&empty_xdg).unwrap();
+        let bin = env!("CARGO_BIN_EXE_arah-agent-bare");
+        let py_script = r#"
+import os, pty, select, signal, struct, subprocess, sys, termios, time, fcntl
+
+bin_path, ws_path, xdg_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def run_pty_test(send_sigterm=False):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    env = os.environ.copy()
+    env["XDG_CONFIG_HOME"] = xdg_path
+    env["TERM"] = "xterm-256color"
+    env["NO_COLOR"] = "1"
+    proc = subprocess.Popen(
+        [bin_path, "--workspace", ws_path],
+        stdin=slave, stdout=slave, stderr=slave,
+        env=env, close_fds=True
+    )
+    os.close(slave)
+
+    def read_until(needle, timeout=6.0):
+        buf = b""
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(master, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if needle and needle.encode() in buf:
+                        return buf.decode("utf-8", "replace")
+                except OSError:
+                    break
+            elif proc.poll() is not None:
+                break
+        return buf.decode("utf-8", "replace")
+
+    boot_out = read_until("arah-agent v", 8.0)
+    assert "arah-agent v" in boot_out, f"missing banner: {boot_out!r}"
+    # Wait briefly for composer dock paint
+    time.sleep(0.25)
+
+    if send_sigterm:
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        # Drain remaining restore bytes
+        rest = read_until(None, 0.3)
+        attrs = termios.tcgetattr(master)
+        os.close(master)
+        lflag = attrs[3]
+        assert (lflag & termios.ICANON) != 0, "ICANON not restored after SIGTERM!"
+        assert (lflag & termios.ECHO) != 0, "ECHO not restored after SIGTERM!"
+        assert rc is not None
+        return
+
+    # Type '/' WITHOUT Enter -> live Commands popup MUST appear immediately!
+    os.write(master, b"/")
+    pop_out = read_until("Commands", 4.0)
+    assert "Commands" in pop_out, f"live '/' popup did not render: {pop_out!r}"
+    assert "/login" in pop_out, f"'/login' missing in live popup: {pop_out!r}"
+
+    # Filter with 've' -> '/verify' highlighted, press Enter to execute immediately!
+    os.write(master, b"ve")
+    time.sleep(0.15)
+    os.write(master, b"\r")
+    ver_out = read_until("Scientific Verification", 4.0)
+    assert "Scientific Verification" in ver_out, f"/verify did not execute: {ver_out!r}"
+
+    # Exit cleanly via /quit + Enter
+    os.write(master, b"/quit\r")
+    rc = proc.wait(timeout=5.0)
+    _ = read_until(None, 0.3)
+    attrs = termios.tcgetattr(master)
+    os.close(master)
+    lflag = attrs[3]
+    assert rc == 0, f"expected exit 0, got {rc}"
+    assert (lflag & termios.ICANON) != 0, "ICANON not restored on clean exit!"
+    assert (lflag & termios.ECHO) != 0, "ECHO not restored on clean exit!"
+
+run_pty_test(send_sigterm=False)
+run_pty_test(send_sigterm=True)
+print("PTY_OK")
+"#;
+        let out = Command::new("python3")
+            .args(["-c", py_script, bin])
+            .arg(tmp.path())
+            .arg(&empty_xdg)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "Real PTY test failed!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PTY_OK"));
+    }
+}

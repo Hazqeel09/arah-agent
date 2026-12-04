@@ -112,6 +112,20 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandEntry> {
             takes_required_arg: false,
         },
         SlashCommandEntry {
+            name: "verify".into(),
+            args_hint: "".into(),
+            category: "Verify".into(),
+            description: "Live Arah/Demotic verification dashboard (guards, isolation, Lean 4 & latest proof bundle)".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
+            name: "gates".into(),
+            args_hint: "".into(),
+            category: "Verify".into(),
+            description: "Inspect and approve/reject pending SQLite WAL Decision Gates interactively".into(),
+            takes_required_arg: false,
+        },
+        SlashCommandEntry {
             name: "guards".into(),
             args_hint: "".into(),
             category: "Verify".into(),
@@ -557,7 +571,7 @@ impl AutocompletePopup {
                 let mut out = Vec::new();
                 for cmd in commands {
                     let name_score = fuzzy_score(&cmd.name, query);
-                    let desc_score = if name_score.is_none() && !query.trim().is_empty() {
+                    let desc_score = if name_score.is_none() && query.trim().len() >= 3 {
                         fuzzy_score(&cmd.description, query).map(|s| s / 4)
                     } else {
                         None
@@ -735,10 +749,12 @@ impl AutocompletePopup {
             ranked.truncate(40);
         }
 
+        let trigger_changed = self.trigger.as_ref() != Some(&trigger);
         let prev_label = self.selected_item().map(|i| i.label.clone());
         self.trigger = Some(trigger);
         self.items = ranked;
-        if let Some(prev) = prev_label
+        if !trigger_changed
+            && let Some(prev) = prev_label
             && let Some(idx) = self.items.iter().position(|i| i.label == prev)
         {
             self.selected = idx;

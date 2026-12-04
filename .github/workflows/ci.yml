@@ -53,6 +53,9 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas iter2_native_workspace_tools_ghostty_cli_and_gate_ttl_expiry
           cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_anthropic_sse_utf8_split_stream_drop_and_instream_error
           cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_crash_recovery_sandbox_env_scrub_symlink_loops_and_guards
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_completion
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_abort_and_live_rpcs
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_security
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -92,5 +95,8 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas iter2_native_workspace_tools_ghostty_cli_and_gate_ttl_expiry
           cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_anthropic_sse_utf8_split_stream_drop_and_instream_error
           cargo test --package arah-cli --test e2e_all_personas iter3_adversarial_crash_recovery_sandbox_env_scrub_symlink_loops_and_guards
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter1_live_pkce_oauth_device_flow_model_discovery_and_workspace_completion
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter2_at_file_attach_openrouter_auth_key_gemini_400_cooperative_abort_and_live_rpcs
+          cargo test --package arah-cli --test e2e_all_personas uiux_iter3_adversarial_pty_live_slash_popup_sigterm_restore_and_security
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh

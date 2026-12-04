@@ -332,11 +332,12 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
 
       <section class="panel" aria-label="Decision gates and remote approvals">
         <div class="panel-head">
-          <h2 class="panel-title">First-Write-Wins Decision Gates</h2>
-          <span class="badge">Atomic SQLite WAL</span>
+          <h2 class="panel-title">First-Write-Wins Decision Gates &amp; Provenance</h2>
+          <span class="badge">Atomic SQLite WAL · arah-pce-v1</span>
         </div>
         <div class="panel-body">
-          <p class="meta">Approve or reject pending high-impact agent actions atomically from any paired workstation or phone:</p>
+          <p class="meta" id="mixed-warn" style="display:none;color:var(--warn)">Warning: page is served over HTTPS; ensure wss:// is used for E2EE WebSocket connections.</p>
+          <p class="meta">Approve or reject pending high-impact agent actions atomically from any paired workstation or phone, or audit proof-carrying bundles offline:</p>
           <div class="field-row">
             <input id="gate-id" type="text" value="gate_deploy" aria-label="Gate ID" style="width:160px" />
             <select id="gate-decision" aria-label="Decision">
@@ -348,6 +349,10 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
           <div class="cmd-wrap">
             <span id="gate-cmd"></span>
             <button class="copy-btn" data-copy="gate-cmd" type="button">Copy</button>
+          </div>
+          <div class="cmd-wrap" style="margin-top:8px">
+            <span id="proof-cmd">arah-agent tape verify-bundle .arah-agent/proof_bundles/&lt;bundle&gt;.json</span>
+            <button class="copy-btn" data-copy="proof-cmd" type="button">Copy</button>
           </div>
         </div>
       </section>
@@ -395,6 +400,10 @@ pub const WEB_CONSOLE_HTML: &str = r#"<!DOCTYPE html>
     }
 
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    if (location.protocol === 'https:' && wsUrl.startsWith('ws://')) {
+      const mw = document.getElementById('mixed-warn');
+      if (mw) mw.style.display = 'block';
+    }
     const methodSel = document.getElementById('rpc-method');
     const paramsInput = document.getElementById('rpc-params');
     const chipsEl = document.getElementById('rpc-chips');

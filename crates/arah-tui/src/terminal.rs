@@ -162,10 +162,11 @@ pub struct InlineDock {
     cursor_row_in_dock: usize,
     last_row_widths: Vec<usize>,
     last_cols: usize,
+    last_frame: Option<DockFrame>,
 }
 
 /// Logical frame painted into `InlineDock`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockFrame {
     pub lines: Vec<String>,
     /// Optional `(row_index_in_lines, display_col)` where hardware cursor should park
@@ -202,6 +203,7 @@ impl InlineDock {
         self.rendered_rows = total_phys;
         self.cursor_row_in_dock = cursor_phys.min(total_phys.saturating_sub(1));
         self.last_cols = cols;
+        self.last_frame = None;
     }
 
     /// Formats a DEC 2026 atomic erase-and-repaint payload for `frame` clamped to `cols`
@@ -272,6 +274,7 @@ impl InlineDock {
         self.rendered_rows = 0;
         self.cursor_row_in_dock = 0;
         self.last_row_widths.clear();
+        self.last_frame = None;
         buf
     }
 
@@ -285,10 +288,16 @@ impl InlineDock {
         buf.push_str("\r\x1b[J");
     }
 
-    /// Paints `frame` to `writer` atomically and flushes.
+    /// Paints `frame` to `writer` atomically ONLY when content, cursor, or width changed
+    /// (zero redundant repaints on idle ticks — zero cursor jitter & zero idle SSH bandwidth!).
     pub fn paint<W: Write>(&mut self, writer: &mut W, frame: &DockFrame) -> io::Result<()> {
         let (cols, _) = terminal_size_clamped();
-        let seq = self.build_paint_sequence_for_width(frame, cols);
+        let max_cols = cols.max(16);
+        if self.last_frame.as_ref() == Some(frame) && self.last_cols == max_cols {
+            return Ok(());
+        }
+        let seq = self.build_paint_sequence_for_width(frame, max_cols);
+        self.last_frame = Some(frame.clone());
         writer.write_all(seq.as_bytes())?;
         writer.flush()
     }

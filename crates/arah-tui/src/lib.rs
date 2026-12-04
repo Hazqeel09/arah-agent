@@ -28,8 +28,8 @@ pub use editor::{
 };
 pub use keybinds::{KNOWN_ACTIONS, KeyDispatch, KeybindAction, KeybindRouter};
 pub use markdown::{
-    BRAILLE_SPINNER, render_markdown, render_tool_card, render_unified_diff, render_user_message,
-    render_welcome_header,
+    BRAILLE_SPINNER, ProofTier, render_context_bar, render_markdown, render_tool_card,
+    render_unified_diff, render_user_message, render_welcome_header,
 };
 pub use renderer::{
     DEC_2026_BEGIN, DEC_2026_END, DirtyFlags, NonBlockingRenderer, SlotState, SpeculativeSlot,
