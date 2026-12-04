@@ -131,8 +131,10 @@ tools = resp.get("result", {}).get("tools", [])
 "#;
                         let res = h.sandbox.exec_author(code, 30.0).await?;
                         if !res.ok {
-                            return Err(ArahError::Runtime(
-                                res.traceback.unwrap_or_else(|| "arah_mcp_list failed".into()),
+                            return Err(format_arah_worker_error(
+                                &h.python_executable,
+                                "arah_mcp_list",
+                                res.traceback.as_deref(),
                             ));
                         }
                         Ok(res.value)
@@ -665,6 +667,17 @@ _rendered = _guard.render(_tpl, declared_claims=[_cid])
         }))?;
         Ok(())
     }
+}
+
+fn format_arah_worker_error(python_exe: &Path, op: &str, tb: Option<&str>) -> ArahError {
+    let raw = tb.unwrap_or("worker execution failed");
+    if raw.contains("No module named 'arah'") {
+        return ArahError::Runtime(format!(
+            "{op}: 'arah' Python package not found in '{}'. Set ARAH_PYTHON=/path/to/arah/.venv/bin/python or [arah] python_executable in ~/.config/arah-agent/config.toml.",
+            python_exe.display()
+        ));
+    }
+    ArahError::Runtime(raw.to_string())
 }
 
 pub fn scan_donor_vendoring(root: &Path) -> Result<Vec<Value>> {

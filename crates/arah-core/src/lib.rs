@@ -392,14 +392,15 @@ mod tests {
         let mut drops = BTreeSet::new();
         drops.insert("tape:pin:001".to_string());
         let long_hist: Vec<ChatMessage> = (0..12)
-            .map(|i| ChatMessage {
-                role: "user".into(),
-                content: if i == 0 {
-                    format!("Hold tape:pin:001 {}", "a".repeat(300))
-                } else {
-                    format!("turn {i} {}", "b".repeat(300))
-                },
-                entry_id: None,
+            .map(|i| {
+                ChatMessage::simple(
+                    "user",
+                    if i == 0 {
+                        format!("Hold tape:pin:001 {}", "a".repeat(300))
+                    } else {
+                        format!("turn {i} {}", "b".repeat(300))
+                    },
+                )
             })
             .collect();
         let built = cm.build_context(&long_hist, None, &drops);
@@ -410,5 +411,47 @@ mod tests {
                 .iter()
                 .any(|m| m.content.contains("tape:pin:001"))
         );
+
+        // Verify ContextManager compaction NEVER orphans a role="tool" message at the split boundary!
+        let mut tool_hist = Vec::new();
+        for i in 0..5 {
+            tool_hist.push(ChatMessage::simple(
+                "user",
+                format!("ask {i} {}", "z".repeat(160)),
+            ));
+            tool_hist.push(ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                entry_id: None,
+                tool_calls: vec![ToolCallRequest {
+                    call_id: format!("c_{i}"),
+                    name: "probe".into(),
+                    arguments: serde_json::json!({"i": i}),
+                }],
+                tool_call_id: None,
+                tool_name: None,
+            });
+            tool_hist.push(ChatMessage {
+                role: "tool".into(),
+                content: format!("{{\"ok\":true,\"i\":{i}}}"),
+                entry_id: None,
+                tool_calls: vec![],
+                tool_call_id: Some(format!("c_{i}")),
+                tool_name: Some("probe".into()),
+            });
+        }
+        let tool_built = cm.build_context(&tool_hist, None, &BTreeSet::new());
+        assert!(tool_built.compacted);
+        for pair in tool_built.messages.windows(2) {
+            if pair[1].role == "tool" {
+                assert!(
+                    pair[0].role == "assistant" && !pair[0].tool_calls.is_empty()
+                        || pair[0].role == "tool",
+                    "orphaned tool message after role='{}': {:?}",
+                    pair[0].role,
+                    pair[1]
+                );
+            }
+        }
     }
 }

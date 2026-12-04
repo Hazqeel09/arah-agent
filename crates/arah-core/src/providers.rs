@@ -119,7 +119,48 @@ impl LlmProvider for OpenAICompatibleProvider {
 
         let msgs_json: Vec<Value> = messages
             .iter()
-            .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
+            .map(|m| {
+                if m.role == "assistant" && !m.tool_calls.is_empty() {
+                    let tcs: Vec<Value> = m
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            serde_json::json!({
+                                "id": tc.call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments.to_string(),
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if m.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(m.content.clone())
+                    };
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": tcs,
+                    })
+                } else if m.role == "tool" {
+                    let mut obj = serde_json::json!({
+                        "role": "tool",
+                        "content": m.content,
+                    });
+                    if let Some(id) = &m.tool_call_id {
+                        obj["tool_call_id"] = Value::String(id.clone());
+                    }
+                    if let Some(name) = &m.tool_name {
+                        obj["name"] = Value::String(name.clone());
+                    }
+                    obj
+                } else {
+                    serde_json::json!({"role": m.role, "content": m.content})
+                }
+            })
             .collect();
         let tools_json: Vec<Value> = tools
             .iter()

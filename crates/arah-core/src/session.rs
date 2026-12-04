@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use arah_tape::sha256_hex;
-use arah_types::{ArahError, Result};
+use arah_types::{ArahError, Result, ToolCallRequest};
 
 pub const HEADER_SLOT_BYTES: usize = 256;
 pub const DEFAULT_BLOB_SPILL_BYTES: usize = 32 * 1024;
@@ -38,12 +38,31 @@ pub struct SessionEntry {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn simple(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            entry_id: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        }
+    }
 }
 
 /// Tree-structured JSONL session file backed by an O(1) 256-byte title header and blob store.
@@ -259,10 +278,28 @@ impl SessionStore {
             let entry = &self.entries[idx];
             if entry.kind == "message" || entry.kind == "compaction_summary" {
                 let full = self.resolve_content(entry)?;
+                let tool_calls: Vec<ToolCallRequest> = entry
+                    .metadata
+                    .get("tool_calls")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let tool_call_id = entry
+                    .metadata
+                    .get("tool_call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
+                let tool_name = entry
+                    .metadata
+                    .get("tool_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
                 chain.push(ChatMessage {
                     role: entry.role.clone(),
                     content: full,
                     entry_id: Some(entry.id.clone()),
+                    tool_calls,
+                    tool_call_id,
+                    tool_name,
                 });
             }
             cur = entry.parent_id.clone();

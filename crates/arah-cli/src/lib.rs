@@ -18,7 +18,9 @@ use arah_tape::{OrderedValue, TapeGraphIR, TermDocument, verify_tape_graph};
 use arah_tui::NonBlockingRenderer;
 
 pub use app::ArahAgentApp;
-pub use chat::{build_live_provider, run_interactive_chat, run_login_wizard};
+pub use chat::{
+    build_live_provider, run_interactive_chat, run_login_wizard, set_user_default_profile,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,6 +55,8 @@ pub enum Commands {
     Chat,
     /// Configure LLM provider & API key in ~/.config/arah-agent/.
     Login,
+    /// Persist default profile (core | arah | demotic | arah-demotic) in ~/.config/arah-agent/config.toml.
+    SetProfile { name: String },
     /// Inspect loaded plugins, declared chains, active fibers, services, and tools (JSON).
     Inspect,
     /// Run a single prompt turn through the AgentLoop.
@@ -237,6 +241,10 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
             let mut stdout = io::stdout();
             let _ = run_login_wizard(&mut reader, &mut stdout)?;
         }
+        Commands::SetProfile { name } => {
+            let (norm, path) = set_user_default_profile(&name)?;
+            println!("Default profile set to '{norm}' in {}", path.display());
+        }
         Commands::Inspect => {
             let app = ArahAgentApp::boot(&ws, load_opts).await?;
             let payload = app.inspect_summary().await;
@@ -245,6 +253,11 @@ pub async fn run_cli_with_default_profile(default_profile: Option<&str>) -> Resu
         }
         Commands::Run { prompt, goal } => {
             let app = ArahAgentApp::boot(&ws, load_opts).await?;
+            if app.config.provider.name == "mock" {
+                eprintln!(
+                    "Note: using built-in mock provider; run 'arah-agent login' to connect DeepSeek/OpenAI/OpenRouter/Gemini/Ollama."
+                );
+            }
             let provider = build_live_provider(&app.config.provider)?;
             let out = app
                 .run_prompt(&prompt, goal.as_deref(), Some(provider))

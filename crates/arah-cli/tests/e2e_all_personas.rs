@@ -668,3 +668,176 @@ async fn persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries()
         "expected clear login hint in:\n{chat_txt}"
     );
 }
+
+#[tokio::test]
+async fn live_openai_compatible_http_multi_turn_tool_calling_wire_conformance() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("hello.txt"), "verified_wire_content").unwrap();
+
+    // Strict local OpenAI / DeepSeek / OpenRouter protocol validator server:
+    // - Turn 1: asserts Authorization Bearer header + tool schemas, responds with content=null + tool_calls=[vfs_read]
+    // - Turn 2: STRICTLY enforces that the assistant message carries matching `tool_calls` AND
+    //           the subsequent role="tool" message carries matching `tool_call_id` (or returns HTTP 400!).
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+    let app_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(turns): State<Arc<AtomicUsize>>,
+                 headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer test-secret-key" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": "missing or wrong bearer token"})),
+                        );
+                    }
+                    let t = turns.fetch_add(1, Ordering::SeqCst);
+                    if t == 0 {
+                        let tools = body["tools"].as_array().cloned().unwrap_or_default();
+                        if !tools
+                            .iter()
+                            .any(|x| x["function"]["name"] == json!("vfs_read"))
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": "missing vfs_read tool definition"})),
+                            );
+                        }
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "call_live_001",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "vfs_read",
+                                                "arguments": "{\"uri\":\"file://hello.txt\"}"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })),
+                        );
+                    }
+
+                    // Turn 2: strictly validate OpenAI/DeepSeek/OpenRouter multi-turn tool wire schema!
+                    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                    let has_asst_tc = msgs.iter().any(|m| {
+                        m["role"] == json!("assistant")
+                            && m["tool_calls"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|c| c["id"] == json!("call_live_001")))
+                    });
+                    let tool_msg = msgs.iter().find(|m| {
+                        m["role"] == json!("tool") && m["tool_call_id"] == json!("call_live_001")
+                    });
+                    if !has_asst_tc || tool_msg.is_none() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "OpenAI wire violation: role=tool must follow assistant with matching tool_calls/tool_call_id",
+                                "messages": msgs
+                            })),
+                        );
+                    }
+                    let tool_content = tool_msg.unwrap()["content"].as_str().unwrap_or("");
+                    if !tool_content.contains("verified_wire_content") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "tool result missing file contents"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Read verified_wire_content cleanly over OpenAI wire protocol."
+                                }
+                            }]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&turn_counter));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_router).await;
+    });
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(tmp.path().to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            "provider.name=openai".into(),
+            format!("provider.api_base=http://{addr}/v1"),
+            "provider.model=test-model".into(),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(tmp.path(), opts).await.unwrap();
+    let provider = Arc::new(
+        arah_core::OpenAICompatibleProvider::new_with_key(
+            app.config.provider.clone(),
+            Some("test-secret-key".into()),
+        )
+        .unwrap(),
+    );
+
+    let outcome = app
+        .run_prompt(
+            "Read file://hello.txt and report its content.",
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.turns_executed, 2);
+    assert_eq!(outcome.tool_results.len(), 1);
+    assert!(outcome.tool_results[0].ok);
+    assert!(outcome.final_response.contains("verified_wire_content"));
+    assert_eq!(turn_counter.load(Ordering::SeqCst), 2);
+
+    // Also verify `set-profile` preserves existing `[provider]` config cleanly!
+    let xdg = tmp.path().join("xdg_preserve");
+    fs::create_dir_all(xdg.join("arah-agent")).unwrap();
+    fs::write(
+        xdg.join("arah-agent").join("config.toml"),
+        "[profile]\nname = \"core\"\n\n[provider]\nname = \"deepseek\"\napi_base = \"https://api.deepseek.com/v1\"\nmodel = \"deepseek-chat\"\n",
+    )
+    .unwrap();
+    let sp = Command::new(env!("CARGO_BIN_EXE_arah-agent"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["set-profile", "arah-demotic"])
+        .output()
+        .unwrap();
+    assert!(sp.status.success());
+    let updated = fs::read_to_string(xdg.join("arah-agent").join("config.toml")).unwrap();
+    assert!(updated.contains("arah-demotic"));
+    assert!(updated.contains("https://api.deepseek.com/v1"));
+
+    app.shutdown().await.unwrap();
+    srv.abort();
+}

@@ -231,32 +231,40 @@ impl AgentLoop {
                 continue;
             }
 
-            if !resp.content.is_empty() {
-                let content_to_store = if self.config.security.operations_only_chat {
-                    redact_operations_only(&resp.content)
-                } else {
-                    resp.content.clone()
-                };
+            let content_to_store = if self.config.security.operations_only_chat {
+                redact_operations_only(&resp.content)
+            } else {
+                resp.content.clone()
+            };
+
+            let limited_calls: Vec<_> = resp
+                .tool_calls
+                .into_iter()
+                .take(self.config.loop_cfg.max_tool_calls_per_turn)
+                .collect();
+
+            // Always persist the assistant message when content OR tool_calls is non-empty so
+            // subsequent role="tool" messages match their preceding assistant.tool_calls on
+            // OpenAI / DeepSeek / OpenRouter / Gemini / Ollama APIs.
+            if !content_to_store.is_empty() || !limited_calls.is_empty() {
+                let mut meta = BTreeMap::new();
+                if !limited_calls.is_empty() {
+                    meta.insert(
+                        "tool_calls".to_string(),
+                        serde_json::to_value(&limited_calls)?,
+                    );
+                }
                 let mut s = self
                     .session
                     .write()
                     .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
-                s.append(
-                    "message",
-                    "assistant",
-                    &content_to_store,
-                    None,
-                    BTreeMap::new(),
-                )?;
-                final_response = content_to_store;
+                s.append("message", "assistant", &content_to_store, None, meta)?;
+                if !content_to_store.is_empty() {
+                    final_response = content_to_store;
+                }
             }
 
-            if !resp.tool_calls.is_empty() {
-                let limited_calls: Vec<_> = resp
-                    .tool_calls
-                    .into_iter()
-                    .take(self.config.loop_cfg.max_tool_calls_per_turn)
-                    .collect();
+            if !limited_calls.is_empty() {
                 let batch_results = self.pipeline.execute_batch(&snapshot, limited_calls).await;
                 let mut conclude = false;
                 {
@@ -268,7 +276,16 @@ impl AgentLoop {
                         if tr.conclude_turn {
                             conclude = true;
                         }
-                        s.append("message", "tool", tr.to_json_text(), None, BTreeMap::new())?;
+                        let mut meta = BTreeMap::new();
+                        meta.insert(
+                            "tool_call_id".to_string(),
+                            serde_json::Value::String(tr.call_id.clone()),
+                        );
+                        meta.insert(
+                            "tool_name".to_string(),
+                            serde_json::Value::String(tr.name.clone()),
+                        );
+                        s.append("message", "tool", tr.to_json_text(), None, meta)?;
                     }
                 }
                 all_tool_results.extend(batch_results);

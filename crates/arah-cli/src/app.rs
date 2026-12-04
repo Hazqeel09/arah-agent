@@ -42,6 +42,9 @@ impl ArahAgentApp {
             load_opts.workspace = Some(ws.clone());
         }
         let load_result = load_config(&load_opts);
+        for d in &load_result.diagnostics {
+            eprintln!("{}", d.format_line());
+        }
         let config = load_result.config.clone();
 
         let state_dir = ws.join(".arah-agent");

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::ChatMessage;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextBuildResult {
     pub messages: Vec<ChatMessage>,
     pub estimated_tokens: usize,
@@ -73,27 +73,18 @@ impl ContextManager {
         harness_digest: Option<&str>,
         live_drop_uids: &BTreeSet<String>,
     ) -> ContextBuildResult {
-        let mut prefix_msgs = vec![ChatMessage {
-            role: "system".to_string(),
-            content: self.stable_prefix.clone(),
-            entry_id: None,
-        }];
+        let mut prefix_msgs = vec![ChatMessage::simple("system", self.stable_prefix.clone())];
         if !self.immutable_directives.is_empty() {
-            prefix_msgs.push(ChatMessage {
-                role: "system".to_string(),
-                content: format!(
+            prefix_msgs.push(ChatMessage::simple(
+                "system",
+                format!(
                     "[IMMUTABLE DIRECTIVES — DO NOT DROP]\n{}",
                     self.immutable_directives.join("\n")
                 ),
-                entry_id: None,
-            });
+            ));
         }
         if let Some(digest) = harness_digest.filter(|s| !s.trim().is_empty()) {
-            prefix_msgs.push(ChatMessage {
-                role: "user".to_string(),
-                content: digest.to_string(),
-                entry_id: None,
-            });
+            prefix_msgs.push(ChatMessage::simple("user", digest.to_string()));
         }
 
         let total_tokens: usize = prefix_msgs
@@ -114,7 +105,13 @@ impl ContextManager {
             };
         }
 
-        let split_idx = history.len().saturating_sub(self.keep_recent_messages);
+        // Never split `recent` on a `role == "tool"` message — doing so would orphan tool
+        // responses from their preceding `assistant(tool_calls)` message and trigger HTTP 400
+        // on OpenAI/DeepSeek/OpenRouter APIs!
+        let mut split_idx = history.len().saturating_sub(self.keep_recent_messages);
+        while split_idx > 0 && history[split_idx].role == "tool" {
+            split_idx -= 1;
+        }
         let older = &history[..split_idx];
         let recent = &history[split_idx..];
 
@@ -130,10 +127,15 @@ impl ContextManager {
                     pinned_uids.insert(uid.clone());
                 }
             }
-            if matched_uid {
+            if matched_uid && msg.role != "tool" && msg.tool_calls.is_empty() {
                 preserved_uid_msgs.push(msg.clone());
             } else {
-                let snippet: String = msg.content.replace('\n', " ").chars().take(120).collect();
+                let snippet: String = msg
+                    .content
+                    .replace('\n', " ")
+                    .chars()
+                    .take(if matched_uid { 240 } else { 120 })
+                    .collect();
                 summary_bullets.push(format!("- [{}] {}", msg.role, snippet));
             }
         }
@@ -155,11 +157,7 @@ impl ContextManager {
         }
 
         let mut messages = prefix_msgs;
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: summary_text,
-            entry_id: None,
-        });
+        messages.push(ChatMessage::simple("system", summary_text));
         messages.extend(preserved_uid_msgs);
         messages.extend(recent.iter().cloned());
 

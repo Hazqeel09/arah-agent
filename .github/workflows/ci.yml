@@ -46,6 +46,7 @@ jobs:
           set -euo pipefail
           cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
           cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
+          cargo test --package arah-cli --test e2e_all_personas live_openai_compatible_http_multi_turn_tool_calling_wire_conformance
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -78,5 +79,6 @@ jobs:
           cargo test --workspace --lib -- --skip live_lean4_verifier_promotes_clean_theorem_and_rejects_sorry
           cargo test --package arah-cli --test e2e_all_personas persona_1_bare_harness_and_live_e2ee_v2_daemon
           cargo test --package arah-cli --test e2e_all_personas persona_5_external_custom_plugin_scaffolder_and_all_five_cli_binaries
+          cargo test --package arah-cli --test e2e_all_personas live_openai_compatible_http_multi_turn_tool_calling_wire_conformance
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh

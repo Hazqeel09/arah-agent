@@ -250,14 +250,18 @@ else
 fi
 
 if [ -n "$DEFAULT_PROFILE" ]; then
-  cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/arah-agent"
-  mkdir -p "$cfg_dir"
-  if [ ! -f "$cfg_dir/config.toml" ]; then
-    cat > "$cfg_dir/config.toml" <<EOF
+  if [ -x "$BIN_DIR/arah-agent" ] && "$BIN_DIR/arah-agent" set-profile "$DEFAULT_PROFILE" >/dev/null 2>&1; then
+    log "Configured default profile '$DEFAULT_PROFILE' (preserving existing provider/settings)"
+  else
+    cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/arah-agent"
+    mkdir -p "$cfg_dir"
+    if [ ! -f "$cfg_dir/config.toml" ]; then
+      cat > "$cfg_dir/config.toml" <<EOF
 [profile]
 name = "$DEFAULT_PROFILE"
 EOF
-    log "Wrote default profile '$DEFAULT_PROFILE' to $cfg_dir/config.toml"
+      log "Wrote default profile '$DEFAULT_PROFILE' to $cfg_dir/config.toml"
+    fi
   fi
 fi
 

@@ -144,9 +144,10 @@ for n in _names:
 "#;
                         let res = h.worker.exec(code, 30.0).await?;
                         if !res.ok {
-                            return Err(ArahError::Runtime(
-                                res.traceback
-                                    .unwrap_or_else(|| "demotic_list_tools failed".into()),
+                            return Err(format_demotic_worker_error(
+                                &h.python_executable,
+                                "demotic_list_tools",
+                                res.traceback.as_deref(),
                             ));
                         }
                         Ok(res.value)
@@ -449,6 +450,17 @@ _out
         }))?;
         Ok(())
     }
+}
+
+fn format_demotic_worker_error(python_exe: &Path, op: &str, tb: Option<&str>) -> ArahError {
+    let raw = tb.unwrap_or("worker execution failed");
+    if raw.contains("No module named 'demotic'") {
+        return ArahError::Runtime(format!(
+            "{op}: 'demotic' Python package not found in '{}'. Set DEMOTIC_PYTHON=/path/to/demotic/.venv/bin/python or [demotic] python_executable in ~/.config/arah-agent/config.toml.",
+            python_exe.display()
+        ));
+    }
+    ArahError::Runtime(raw.to_string())
 }
 
 pub fn scan_handrolled_demotic(root: &Path) -> Result<Vec<Value>> {

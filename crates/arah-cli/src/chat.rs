@@ -84,6 +84,19 @@ fn update_user_config_toml(mutate: impl FnOnce(&mut toml::Table)) -> Result<Path
     Ok(path)
 }
 
+pub fn set_user_default_profile(raw_profile: &str) -> Result<(String, PathBuf)> {
+    let norm = normalize_profile_name(raw_profile);
+    let path = update_user_config_toml(|tbl| {
+        let entry = tbl
+            .entry("profile")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(ptbl) = entry.as_table_mut() {
+            ptbl.insert("name".into(), toml::Value::String(norm.clone()));
+        }
+    })?;
+    Ok((norm, path))
+}
+
 /// Interactive guided provider setup (`/login` or `arah-agent login`).
 pub fn run_login_wizard<R: BufRead, W: Write>(
     reader: &mut R,
@@ -102,10 +115,14 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
         writer,
         "  3) OpenRouter (https://openrouter.ai/api/v1, deepseek/deepseek-chat-v3)"
     )?;
-    writeln!(writer, "  4) Ollama     (http://127.0.0.1:11434/v1, local)")?;
-    writeln!(writer, "  5) Custom OpenAI-compatible endpoint")?;
+    writeln!(
+        writer,
+        "  4) Gemini     (https://generativelanguage.googleapis.com/v1beta/openai, gemini-2.5-pro)"
+    )?;
+    writeln!(writer, "  5) Ollama     (http://127.0.0.1:11434/v1, local)")?;
+    writeln!(writer, "  6) Custom OpenAI-compatible endpoint")?;
 
-    let choice = prompt_line(reader, writer, "Select provider [1-5] (default 1): ")?;
+    let choice = prompt_line(reader, writer, "Select provider [1-6] (default 1): ")?;
     let (prov_name, default_base, default_model, default_env) = match choice.trim() {
         "2" | "openai" => (
             "openai",
@@ -119,13 +136,19 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
             "deepseek/deepseek-chat-v3",
             "OPENROUTER_API_KEY",
         ),
-        "4" | "ollama" => (
+        "4" | "gemini" => (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-2.5-pro",
+            "GEMINI_API_KEY",
+        ),
+        "5" | "ollama" => (
             "ollama",
             "http://127.0.0.1:11434/v1",
             "qwen2.5-coder:14b",
             "",
         ),
-        "5" | "custom" => ("custom", "", "", "ARAH_AGENT_API_KEY"),
+        "6" | "custom" => ("custom", "", "", "ARAH_AGENT_API_KEY"),
         _ => (
             "deepseek",
             "https://api.deepseek.com/v1",
@@ -141,11 +164,17 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
             format!("API base URL [{default_base}]: ")
         };
         let v = prompt_line(reader, writer, &p)?;
-        if v.is_empty() {
+        let resolved = if v.is_empty() {
             default_base.to_string()
         } else {
             v
+        };
+        if !resolved.starts_with("http://") && !resolved.starts_with("https://") {
+            anyhow::bail!(
+                "invalid API base URL '{resolved}' (must start with http:// or https://)"
+            );
         }
+        resolved
     };
     let model = {
         let p = if default_model.is_empty() {
@@ -173,11 +202,17 @@ pub fn run_login_wizard<R: BufRead, W: Write>(
     };
 
     if !api_key_env.is_empty() {
-        let key_val = prompt_line(
-            reader,
-            writer,
-            &format!("Paste {api_key_env} (leave blank to use your shell environment): "),
-        )?;
+        let in_env = std::env::var(&api_key_env)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let prompt = if in_env {
+            format!(
+                "Detected {api_key_env} in shell environment (press Enter to use it, or paste a key to save): "
+            )
+        } else {
+            format!("Paste {api_key_env} (leave blank to read from shell env later): ")
+        };
+        let key_val = prompt_line(reader, writer, &prompt)?;
         if !key_val.is_empty() {
             let cred_path = save_credential(&api_key_env, &key_val)?;
             writeln!(
