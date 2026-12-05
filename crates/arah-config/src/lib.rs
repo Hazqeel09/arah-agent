@@ -306,9 +306,10 @@ pub fn resolve_harness_tier(
         _ => {}
     }
     let p = provider.trim().to_ascii_lowercase();
-    if p.starts_with("sub:")
+    let base = p.split('/').next().unwrap_or(&p).trim();
+    if base.starts_with("sub:")
         || matches!(
-            p.as_str(),
+            base,
             "antigravity"
                 | "agy"
                 | "codex"
@@ -325,7 +326,7 @@ pub fn resolve_harness_tier(
     {
         return "frontier";
     }
-    if p == "ollama" || p == "mock" {
+    if base == "ollama" || base == "mock" {
         return "guided";
     }
     let m = model.trim().to_ascii_lowercase();
@@ -1890,6 +1891,23 @@ mod tests {
         );
         assert_eq!(
             resolve_harness_tier("hybrid", "auto", "sub:opencode", "default"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier(
+                "hybrid",
+                "auto",
+                "opencode/anthropic/claude-sonnet-4-5",
+                "default"
+            ),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "opencode/default", "default"),
+            "frontier"
+        );
+        assert_eq!(
+            resolve_harness_tier("hybrid", "auto", "codex/o3", "default"),
             "frontier"
         );
     }

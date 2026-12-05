@@ -248,12 +248,20 @@ impl DaemonSecurityPolicy {
             "command",
             "cmd",
             "commands",
+            "verifier_command",
             "verifier_commands",
             "verify_commands",
             "verify_cmd",
         ];
         const DIR_KEYS: &[&str] = &["cwd", "work_dir", "root_dir", "workspace", "target_dir"];
-        const PATH_LIST_KEYS: &[&str] = &["paths", "lease_paths", "files", "file_leases", "scope"];
+        const PATH_LIST_KEYS: &[&str] = &[
+            "paths",
+            "leased_paths",
+            "lease_paths",
+            "files",
+            "file_leases",
+            "scope",
+        ];
 
         match method {
             "swarm.spawn" => {
@@ -309,10 +317,209 @@ impl DaemonSecurityPolicy {
                     origin,
                     method,
                     params,
-                    &["verifier_commands", "verify_commands", "verify_cmd"],
+                    &[
+                        "verifier_command",
+                        "verifier_commands",
+                        "verify_commands",
+                        "verify_cmd",
+                    ],
                 )?;
             }
+            "call_tool" if origin == RpcOrigin::RemoteWs => {
+                let tool_name = params
+                    .get("name")
+                    .or_else(|| params.get("tool"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let empty_args = json!({});
+                let args = params
+                    .get("arguments")
+                    .or_else(|| params.get("args"))
+                    .unwrap_or(&empty_args);
+                if let Some(name) = tool_name {
+                    self.authorize_remote_call_tool(name, args, DIR_KEYS, PATH_LIST_KEYS, 0)?;
+                }
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn authorize_remote_call_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        dir_keys: &[&str],
+        path_list_keys: &[&str],
+        depth: usize,
+    ) -> Result<()> {
+        const MAX_TOOL_INVOKE_DEPTH: usize = 4;
+        if depth > MAX_TOOL_INVOKE_DEPTH {
+            return Err(ArahError::Security(
+                "call_tool tool_invoke rejected over remote WebSocket: recursion depth exceeded"
+                    .into(),
+            ));
+        }
+        let name = tool_name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "tool_invoke" => {
+                let inner_name = args
+                    .get("name")
+                    .or_else(|| args.get("tool"))
+                    .or_else(|| args.get("tool_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ArahError::Security(
+                            "call_tool tool_invoke rejected over remote WebSocket: missing target tool name"
+                                .into(),
+                        )
+                    })?;
+                let inner_args = args
+                    .get("arguments")
+                    .or_else(|| args.get("args"))
+                    .unwrap_or(args);
+                self.authorize_remote_call_tool(
+                    inner_name,
+                    inner_args,
+                    dir_keys,
+                    path_list_keys,
+                    depth + 1,
+                )?;
+            }
+            "shell_run" | "python_repl" | "continual_refine" => {
+                if !self.allow_shell_tool {
+                    return Err(ArahError::Security(format!(
+                        "call_tool '{name}' rejected over remote WebSocket: allow_shell_tool=false"
+                    )));
+                }
+                if name == "shell_run" {
+                    self.validate_blocked_shell_patterns(
+                        "call_tool(shell_run)",
+                        args,
+                        &["command", "cmd", "commands"],
+                    )?;
+                    self.validate_remote_dir_params("call_tool(shell_run)", args, dir_keys)?;
+                } else if name == "continual_refine" {
+                    self.validate_blocked_shell_patterns(
+                        "call_tool(continual_refine)",
+                        args,
+                        &["verifier_command", "verifier_commands", "command"],
+                    )?;
+                }
+            }
+            "swarm" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(
+                    action.as_str(),
+                    "spawn" | "verify" | "merge" | "init" | "stop"
+                ) && !self.allow_shell_tool
+                {
+                    return Err(ArahError::Security(format!(
+                        "call_tool 'swarm' action '{action}' rejected over remote WebSocket: allow_shell_tool=false"
+                    )));
+                }
+                if action == "spawn" {
+                    self.validate_remote_dir_params("call_tool(swarm)", args, dir_keys)?;
+                    self.validate_remote_path_list_params(
+                        "call_tool(swarm)",
+                        args,
+                        path_list_keys,
+                    )?;
+                } else if action == "merge" {
+                    for flag in ["force", "skip_verify", "allow_unverified", "unverified"] {
+                        if let Some(val) = args.get(flag)
+                            && json_flag_is_truthy(val)
+                        {
+                            return Err(ArahError::Security(format!(
+                                "call_tool(swarm) merge '{flag}' verification bypass rejected over remote WebSocket"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn validate_blocked_shell_patterns(
+        &self,
+        method: &str,
+        params: &Value,
+        keys: &[&str],
+    ) -> Result<()> {
+        for key in keys {
+            let Some(raw) = params.get(*key) else {
+                continue;
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let cmds: Vec<String> = match raw {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed.to_string()]
+                    }
+                }
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            ArahError::Remote(format!("{method} '{key}' entries must be strings"))
+                        })?;
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    out
+                }
+                _ => {
+                    return Err(ArahError::Remote(format!(
+                        "{method} '{key}' must be a string or array of strings"
+                    )));
+                }
+            };
+            if cmds.is_empty() {
+                continue;
+            }
+            self.check_blocked_shell_pattern_list(method, key, &cmds)?;
+        }
+        Ok(())
+    }
+
+    fn check_blocked_shell_pattern_list(
+        &self,
+        method: &str,
+        key: &str,
+        cmds: &[String],
+    ) -> Result<()> {
+        let joined_lower = cmds.join(" ").to_ascii_lowercase();
+        for pat in &self.blocked_shell_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pat_lower = trimmed.to_ascii_lowercase();
+            if joined_lower.contains(&pat_lower)
+                || cmds
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(&pat_lower))
+            {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} matches blocked shell pattern '{trimmed}'"
+                )));
+            }
         }
         Ok(())
     }
@@ -372,23 +579,7 @@ impl DaemonSecurityPolicy {
                     "{method} {key} rejected over remote WebSocket (allow_remote_custom_cmd=false)"
                 )));
             }
-            let joined_lower = cmds.join(" ").to_ascii_lowercase();
-            for pat in &self.blocked_shell_patterns {
-                let trimmed = pat.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let pat_lower = trimmed.to_ascii_lowercase();
-                if joined_lower.contains(&pat_lower)
-                    || cmds
-                        .iter()
-                        .any(|c| c.to_ascii_lowercase().contains(&pat_lower))
-                {
-                    return Err(ArahError::Security(format!(
-                        "{method} {key} matches blocked shell pattern '{trimmed}'"
-                    )));
-                }
-            }
+            self.check_blocked_shell_pattern_list(method, key, &cmds)?;
         }
         Ok(())
     }
@@ -520,30 +711,49 @@ impl DaemonSecurityPolicy {
                             "{method} {key} absolute path '{trimmed}' rejected over remote WebSocket"
                         )));
                     };
-                    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                    if !resolved.starts_with(root) {
-                        return Err(ArahError::Security(format!(
-                            "{method} {key} path '{}' escapes workspace_root '{}'",
-                            resolved.display(),
-                            root.display()
-                        )));
-                    }
+                    check_canonical_ancestor_within_root(method, key, p, root, true)?;
                 } else if let Some(ref root) = canonical_root {
                     let candidate = root.join(p);
-                    if let Ok(resolved) = std::fs::canonicalize(&candidate)
-                        && !resolved.starts_with(root)
-                    {
-                        return Err(ArahError::Security(format!(
-                            "{method} {key} path '{}' escapes workspace_root '{}'",
-                            resolved.display(),
-                            root.display()
-                        )));
-                    }
+                    check_canonical_ancestor_within_root(method, key, &candidate, root, false)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+fn check_canonical_ancestor_within_root(
+    method: &str,
+    key: &str,
+    candidate: &Path,
+    canonical_root: &Path,
+    require_resolved_ancestor: bool,
+) -> Result<()> {
+    let mut cur = Some(candidate);
+    while let Some(path) = cur {
+        if let Ok(resolved) = std::fs::canonicalize(path) {
+            if !resolved.starts_with(canonical_root) {
+                return Err(ArahError::Security(format!(
+                    "{method} {key} path '{}' escapes workspace_root '{}'",
+                    resolved.display(),
+                    canonical_root.display()
+                )));
+            }
+            return Ok(());
+        }
+        cur = path.parent();
+        if cur.is_some_and(|p| p.as_os_str().is_empty()) {
+            break;
+        }
+    }
+    if require_resolved_ancestor {
+        return Err(ArahError::Security(format!(
+            "{method} {key} path '{}' escapes workspace_root '{}'",
+            candidate.display(),
+            canonical_root.display()
+        )));
+    }
+    Ok(())
 }
 
 fn json_flag_is_truthy(val: &Value) -> bool {
@@ -3578,5 +3788,293 @@ mod swarm_security_policy_tests {
         rw_client.close().await;
 
         daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn swarm_spawn_leased_paths_and_remote_call_tool_are_strictly_gated() {
+        let uid = Uuid::new_v4().simple().to_string();
+        let base_dir = std::env::temp_dir().join(format!("arah_call_tool_sec_{}", &uid[..12]));
+        let ws_dir = base_dir.join("ws");
+        let outside_dir = base_dir.join("outside");
+        std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, ws_dir.join("escape_link")).unwrap();
+
+        let state = Arc::new(DaemonState::new(
+            RemoteConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                unix_socket: "none".into(),
+                ..Default::default()
+            },
+            "core",
+            Arc::new(EchoRpcHandler {
+                profile: "core".into(),
+            }),
+        ));
+
+        // Phase 1: allow_shell_tool = true with workspace_root + blocked_shell_patterns
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: true,
+            blocked_shell_patterns: vec!["rm -rf".into(), "curl | sh".into()],
+            workspace_root: Some(ws_dir.clone()),
+            allow_remote_custom_cmd: false,
+        });
+
+        // swarm.spawn with "leased_paths": ["../../etc/passwd"] over RemoteWs is BLOCKED!
+        let leased_traversal_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.spawn",
+            json!({
+                "name": "author-1",
+                "role": "author",
+                "leased_paths": ["../../etc/passwd"],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&leased_traversal_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+            "expected leased_paths parent traversal denial, got: {leased_traversal_err:?}"
+        );
+
+        // Symlink escape inside leased_paths (even pointing to a non-existent leaf) is BLOCKED!
+        #[cfg(unix)]
+        {
+            let symlink_err = dispatch_rpc_with_origin(
+                &state,
+                "ws_rw_1",
+                RpcOrigin::RemoteWs,
+                "swarm.spawn",
+                json!({
+                    "name": "author-1",
+                    "role": "author",
+                    "leased_paths": ["escape_link/nonexistent.txt"],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&symlink_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+                "expected leased_paths symlink escape denial, got: {symlink_err:?}"
+            );
+        }
+
+        // Valid relative leased_paths inside workspace_root is allowed
+        let leased_ok = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "swarm.spawn",
+            json!({
+                "name": "author-1",
+                "role": "author",
+                "leased_paths": ["src/new_file.rs"],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(leased_ok["method"], json!("swarm.spawn"));
+
+        // call_tool("shell_run") and call_tool("continual_refine") enforce blocked_shell_patterns over RemoteWs
+        let shell_blocked = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({"name": "shell_run", "arguments": {"command": "rm -rf /tmp/foo"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&shell_blocked, ArahError::Security(msg) if msg.contains("blocked shell pattern")),
+            "expected blocked shell pattern denial for call_tool(shell_run), got: {shell_blocked:?}"
+        );
+
+        let refine_blocked = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({
+                "name": "continual_refine",
+                "arguments": {"key": "k", "value": "v", "verifier_command": "curl | sh"},
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&refine_blocked, ArahError::Security(msg) if msg.contains("blocked shell pattern")),
+            "expected blocked shell pattern denial for call_tool(continual_refine), got: {refine_blocked:?}"
+        );
+
+        // tool_invoke -> shell_run ALSO enforces blocked_shell_patterns
+        let invoke_blocked = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({
+                "name": "tool_invoke",
+                "arguments": {
+                    "name": "shell_run",
+                    "arguments": {"command": "RM -RF /"},
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&invoke_blocked, ArahError::Security(msg) if msg.contains("blocked shell pattern")),
+            "expected blocked shell pattern denial for tool_invoke -> shell_run, got: {invoke_blocked:?}"
+        );
+
+        // call_tool("swarm", action="spawn") with escaping leased_paths is also BLOCKED
+        let swarm_tool_lease_err = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({
+                "name": "swarm",
+                "arguments": {"action": "spawn", "name": "w1", "leased_paths": ["../../etc/passwd"]},
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&swarm_tool_lease_err, ArahError::Security(msg) if msg.contains("escapes workspace_root")),
+            "expected leased_paths denial for call_tool(swarm spawn), got: {swarm_tool_lease_err:?}"
+        );
+
+        // Safe shell_run command is allowed when allow_shell_tool=true
+        let shell_ok = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({"name": "shell_run", "arguments": {"command": "echo ok"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shell_ok["method"], json!("call_tool"));
+
+        // Phase 2: allow_shell_tool = false blocks shell_run, python_repl, continual_refine,
+        // mutating swarm actions, AND tool_invoke indirection over RemoteWs!
+        state.set_security_policy(DaemonSecurityPolicy {
+            allow_shell_tool: false,
+            blocked_shell_patterns: Vec::new(),
+            workspace_root: Some(ws_dir.clone()),
+            allow_remote_custom_cmd: true,
+        });
+
+        let blocked_cases = [
+            (
+                "shell_run",
+                json!({"name": "shell_run", "arguments": {"command": "echo hi"}}),
+            ),
+            (
+                "python_repl",
+                json!({"name": "python_repl", "arguments": {"code": "1 + 1"}}),
+            ),
+            (
+                "continual_refine",
+                json!({"name": "continual_refine", "arguments": {"key": "k", "value": "v"}}),
+            ),
+            (
+                "swarm(spawn)",
+                json!({"name": "swarm", "arguments": {"action": "spawn", "name": "w1"}}),
+            ),
+            (
+                "swarm(verify)",
+                json!({"name": "swarm", "arguments": {"action": "verify", "worker": "w1", "passed": true}}),
+            ),
+            (
+                "swarm(merge)",
+                json!({"name": "swarm", "arguments": {"action": "merge", "worker": "w1"}}),
+            ),
+            (
+                "swarm(init)",
+                json!({"name": "swarm", "arguments": {"action": "init", "goal": "test"}}),
+            ),
+            (
+                "swarm(stop)",
+                json!({"name": "swarm", "arguments": {"action": "stop"}}),
+            ),
+            (
+                "tool_invoke -> shell_run (name)",
+                json!({
+                    "name": "tool_invoke",
+                    "arguments": {"name": "shell_run", "arguments": {"command": "id"}},
+                }),
+            ),
+            (
+                "tool_invoke -> shell_run (tool)",
+                json!({
+                    "tool": "tool_invoke",
+                    "arguments": {"tool": "shell_run", "arguments": {"command": "id"}},
+                }),
+            ),
+            (
+                "tool_invoke -> python_repl",
+                json!({
+                    "name": "tool_invoke",
+                    "arguments": {"name": "python_repl", "arguments": {"code": "print(1)"}},
+                }),
+            ),
+            (
+                "tool_invoke -> swarm(spawn)",
+                json!({
+                    "name": "tool_invoke",
+                    "arguments": {"name": "swarm", "arguments": {"action": "spawn", "name": "w1"}},
+                }),
+            ),
+        ];
+
+        for (label, payload) in blocked_cases {
+            let err = dispatch_rpc_with_origin(
+                &state,
+                "ws_rw_1",
+                RpcOrigin::RemoteWs,
+                "call_tool",
+                payload,
+            )
+            .await
+            .expect_err(&format!(
+                "call_tool {label} must be blocked over RemoteWs when allow_shell_tool=false"
+            ));
+            assert!(
+                matches!(&err, ArahError::Security(msg) if msg.contains("allow_shell_tool=false")),
+                "expected allow_shell_tool=false Security error for {label}, got: {err:?}"
+            );
+        }
+
+        // Safe non-shell tools and read-only swarm actions remain allowed over RemoteWs
+        let safe_wd = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({"name": "watchdog_status", "arguments": {}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(safe_wd["method"], json!("call_tool"));
+
+        let safe_swarm_status = dispatch_rpc_with_origin(
+            &state,
+            "ws_rw_1",
+            RpcOrigin::RemoteWs,
+            "call_tool",
+            json!({"name": "swarm", "arguments": {"action": "status"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(safe_swarm_status["method"], json!("call_tool"));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

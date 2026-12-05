@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -11,13 +12,13 @@ use uuid::Uuid;
 
 use arah_config::{Config, ConfigLoadResult, LoadOptions, ProviderConfig, load_config};
 use arah_core::{
-    AbortSignal, AgentLoop, AutoRefineTriggerState, ByosKind, ContextManager, ContinualHarness,
-    GoalCriterion, GoalRecord, GoalStatus, GoalStore, HashlineEditor, InternalVFS, LlmProvider,
-    LoopTurnOutcome, SessionStore, StreamEvent, StreamSink, SubagentSupervisor, SwarmCoordinator,
-    SwarmEntryKind, SwarmStatusSnapshot, SwarmWorkerRole, ToolExecutionPipeline, TtsrEngine,
-    build_byos_provider, build_provider, default_arah_mcp_injection_for, is_byos_provider_name,
-    lookup_model_pricing, make_swarm_protocol_guard, probe_all_byos_clis, resolve_api_key,
-    status_snapshot_to_json,
+    AbortSignal, AgentLoop, AnchoredTokenHint, AutoRefineTriggerState, ByosKind, ContextManager,
+    ContinualHarness, GoalCriterion, GoalRecord, GoalStatus, GoalStore, HashlineEditor,
+    InternalVFS, LlmProvider, LoopTurnOutcome, SessionStore, StreamEvent, StreamSink,
+    SubagentSupervisor, SwarmCoordinator, SwarmEntryKind, SwarmStatusSnapshot, SwarmWorkerRole,
+    ToolExecutionPipeline, TtsrEngine, build_byos_provider, build_provider,
+    default_arah_mcp_injection_for, is_byos_provider_name, lookup_model_pricing,
+    make_swarm_protocol_guard, probe_all_byos_clis, resolve_api_key, status_snapshot_to_json,
 };
 use arah_kernel::{InspectionReport, KernelContext, Plugin, PluginLoader};
 use arah_plugins::{
@@ -55,7 +56,9 @@ pub struct ArahAgentApp {
     pub goal_store: Arc<RwLock<GoalStore>>,
     pub swarm: Arc<SwarmCoordinator>,
     pub fleet: FleetRegistry,
+    pub last_prompt_anchor: RwLock<Option<(String, AnchoredTokenHint)>>,
     active_stream_sink: RwLock<Option<StreamSink>>,
+    suppress_synthetic_swarm_post: Arc<AtomicUsize>,
 }
 
 impl ArahAgentApp {
@@ -108,6 +111,7 @@ impl ArahAgentApp {
         )?);
         let _ = dag.reconcile_orphaned_dispatches();
         let continual = Arc::new(RwLock::new(ContinualHarness::open(&state_dir)?));
+        let active_provider = Arc::new(RwLock::new(config.provider.clone()));
         let subagents = Arc::new(
             SubagentSupervisor::new(
                 config.clone(),
@@ -117,7 +121,8 @@ impl ArahAgentApp {
                 Arc::clone(&ttsr),
                 Some(Arc::clone(&continual)),
             )
-            .with_workspace(ws.clone()),
+            .with_workspace(ws.clone())
+            .with_live_provider(Arc::clone(&active_provider)),
         );
 
         let goal_store = Arc::new(RwLock::new(GoalStore::open(&ws)));
@@ -129,7 +134,6 @@ impl ArahAgentApp {
             Arc::clone(&tape),
             swarm_stream_sink,
         ));
-        let active_provider = Arc::new(RwLock::new(config.provider.clone()));
         let provider_factory = build_provider_factory(
             Arc::clone(&active_provider),
             Arc::clone(&session),
@@ -231,7 +235,9 @@ impl ArahAgentApp {
             goal_store,
             swarm,
             fleet: FleetRegistry::with_defaults(),
+            last_prompt_anchor: RwLock::new(None),
             active_stream_sink: RwLock::new(None),
+            suppress_synthetic_swarm_post: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -274,8 +280,22 @@ impl ArahAgentApp {
 
     /// Updates the live active provider config across all app surfaces (`/doctor`, `/inspect`, `/daemon`).
     pub fn set_active_provider(&self, cfg: ProviderConfig) {
-        if let Ok(mut g) = self.active_provider.write() {
+        let changed = if let Ok(mut g) = self.active_provider.write() {
+            let diff = g.name != cfg.name || g.model != cfg.model;
             *g = cfg;
+            diff
+        } else {
+            false
+        };
+        if changed {
+            self.clear_prompt_anchor();
+        }
+    }
+
+    /// Clears any cached provider-anchored prompt token hint (e.g., on session switch, compaction, or model switch).
+    pub fn clear_prompt_anchor(&self) {
+        if let Ok(mut g) = self.last_prompt_anchor.write() {
+            *g = None;
         }
     }
 
@@ -358,7 +378,7 @@ impl ArahAgentApp {
             }
             if loop_cfg.loop_cfg.emit_resource_meter {
                 text.push_str(
-                    "After each tool turn, a compact `[harness]` meter reports context usage, cache hit ratio, cost, elapsed time, and live Tape UIDs. ",
+                    "After each tool turn, a compact `[harness]` meter reports cache hit ratio, cost, elapsed time, and live Tape UIDs. ",
                 );
             }
             text.push_str(
@@ -389,9 +409,9 @@ impl ArahAgentApp {
                    - Certify and seal claims with `arah_protocol_certify`, `arah_verifier_init` + `arah_verifier_render_report` (sealed `ReportGuard` and `ExposureLedger`), and `arah_export_provenance` (`arah-pce-v1` / ML-BOM / DSSE).\n\
                 2. Live `python_repl` & `arah.*` module map ({venv_note}):\n\
                    - `arah.cap.planner`, `arah.cap.diagnose`, `arah.cap.noise_scaling`: diagnostic planning, capacity diagnosis, Mallows scaling.\n\
-                   - `arah.donor`, `arah.donor.surgery`: `open_donor`, `identify_modality_components`, `excise_modality`, `dequantize_mxfp_block`.\n\
+                   - `arah.donor`, `arah.donor.surgery`: `arah.donor.open`, `identify_modality_components`, `excise_modality`, `dequantize_mxfp_block`.\n\
                    - `arah.xfer.platonic`, `arah.xfer.imprint`, `arah.xfer.procrustes`: Plato's Key transfer, dark-memory unlocking, alignment audits.\n\
-                   - `arah.fb.solvers`, `arah.training_free`: closed-form zero-SGD solvers and correlated portfolio bounds.\n\
+                   - `arah.fb` (`correlated_portfolio_bounds`), `arah.fb.solvers` (closed-form zero-SGD solvers), `arah.training_free` (`certify_training_free`).\n\
                    - `arah.eval.cache`, `arah.eval.sequential`, `arah.eval.compare`: `PredictionCache`, e-processes, CRN/Nash/sample-floor audits.\n\
                    - `arah.claim.protocol`, `arah.claim.report`, `arah.claim.interop`, `arah.meter`: `ProtocolSpec`, `ReportGuard`, `LedgerRecord`, `ExposureLedger`.\n\
                    - `arah.arch.spec`, `arah.arch.taped`, `arah.tgt.kernel_verify`, `arah.src_comp.procedures`: `ArchSpec`, pebbling bounds, kernel verification, `ProcedureLibrary`.\n\
@@ -516,6 +536,7 @@ impl ArahAgentApp {
             *guard = opened;
         }
         self.services.vfs.attach_session(Arc::clone(&self.session));
+        self.clear_prompt_anchor();
         self.bump_auto_refine_branch();
         Ok(new_id)
     }
@@ -849,6 +870,14 @@ impl ArahAgentApp {
             previous: prev_sink,
             active: installed_sink,
         };
+        let current_session_id = self.session.read().ok().map(|s| s.session_id().to_string());
+        let saved_anchor = current_session_id.as_deref().and_then(|sid| {
+            self.last_prompt_anchor.read().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|(saved_sid, _)| saved_sid == sid)
+                    .map(|(_, anchor)| *anchor)
+            })
+        });
         let mut agent = AgentLoop::new(
             loop_cfg,
             provider,
@@ -860,6 +889,8 @@ impl ArahAgentApp {
             Some(Arc::clone(&self.services.continual)),
         )
         .with_goal_store(Arc::clone(&self.goal_store))
+        .with_swarm(Arc::clone(&self.swarm))
+        .with_initial_prompt_anchor(saved_anchor)
         .with_auto_refine_env(
             &self.workspace,
             self.config.security.allow_shell_tool,
@@ -875,7 +906,22 @@ impl ArahAgentApp {
         if let Some((steer, follow)) = live_queues {
             agent = agent.with_live_queues(steer, follow);
         }
-        agent.run_turn(prompt, goal).await
+        let res = agent.run_turn(prompt, goal).await;
+        if let Ok(ref outcome) = res
+            && let Ok(mut guard) = self.last_prompt_anchor.write()
+        {
+            let sid_after = self
+                .session
+                .read()
+                .ok()
+                .map(|s| s.session_id().to_string())
+                .or(current_session_id);
+            *guard = match (sid_after, outcome.final_prompt_anchor) {
+                (Some(sid), Some(anchor)) => Some((sid, anchor)),
+                _ => None,
+            };
+        }
+        res
     }
 
     /// Builds the active `LlmProvider` pinned to this app's canonical `workspace` and `profile`.
@@ -1265,9 +1311,10 @@ impl ArahAgentApp {
             .ok()
             .is_some_and(|g| g.is_some());
         if !has_sink {
-            self.sync_stream_sinks(Some(make_event_ring_stream_sink(Arc::clone(
-                &daemon.state.events,
-            ))));
+            self.sync_stream_sinks(Some(make_event_ring_stream_sink(
+                Arc::clone(&daemon.state.events),
+                Arc::clone(&self.suppress_synthetic_swarm_post),
+            )));
         }
         Ok(daemon)
     }
@@ -1365,11 +1412,6 @@ fn swarm_status_snapshot_json(snap: &SwarmStatusSnapshot) -> Value {
                 .as_ref()
                 .and_then(|r| r.verification_notes.clone())
                 .unwrap_or_default();
-            let merged = snap.recent_board.iter().any(|e| {
-                e.kind == SwarmEntryKind::Decision
-                    && e.mentions.iter().any(|m| m == &w.name)
-                    && e.body.starts_with("Merged verified artifact from ")
-            });
             json!({
                 "name": &w.name,
                 "role": w.role.as_str(),
@@ -1384,7 +1426,7 @@ fn swarm_status_snapshot_json(snap: &SwarmStatusSnapshot) -> Value {
                 "files_changed": files_changed,
                 "guard_blocks": guard_blocks,
                 "verified": w.verified,
-                "merged": merged,
+                "merged": w.merged,
                 "verification_summary": verification_summary,
                 "receipt": &w.receipt,
                 "last_activity_ms": w.last_activity_ms,
@@ -1408,7 +1450,10 @@ fn swarm_status_snapshot_json(snap: &SwarmStatusSnapshot) -> Value {
     val
 }
 
-fn make_event_ring_stream_sink(ev_ring: Arc<EventStreamRing>) -> StreamSink {
+fn make_event_ring_stream_sink(
+    ev_ring: Arc<EventStreamRing>,
+    suppress_synthetic_swarm_post: Arc<AtomicUsize>,
+) -> StreamSink {
     Arc::new(move |se: StreamEvent| match se {
         StreamEvent::TextDelta(t) => {
             ev_ring.publish("turn.delta", json!({"text": t}));
@@ -1584,23 +1629,22 @@ fn make_event_ring_stream_sink(ev_ring: Arc<EventStreamRing>) -> StreamSink {
                 upd["active"] = json!(true);
             }
             ev_ring.publish("swarm.updated", upd);
-            if matches!(
-                kind.as_str(),
-                "goal"
-                    | "assignment"
-                    | "post"
-                    | "status"
-                    | "artifact"
-                    | "verification_receipt"
-                    | "decision"
-                    | "escalation"
-                    | "watchdog_escalation"
-            ) {
-                let board_kind = if kind == "watchdog_escalation" {
-                    "escalation"
-                } else {
-                    kind.as_str()
-                };
+            let board_kind = match kind.as_str() {
+                "merge_conflict" | "watchdog_escalation" | "budget_exceeded" | "escalation" => {
+                    Some("escalation")
+                }
+                "merged" | "merged_no_changes" | "decision" => Some("decision"),
+                "worker_finished" | "artifact" => Some("artifact"),
+                "worker_spawned" | "assignment" => Some("assignment"),
+                "verification_receipt" => Some("verification_receipt"),
+                "post" => Some("post"),
+                "goal" => Some("goal"),
+                "status" => Some("status"),
+                _ => None,
+            };
+            let suppressed =
+                actor == "user" && suppress_synthetic_swarm_post.load(Ordering::Acquire) > 0;
+            if !suppressed && let Some(board_kind) = board_kind {
                 ev_ring.publish(
                     "swarm.message",
                     json!({
@@ -2517,11 +2561,23 @@ impl AppRpcHandler {
                     })
                     .unwrap_or_default();
                 let request_id = params.get("request_id").and_then(Value::as_str);
+                struct SuppressSwarmPostGuard(Arc<AtomicUsize>);
+                impl Drop for SuppressSwarmPostGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                self.app
+                    .suppress_synthetic_swarm_post
+                    .fetch_add(1, Ordering::AcqRel);
+                let _suppress_guard =
+                    SuppressSwarmPostGuard(Arc::clone(&self.app.suppress_synthetic_swarm_post));
                 let entry = self
                     .app
                     .swarm
                     .post_message(swarm_id, "user", kind, body, mentions, request_id)
                     .await?;
+                drop(_suppress_guard);
                 let val = serde_json::to_value(&entry)?;
                 if let Some(ev) = &events {
                     ev.publish("swarm.message", val.clone());
@@ -2770,7 +2826,7 @@ impl AppRpcHandler {
                         });
                         (goal_record_to_json(&rec)?, Some(ev))
                     }
-                    "update_checklist" => {
+                    "update_checklist" | "set_checklist" => {
                         let list_val = params.get("checklist").ok_or_else(|| {
                             ArahError::Remote(
                                 "goal.update action='update_checklist' requires 'checklist' array"
@@ -2829,7 +2885,12 @@ impl AppRpcHandler {
                     abort_slot: Arc::clone(&self.active_turn_abort),
                     queues_slot: Arc::clone(&self.active_turn_queues),
                 };
-                let sink: Option<StreamSink> = events.clone().map(make_event_ring_stream_sink);
+                let sink: Option<StreamSink> = events.clone().map(|ev| {
+                    make_event_ring_stream_sink(
+                        ev,
+                        Arc::clone(&self.app.suppress_synthetic_swarm_post),
+                    )
+                });
                 let res = self
                     .app
                     .run_prompt_streaming_full(

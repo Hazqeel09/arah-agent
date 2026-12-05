@@ -652,6 +652,7 @@ kbd {
 .msg-body p { margin: 0 0 8px; }
 .msg-body p:last-child { margin-bottom: 0; }
 .msg-body h1, .msg-body h2, .msg-body h3 { margin: 10px 0 6px; font-size: var(--text-lg); font-weight: 650; }
+.msg-body h4, .msg-body h5, .msg-body h6 { margin: 8px 0 4px; font-size: var(--text-md); font-weight: 650; }
 .msg-body ul, .msg-body ol { margin: 4px 0 8px; padding-left: 20px; }
 .msg-body li { margin-bottom: 2px; }
 .msg-body a { color: var(--accent); text-decoration: underline; }
@@ -1739,6 +1740,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   let syncPendingOpts = null;
   let lastTurnFinishedSyncAt = 0;
   let swarmMsgSeq = 0;
+  let swarmSyncTimer = null;
+  const SWARM_SYNC_DEBOUNCE_MS = 150;
   const MAX_AUTO_REFINE_CARDS = 50;
   const MAX_STREAM_NOTICES = 50;
   const MAX_SWARM_BOARD_ENTRIES = 200;
@@ -2312,12 +2315,20 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function normalizeGoalProgress(p, tsMs) {
     const src = (p && typeof p === 'object') ? p : {};
-    const round = (typeof src.round === 'number' && Number.isFinite(src.round)) ? src.round : null;
+    const rawRound = (typeof src.round === 'number' && Number.isFinite(src.round))
+      ? src.round
+      : ((typeof src.rounds_used === 'number' && Number.isFinite(src.rounds_used)) ? src.rounds_used : null);
     const maxRounds = (typeof src.max_rounds === 'number' && Number.isFinite(src.max_rounds)) ? src.max_rounds : null;
     const status = String(src.status || '').trim();
-    const summary = String(src.summary || '').trim();
-    const ts = typeof tsMs === 'number' ? tsMs : Date.now();
-    return { round, max_rounds: maxRounds, status, summary, ts };
+    const summary = String(
+      src.summary || src.completion_summary || src.blocker_reason || src.objective || ''
+    ).trim();
+    const ts = (typeof tsMs === 'number' && Number.isFinite(tsMs))
+      ? tsMs
+      : ((typeof src.updated_ms === 'number' && Number.isFinite(src.updated_ms))
+        ? src.updated_ms
+        : ((typeof src.timestamp_ms === 'number' && Number.isFinite(src.timestamp_ms)) ? src.timestamp_ms : Date.now()));
+    return { round: rawRound, max_rounds: maxRounds, status, summary, ts };
   }
 
   function classifyGoalTone(status) {
@@ -2478,7 +2489,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
   function normalizeSwarmStatus(raw, prevStatus) {
     if (!raw || typeof raw !== 'object') return prevStatus || null;
     const src = (raw.swarm && typeof raw.swarm === 'object') ? raw.swarm : raw;
-    const prev = (prevStatus && typeof prevStatus === 'object') ? prevStatus : null;
+    const rawPrev = (prevStatus && typeof prevStatus === 'object') ? prevStatus : null;
+    const incomingSwarmId = typeof src.swarm_id === 'string' ? src.swarm_id.trim() : '';
+    const prevSwarmId = (rawPrev && typeof rawPrev.swarm_id === 'string') ? rawPrev.swarm_id.trim() : '';
+    const prev = (incomingSwarmId && prevSwarmId && incomingSwarmId !== prevSwarmId) ? null : rawPrev;
     const hasIdentity = Boolean(
       src.swarm_id ||
       src.goal ||
@@ -2556,6 +2570,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const src = (wrapped.entry && typeof wrapped.entry === 'object')
       ? wrapped.entry
       : ((wrapped.message && typeof wrapped.message === 'object') ? wrapped.message : wrapped);
+    const swarmId = String(src.swarm_id ?? wrapped.swarm_id ?? '').trim();
     const rawKind = String(src.kind || src.entry_kind || src.type || 'post').trim().toLowerCase();
     const kind = SWARM_BOARD_KINDS.has(rawKind) ? rawKind : (rawKind || 'post');
     const author = String(src.author || src.sender || src.from || 'swarm').trim() || 'swarm';
@@ -2569,13 +2584,16 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const seq = (typeof src.seq === 'number' && Number.isFinite(src.seq)) ? src.seq : null;
     const rawTs = src.timestamp_ms ?? src.created_at_ms ?? src.ts ?? wrapped.timestamp_ms;
     const ts = (typeof rawTs === 'number' && Number.isFinite(rawTs)) ? rawTs : Date.now();
-    const id = String(
-      src.id ||
-      (seq !== null ? ('seq_' + seq) : ('msg_' + fallbackSeq + '_' + ts))
+    const explicitId = typeof src.id === 'string' ? src.id.trim() : '';
+    const id = explicitId || (
+      seq !== null
+        ? ('seq_' + (swarmId ? swarmId + '_' : '') + seq)
+        : ('msg_' + fallbackSeq + '_' + ts)
     );
     return {
       id,
       seq,
+      swarm_id: swarmId,
       kind,
       author,
       mentions,
@@ -2584,18 +2602,72 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     };
   }
 
+  function isSyntheticSwarmEntryId(id) {
+    const s = String(id || '');
+    return !s || s.startsWith('msg_') || s.startsWith('seq_');
+  }
+
+  function mergeSwarmBoardEntry(prev, next) {
+    const keepPrevId = !isSyntheticSwarmEntryId(prev.id) && isSyntheticSwarmEntryId(next.id);
+    const id = keepPrevId ? prev.id : (next.id || prev.id);
+    const prevHasSeq = typeof prev.seq === 'number' && Number.isFinite(prev.seq) && prev.seq > 0;
+    const nextHasSeq = typeof next.seq === 'number' && Number.isFinite(next.seq) && next.seq > 0;
+    const seq = nextHasSeq ? next.seq : (prevHasSeq ? prev.seq : (next.seq ?? prev.seq ?? null));
+    const swarmId = next.swarm_id || prev.swarm_id || '';
+    const mentions = (Array.isArray(next.mentions) && next.mentions.length)
+      ? next.mentions
+      : (Array.isArray(prev.mentions) ? prev.mentions : []);
+    const ts = (prevHasSeq && !nextHasSeq) ? prev.timestamp_ms : (next.timestamp_ms ?? prev.timestamp_ms);
+    return {
+      ...prev,
+      ...next,
+      id,
+      seq,
+      swarm_id: swarmId,
+      mentions,
+      timestamp_ms: ts,
+    };
+  }
+
+  function isDuplicateSwarmBoardEntry(existing, incoming) {
+    if (!existing || !incoming) return false;
+    if (existing.id && incoming.id && existing.id === incoming.id) return true;
+    const eSeq = (typeof existing.seq === 'number' && Number.isFinite(existing.seq) && existing.seq > 0) ? existing.seq : null;
+    const iSeq = (typeof incoming.seq === 'number' && Number.isFinite(incoming.seq) && incoming.seq > 0) ? incoming.seq : null;
+    const eSwarm = String(existing.swarm_id || '').trim();
+    const iSwarm = String(incoming.swarm_id || '').trim();
+    if (eSeq !== null && iSeq !== null && eSeq === iSeq && eSwarm === iSwarm) {
+      return true;
+    }
+    if (eSeq !== null && iSeq !== null && eSeq !== iSeq && eSwarm === iSwarm) {
+      return false;
+    }
+    const swarmCompatible = !eSwarm || !iSwarm || eSwarm === iSwarm;
+    if (!swarmCompatible) return false;
+    const sameAuthor = String(existing.author || '').trim().toLowerCase() === String(incoming.author || '').trim().toLowerCase();
+    const sameKind = String(existing.kind || '').trim().toLowerCase() === String(incoming.kind || '').trim().toLowerCase();
+    const sameBody = String(existing.body || '').trim() === String(incoming.body || '').trim();
+    if (!sameAuthor || !sameKind || !sameBody) return false;
+    const eTs = Number(existing.timestamp_ms);
+    const iTs = Number(incoming.timestamp_ms);
+    if (!Number.isFinite(eTs) || !Number.isFinite(iTs)) return true;
+    return Math.abs(eTs - iTs) <= 2000;
+  }
+
   function appendSwarmBoardEntries(existing, incoming) {
     const base = Array.isArray(existing) ? existing.slice() : [];
-    const byId = new Map();
-    for (let i = 0; i < base.length; i++) {
-      byId.set(base[i].id, i);
-    }
     for (const entry of (Array.isArray(incoming) ? incoming : [])) {
       if (!entry || !entry.id) continue;
-      if (byId.has(entry.id)) {
-        base[byId.get(entry.id)] = entry;
+      let matchIdx = -1;
+      for (let i = base.length - 1; i >= 0; i--) {
+        if (isDuplicateSwarmBoardEntry(base[i], entry)) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx >= 0) {
+        base[matchIdx] = mergeSwarmBoardEntry(base[matchIdx], entry);
       } else {
-        byId.set(entry.id, base.length);
         base.push(entry);
       }
     }
@@ -2818,10 +2890,10 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         continue;
       }
 
-      // Headings
-      const hm = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      // Headings (# through ######)
+      const hm = trimmed.match(/^(#{1,6})\s+(.+)$/);
       if (hm) {
-        const h = mk('h' + Math.min(hm[1].length, 3), '');
+        const h = mk('h' + Math.min(hm[1].length, 6), '');
         appendInlineMarkdown(h, hm[2]);
         frag.appendChild(h);
         i++;
@@ -2862,7 +2934,9 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           i < lines.length &&
           lines[i].trim() &&
           lines[i].trim().includes('|') &&
-          !lines[i].trim().startsWith('```')
+          !lines[i].trim().startsWith('```') &&
+          !lines[i].trim().startsWith('#') &&
+          !lines[i].trim().startsWith('>')
         ) {
           const rowCells = parseTableCells(lines[i]);
           const colCount = Math.max(headerCells.length, rowCells.length);
@@ -2911,7 +2985,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         i < lines.length &&
         lines[i].trim() &&
         !lines[i].trim().startsWith('```') &&
-        !/^(#{1,3})\s+/.test(lines[i].trim()) &&
+        !/^(#{1,6})\s+/.test(lines[i].trim()) &&
         !/^[-*+]\s+/.test(lines[i].trim()) &&
         !/^\d+\.\s+/.test(lines[i].trim()) &&
         !lines[i].trim().startsWith('> ') &&
@@ -4344,6 +4418,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     }
     if (connectingClient) { connectingClient.close(); connectingClient = null; }
     if (activeClient) { activeClient.close(); activeClient = null; }
+    clearSwarmSyncTimer();
     lastServerEntryId = '';
     lastTurnFinishedSyncAt = 0;
     syncPendingOpts = null;
@@ -4353,6 +4428,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       onClose: (intentional) => {
         if (connectingClient === client) connectingClient = null;
         if (activeClient === client) activeClient = null;
+        clearSwarmSyncTimer();
         lastServerEntryId = '';
         lastTurnFinishedSyncAt = 0;
         syncPendingOpts = null;
@@ -4504,20 +4580,40 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       }
       upsertStreamAutoRefineCard(idx >= 0 ? activeRefines[idx] : item);
     } else if (topic === 'swarm.updated') {
+      const payloadObj = (p.swarm && typeof p.swarm === 'object') ? p.swarm : p;
+      const hasFullWorkers = Array.isArray(payloadObj.workers);
       store.update((cur) => {
+        const prevSwarmId = (cur.swarmStatus && cur.swarmStatus.swarm_id) ? String(cur.swarmStatus.swarm_id) : '';
         const nextSwarm = normalizeSwarmStatus(p, cur.swarmStatus);
+        const nextSwarmId = (nextSwarm && nextSwarm.swarm_id) ? String(nextSwarm.swarm_id) : '';
+        const swarmSwitched = Boolean(prevSwarmId && nextSwarmId && prevSwarmId !== nextSwarmId);
         const stoppedOrDone = Boolean(
           nextSwarm && (nextSwarm.status === 'stopped' || nextSwarm.status === 'completed')
         );
-        return {
+        const nextPatch = {
           ...cur,
           swarmStatus: nextSwarm,
           swarmStopConfirm: stoppedOrDone ? false : cur.swarmStopConfirm,
         };
+        if (swarmSwitched) {
+          nextPatch.swarmDiff = null;
+          nextPatch.swarmBoard = Array.isArray(cur.swarmBoard)
+            ? cur.swarmBoard.filter((e) => e && e.swarm_id === nextSwarmId)
+            : [];
+        }
+        return nextPatch;
       });
+      if (!hasFullWorkers) {
+        scheduleSwarmSync();
+      }
     } else if (topic === 'swarm.message') {
       swarmMsgSeq += 1;
-      const entry = normalizeSwarmBoardEntry({ ...p, timestamp_ms: evTs }, swarmMsgSeq);
+      const activeSwarm = store.getSnapshot().swarmStatus;
+      const activeSwarmId = (activeSwarm && activeSwarm.swarm_id) ? String(activeSwarm.swarm_id) : '';
+      const entry = normalizeSwarmBoardEntry(
+        { swarm_id: activeSwarmId, ...p, timestamp_ms: evTs },
+        swarmMsgSeq,
+      );
       store.update((cur) => {
         const nextBoard = appendSwarmBoardEntries(cur.swarmBoard, [entry]);
         const nextPatch = { ...cur, swarmBoard: nextBoard };
@@ -4645,6 +4741,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       client.call('agent.list', {}),
       client.call('swarm.status', {}),
       client.call('swarm.board', { limit: MAX_SWARM_BOARD_ENTRIES }),
+      client.call('goal.status', {}),
     ]);
     if (client !== activeClient) return;
     const val = (i) => (results[i] && results[i].status === 'fulfilled' ? results[i].value : null);
@@ -4660,6 +4757,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
     const agentsRes = val(9);
     const swarmStatusRes = val(10);
     const swarmBoardRes = val(11);
+    const goalStatusRes = val(12);
 
     const cur = store.getSnapshot();
     const activeId = (doc && doc.sessions && doc.sessions.active_session_id) || cur.activeSessionId;
@@ -4774,10 +4872,46 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
           .map((item, idx) => normalizeSwarmBoardEntry(item, idx + 1));
       }
     }
+    const docGoal = (doc && doc.goal && typeof doc.goal === 'object') ? doc.goal : null;
+    const rpcGoal = (goalStatusRes && typeof goalStatusRes === 'object') ? goalStatusRes : null;
+    const rawGoal = (docGoal && (docGoal.status || docGoal.round !== undefined || docGoal.rounds_used !== undefined))
+      ? docGoal
+      : (rpcGoal || docGoal);
+    if (rawGoal) {
+      const normGoal = normalizeGoalProgress(rawGoal, rawGoal.updated_ms);
+      const stLower = normGoal.status.toLowerCase();
+      if (
+        stLower === 'cleared' ||
+        stLower === 'none' ||
+        (rawGoal.active === false && !normGoal.status) ||
+        (normGoal.round === null && !normGoal.status)
+      ) {
+        patch.goalProgress = null;
+      } else {
+        patch.goalProgress = normGoal;
+      }
+    }
     store.update(patch);
   }
 
+  function clearSwarmSyncTimer() {
+    if (swarmSyncTimer !== null) {
+      clearTimeout(swarmSyncTimer);
+      swarmSyncTimer = null;
+    }
+  }
+
+  function scheduleSwarmSync() {
+    if (!activeClient) return;
+    clearSwarmSyncTimer();
+    swarmSyncTimer = setTimeout(() => {
+      swarmSyncTimer = null;
+      if (activeClient) syncSwarm();
+    }, SWARM_SYNC_DEBOUNCE_MS);
+  }
+
   async function syncSwarm() {
+    clearSwarmSyncTimer();
     if (!activeClient) return;
     const client = activeClient;
     const results = await Promise.allSettled([
@@ -4901,7 +5035,8 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         const next = { ...cur, swarmPostDraft: '' };
         if (res && typeof res === 'object' && (res.id || res.entry || res.body || res.seq !== undefined)) {
           swarmMsgSeq += 1;
-          const entry = normalizeSwarmBoardEntry(res, swarmMsgSeq);
+          const activeSwarmId = (cur.swarmStatus && cur.swarmStatus.swarm_id) ? String(cur.swarmStatus.swarm_id) : '';
+          const entry = normalizeSwarmBoardEntry({ swarm_id: activeSwarmId, ...res }, swarmMsgSeq);
           next.swarmBoard = appendSwarmBoardEntries(cur.swarmBoard, [entry]);
         }
         return next;
@@ -5638,6 +5773,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       store,
       handleLiveEvent,
       setClient: (c) => { activeClient = c; },
+      syncAllData,
       syncSwarm,
       postSwarmMessage,
       fetchWorkerDiff,
@@ -5645,8 +5781,12 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
       stopSwarmRun,
       selectTab,
       renderMarkdownDom,
+      normalizeSwarmStatus,
+      normalizeSwarmBoardEntry,
+      appendSwarmBoardEntries,
       formatElapsedMs,
       summarizeWriteFileTool,
+      SWARM_SYNC_DEBOUNCE_MS,
       MAX_SWARM_BOARD_ENTRIES,
       MAX_SWARM_WORKERS,
     };

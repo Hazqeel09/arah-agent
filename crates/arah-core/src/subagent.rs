@@ -20,9 +20,11 @@ use arah_types::{ArahError, Result};
 use crate::context_mgr::{ContextManager, MaskingPolicy};
 use crate::continual::ContinualHarness;
 use crate::loop_engine::{AgentLoop, LoopTurnOutcome};
-use crate::pipeline::ToolExecutionPipeline;
-use crate::providers::{LlmProvider, StreamEvent, StreamSink, lookup_model_pricing};
-use crate::session::SessionStore;
+use crate::pipeline::{ToolExecutionPipeline, ToolSpec};
+use crate::providers::{
+    AbortSignal, LlmProvider, ModelResponse, StreamEvent, StreamSink, lookup_model_pricing,
+};
+use crate::session::{ChatMessage, SessionStore};
 use crate::ttsr::TtsrEngine;
 
 const PROGRESS_THROTTLE_MS: u64 = 250;
@@ -108,6 +110,53 @@ struct LiveTelemetry {
     tool_calls_executed: usize,
     guard_blocks: Vec<SubagentGuardBlock>,
     last_progress_emit: Option<Instant>,
+    estimated_cost_usd: f64,
+}
+
+/// Lightweight provider decorator that records real `estimated_cost_usd` into `LiveTelemetry`
+/// after every completed LLM turn so `Failed`, `TimedOut`, and `Cancelled` subagents still
+/// report accurate accumulated spend.
+struct CostTrackingProvider {
+    inner: Arc<dyn LlmProvider>,
+    telemetry: Arc<std::sync::Mutex<LiveTelemetry>>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for CostTrackingProvider {
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<ModelResponse> {
+        let resp = self.inner.complete(messages, tools).await?;
+        if resp.usage.estimated_cost_usd.is_finite()
+            && resp.usage.estimated_cost_usd > 0.0
+            && let Ok(mut t) = self.telemetry.lock()
+        {
+            t.estimated_cost_usd += resp.usage.estimated_cost_usd;
+        }
+        Ok(resp)
+    }
+
+    async fn complete_streaming(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        on_event: Option<StreamSink>,
+        abort: Option<AbortSignal>,
+    ) -> Result<ModelResponse> {
+        let resp = self
+            .inner
+            .complete_streaming(messages, tools, on_event, abort)
+            .await?;
+        if resp.usage.estimated_cost_usd.is_finite()
+            && resp.usage.estimated_cost_usd > 0.0
+            && let Ok(mut t) = self.telemetry.lock()
+        {
+            t.estimated_cost_usd += resp.usage.estimated_cost_usd;
+        }
+        Ok(resp)
+    }
 }
 
 struct AbortHandleGuard(Option<AbortHandle>);
@@ -155,12 +204,38 @@ fn snapshot_live_summary(entry: &LiveSubagent, timed_out_wait: bool) -> Subagent
             s.active_tool = t.active_tool.clone();
             s.tool_calls_executed = t.tool_calls_executed;
             s.guard_blocks = t.guard_blocks.clone();
+            if t.estimated_cost_usd.is_finite() && t.estimated_cost_usd > 0.0 {
+                s.estimated_cost_usd = s.estimated_cost_usd.max(t.estimated_cost_usd);
+            }
         }
         if timed_out_wait {
             s.timed_out = true;
         }
     }
     s
+}
+
+async fn wait_for_subagent_terminal(
+    mut state_rx: watch::Receiver<SubagentState>,
+    mut fin_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *state_rx.borrow() != SubagentState::Running || *fin_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            res = state_rx.changed() => {
+                if res.is_err() || *state_rx.borrow() != SubagentState::Running {
+                    break;
+                }
+            }
+            res = fin_rx.changed() => {
+                if res.is_err() || *fin_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,15 +251,17 @@ fn emit_parent_progress(
 ) {
     let sink = parent_sink.read().ok().and_then(|g| g.clone());
     if let Some(ui) = sink {
-        ui(StreamEvent::SubagentProgress {
-            subagent_id: subagent_id.to_string(),
-            role: role.to_string(),
-            state: state.as_str().to_string(),
-            turn,
-            active_tool,
-            elapsed_ms,
-            guard_blocks,
-        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ui(StreamEvent::SubagentProgress {
+                subagent_id: subagent_id.to_string(),
+                role: role.to_string(),
+                state: state.as_str().to_string(),
+                turn,
+                active_tool,
+                elapsed_ms,
+                guard_blocks,
+            });
+        }));
     }
 }
 
@@ -223,6 +300,7 @@ fn format_guard_block_lines(blocks: &[SubagentGuardBlock]) -> String {
 /// session file and enforcing `config.loop_cfg.max_subagent_depth`.
 pub struct SubagentSupervisor {
     config: Config,
+    live_provider: Option<Arc<RwLock<arah_config::ProviderConfig>>>,
     sessions_dir: PathBuf,
     workspace: PathBuf,
     pipeline: Arc<ToolExecutionPipeline>,
@@ -245,6 +323,7 @@ impl SubagentSupervisor {
     ) -> Self {
         Self {
             config,
+            live_provider: None,
             sessions_dir,
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             pipeline,
@@ -259,6 +338,16 @@ impl SubagentSupervisor {
 
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = workspace.into();
+        self
+    }
+
+    /// Attaches a shared live `ProviderConfig` slot so `/login` and `/model` changes propagate
+    /// immediately to newly spawned child subagents and swarm workers.
+    pub fn with_live_provider(
+        mut self,
+        live_provider: Arc<RwLock<arah_config::ProviderConfig>>,
+    ) -> Self {
+        self.live_provider = Some(live_provider);
         self
     }
 
@@ -344,8 +433,19 @@ impl SubagentSupervisor {
         goal: Option<String>,
         parent_depth: usize,
         provider: Arc<dyn LlmProvider>,
-        opts: SubagentSpawnOptions,
+        mut opts: SubagentSpawnOptions,
     ) -> Result<SubagentSummary> {
+        // Defense-in-depth (Auditor 3 P0-1): if called from inside a scoped swarm worker,
+        // never allow a child subagent to drop its parent's swarm actor, worktree, or read-only
+        // isolation constraints!
+        if opts.swarm_actor.is_none()
+            && let Some(parent_ctx) = crate::swarm::current_swarm_actor()
+        {
+            opts.workspace_override = Some(parent_ctx.worktree_root.clone());
+            opts.read_only = opts.read_only || parent_ctx.read_only;
+            opts.swarm_actor = Some(parent_ctx);
+        }
+
         // Always take max(caller_supplied, true_task_local_depth) so an LLM cannot spoof depth=0!
         let effective_parent = parent_depth.max(current_subagent_depth());
         let child_depth = effective_parent + 1;
@@ -382,6 +482,11 @@ impl SubagentSupervisor {
         };
 
         let mut cfg = self.config.clone();
+        if let Some(ref lp) = self.live_provider
+            && let Ok(guard) = lp.read()
+        {
+            cfg.provider = guard.clone();
+        }
         cfg.loop_cfg.auto_refine_turn_verification = false;
         let capped_turns = cfg
             .loop_cfg
@@ -570,9 +675,14 @@ impl SubagentSupervisor {
                     }
                 });
 
+                let tracked_provider: Arc<dyn LlmProvider> = Arc::new(CostTrackingProvider {
+                    inner: provider,
+                    telemetry: Arc::clone(&telemetry_child),
+                });
+
                 let mut agent = AgentLoop::new(
                     cfg,
-                    provider,
+                    tracked_provider,
                     pipe,
                     child_session,
                     tape,
@@ -630,20 +740,27 @@ impl SubagentSupervisor {
                 };
 
                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                let (live_turns, live_tool_calls, mut collected_blocks) = telemetry_child
-                    .lock()
-                    .map(|t| {
-                        (
-                            t.turns_executed,
-                            t.tool_calls_executed,
-                            t.guard_blocks.clone(),
-                        )
-                    })
-                    .unwrap_or_else(|_| (0, 0, Vec::new()));
+                let (live_turns, live_tool_calls, mut collected_blocks, live_cost_usd) =
+                    telemetry_child
+                        .lock()
+                        .map(|t| {
+                            (
+                                t.turns_executed,
+                                t.tool_calls_executed,
+                                t.guard_blocks.clone(),
+                                if t.estimated_cost_usd.is_finite() && t.estimated_cost_usd > 0.0 {
+                                    t.estimated_cost_usd
+                                } else {
+                                    0.0
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|_| (0, 0, Vec::new(), 0.0));
 
                 let mut final_state = SubagentState::Failed;
                 let mut final_turns = live_turns;
                 let mut final_guard_count = collected_blocks.len();
+                let mut inbox_msg: Option<String> = None;
 
                 {
                     let mut map = children.lock().await;
@@ -651,9 +768,13 @@ impl SubagentSupervisor {
                         if entry.summary.state == SubagentState::Cancelled {
                             entry.summary.active_tool = None;
                             entry.summary.elapsed_ms = elapsed_ms;
-                            entry.summary.turns_executed = live_turns;
-                            entry.summary.tool_calls_executed = live_tool_calls;
+                            entry.summary.turns_executed =
+                                entry.summary.turns_executed.max(live_turns);
+                            entry.summary.tool_calls_executed =
+                                entry.summary.tool_calls_executed.max(live_tool_calls);
                             entry.summary.guard_blocks = collected_blocks;
+                            entry.summary.estimated_cost_usd =
+                                entry.summary.estimated_cost_usd.max(live_cost_usd);
                             final_state = SubagentState::Cancelled;
                             final_turns = entry.summary.turns_executed;
                             final_guard_count = entry.summary.guard_blocks.len();
@@ -669,11 +790,13 @@ impl SubagentSupervisor {
                                     entry.summary.turns_executed = live_turns;
                                     entry.summary.tool_calls_executed = live_tool_calls;
                                     entry.summary.guard_blocks = collected_blocks.clone();
+                                    entry.summary.estimated_cost_usd =
+                                        entry.summary.estimated_cost_usd.max(live_cost_usd);
                                     final_state = SubagentState::Failed;
                                     final_turns = live_turns;
                                     final_guard_count = collected_blocks.len();
                                     let gb = format_guard_block_lines(&collected_blocks);
-                                    inbox.lock().await.push(format!(
+                                    inbox_msg = Some(format!(
                                         "[subagent:{sid_clone} ({role_clone}) FAILED] {err_msg}{gb}"
                                     ));
                                 }
@@ -708,13 +831,20 @@ impl SubagentSupervisor {
                                         entry.summary.tool_calls_executed =
                                             live_tool_calls.max(out.tool_results.len());
                                         entry.summary.guard_blocks = collected_blocks.clone();
+                                        let out_cost = if out.usage.estimated_cost_usd.is_finite()
+                                            && out.usage.estimated_cost_usd > 0.0
+                                        {
+                                            out.usage.estimated_cost_usd
+                                        } else {
+                                            0.0
+                                        };
                                         entry.summary.estimated_cost_usd =
-                                            out.usage.estimated_cost_usd;
+                                            live_cost_usd.max(out_cost);
                                         final_state = SubagentState::Completed;
                                         final_turns = out.turns_executed;
                                         final_guard_count = collected_blocks.len();
                                         let gb = format_guard_block_lines(&collected_blocks);
-                                        inbox.lock().await.push(format!(
+                                        inbox_msg = Some(format!(
                                             "[subagent:{sid_clone} ({role_clone}) COMPLETED] {}{gb}",
                                             out.final_response
                                         ));
@@ -728,11 +858,13 @@ impl SubagentSupervisor {
                                         entry.summary.turns_executed = live_turns;
                                         entry.summary.tool_calls_executed = live_tool_calls;
                                         entry.summary.guard_blocks = collected_blocks.clone();
+                                        entry.summary.estimated_cost_usd =
+                                            entry.summary.estimated_cost_usd.max(live_cost_usd);
                                         final_state = SubagentState::Failed;
                                         final_turns = live_turns;
                                         final_guard_count = collected_blocks.len();
                                         let gb = format_guard_block_lines(&collected_blocks);
-                                        inbox.lock().await.push(format!(
+                                        inbox_msg = Some(format!(
                                             "[subagent:{sid_clone} ({role_clone}) FAILED] {err_msg}{gb}"
                                         ));
                                     }
@@ -745,11 +877,13 @@ impl SubagentSupervisor {
                                         entry.summary.turns_executed = live_turns;
                                         entry.summary.tool_calls_executed = live_tool_calls;
                                         entry.summary.guard_blocks = collected_blocks.clone();
+                                        entry.summary.estimated_cost_usd =
+                                            entry.summary.estimated_cost_usd.max(live_cost_usd);
                                         final_state = SubagentState::Failed;
                                         final_turns = live_turns;
                                         final_guard_count = collected_blocks.len();
                                         let gb = format_guard_block_lines(&collected_blocks);
-                                        inbox.lock().await.push(format!(
+                                        inbox_msg = Some(format!(
                                             "[subagent:{sid_clone} ({role_clone}) FAILED] {err_msg}{gb}"
                                         ));
                                     }
@@ -759,6 +893,15 @@ impl SubagentSupervisor {
                     }
                 }
 
+                // Release `children` lock BEFORE acquiring `inbox` lock to prevent lock-order inversions.
+                if let Some(msg) = inbox_msg {
+                    inbox.lock().await.push(msg);
+                }
+
+                // Notify state & finished channels BEFORE invoking the UI callback so even a
+                // panicking stream sink can never hang `collect()` or `cancel()`.
+                let _ = state_tx.send_replace(final_state);
+                let _ = finished_tx.send_replace(true);
                 emit_parent_progress(
                     &parent_sink,
                     &sid_clone,
@@ -769,8 +912,6 @@ impl SubagentSupervisor {
                     elapsed_ms,
                     final_guard_count,
                 );
-                let _ = state_tx.send_replace(final_state);
-                let _ = finished_tx.send_replace(true);
             });
             if let Some(entry) = map.get_mut(&subagent_id) {
                 entry.handle = Some(handle);
@@ -791,7 +932,7 @@ impl SubagentSupervisor {
         subagent_id: &str,
         timeout_s: Option<f64>,
     ) -> Result<SubagentSummary> {
-        let mut state_rx = {
+        let (state_rx, fin_rx) = {
             let map = self.children.lock().await;
             let entry = map
                 .get(subagent_id)
@@ -799,19 +940,10 @@ impl SubagentSupervisor {
             if entry.summary.state != SubagentState::Running {
                 return Ok(snapshot_live_summary(entry, false));
             }
-            entry.state_rx.clone()
+            (entry.state_rx.clone(), entry.finished_rx.clone())
         };
 
-        let wait_fut = async {
-            loop {
-                if *state_rx.borrow() != SubagentState::Running {
-                    break;
-                }
-                if state_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
+        let wait_fut = wait_for_subagent_terminal(state_rx, fin_rx);
 
         let did_timeout = if let Some(secs) = timeout_s.filter(|s| s.is_finite() && *s >= 0.0) {
             tokio::time::timeout(Duration::from_secs_f64(secs), wait_fut)
@@ -822,10 +954,23 @@ impl SubagentSupervisor {
             false
         };
 
-        let map = self.children.lock().await;
+        let mut map = self.children.lock().await;
         let entry = map
-            .get(subagent_id)
+            .get_mut(subagent_id)
             .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{subagent_id}'")))?;
+        if !did_timeout
+            && entry.summary.state == SubagentState::Running
+            && (entry.handle.as_ref().is_some_and(JoinHandle::is_finished)
+                || entry.finished_rx.has_changed().is_err())
+        {
+            let mut snap = snapshot_live_summary(entry, false);
+            snap.state = SubagentState::Failed;
+            snap.active_tool = None;
+            snap.error = Some("subagent monitor terminated unexpectedly".to_string());
+            entry.summary = snap.clone();
+            let _ = entry.state_tx.send_replace(SubagentState::Failed);
+            return Ok(snap);
+        }
         Ok(snapshot_live_summary(entry, did_timeout))
     }
 
@@ -840,14 +985,14 @@ impl SubagentSupervisor {
         if subagent_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let receivers: Vec<watch::Receiver<SubagentState>> = {
+        let receivers: Vec<(watch::Receiver<SubagentState>, watch::Receiver<bool>)> = {
             let map = self.children.lock().await;
             let mut rxs = Vec::with_capacity(subagent_ids.len());
             for id in subagent_ids {
                 let entry = map
                     .get(id)
                     .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{id}'")))?;
-                rxs.push(entry.state_rx.clone());
+                rxs.push((entry.state_rx.clone(), entry.finished_rx.clone()));
             }
             rxs
         };
@@ -855,18 +1000,7 @@ impl SubagentSupervisor {
         let wait_fut = async move {
             let futs: Vec<_> = receivers
                 .into_iter()
-                .map(|mut rx| {
-                    Box::pin(async move {
-                        loop {
-                            if *rx.borrow() != SubagentState::Running {
-                                break;
-                            }
-                            if rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                })
+                .map(|(state_rx, fin_rx)| Box::pin(wait_for_subagent_terminal(state_rx, fin_rx)))
                 .collect();
             if wait_any {
                 let _ = select_all(futs).await;
@@ -884,19 +1018,33 @@ impl SubagentSupervisor {
             false
         };
 
-        let map = self.children.lock().await;
+        let mut map = self.children.lock().await;
         let mut out = Vec::with_capacity(subagent_ids.len());
         for id in subagent_ids {
             let entry = map
-                .get(id)
+                .get_mut(id)
                 .ok_or_else(|| ArahError::Runtime(format!("unknown subagent '{id}'")))?;
-            out.push(snapshot_live_summary(entry, did_timeout));
+            if entry.summary.state == SubagentState::Running
+                && (entry.handle.as_ref().is_some_and(JoinHandle::is_finished)
+                    || entry.finished_rx.has_changed().is_err())
+            {
+                let mut snap = snapshot_live_summary(entry, false);
+                snap.state = SubagentState::Failed;
+                snap.active_tool = None;
+                snap.error = Some("subagent monitor terminated unexpectedly".to_string());
+                entry.summary = snap.clone();
+                let _ = entry.state_tx.send_replace(SubagentState::Failed);
+                out.push(snap);
+            } else {
+                out.push(snapshot_live_summary(entry, did_timeout));
+            }
         }
         Ok(out)
     }
 
-    /// Cooperatively cancels a running subagent: signals `abort_tx`, waits up to 2 seconds for
-    /// clean teardown (repairing dangling tool calls), and aborts the task handle if still active.
+    /// Cooperatively cancels a running subagent: copies live telemetry into summary, signals
+    /// `abort_tx`, waits up to 2 seconds for clean teardown (repairing dangling tool calls),
+    /// and aborts the task handle if still active.
     pub async fn cancel(&self, subagent_id: &str) -> Result<SubagentSummary> {
         let mut fin_rx = {
             let mut map = self.children.lock().await;
@@ -906,9 +1054,18 @@ impl SubagentSupervisor {
             if entry.summary.state != SubagentState::Running {
                 return Ok(snapshot_live_summary(entry, false));
             }
-            entry.summary.state = SubagentState::Cancelled;
-            entry.summary.active_tool = None;
+            if let Ok(t) = entry.telemetry.lock() {
+                entry.summary.turns_executed = t.turns_executed;
+                entry.summary.tool_calls_executed = t.tool_calls_executed;
+                entry.summary.guard_blocks = t.guard_blocks.clone();
+                if t.estimated_cost_usd.is_finite() && t.estimated_cost_usd > 0.0 {
+                    entry.summary.estimated_cost_usd =
+                        entry.summary.estimated_cost_usd.max(t.estimated_cost_usd);
+                }
+            }
             entry.summary.elapsed_ms = entry.started_at.elapsed().as_millis() as u64;
+            entry.summary.active_tool = None;
+            entry.summary.state = SubagentState::Cancelled;
             let _ = entry.abort_tx.send_replace(true);
             let _ = entry.state_tx.send_replace(SubagentState::Cancelled);
             entry.finished_rx.clone()
@@ -934,6 +1091,18 @@ impl SubagentSupervisor {
             && let Some(jh) = entry.handle.take()
         {
             jh.abort();
+        }
+        if let Ok(t) = entry.telemetry.lock() {
+            entry.summary.turns_executed = entry.summary.turns_executed.max(t.turns_executed);
+            entry.summary.tool_calls_executed =
+                entry.summary.tool_calls_executed.max(t.tool_calls_executed);
+            if t.guard_blocks.len() > entry.summary.guard_blocks.len() {
+                entry.summary.guard_blocks = t.guard_blocks.clone();
+            }
+            if t.estimated_cost_usd.is_finite() && t.estimated_cost_usd > 0.0 {
+                entry.summary.estimated_cost_usd =
+                    entry.summary.estimated_cost_usd.max(t.estimated_cost_usd);
+            }
         }
         entry.summary.state = SubagentState::Cancelled;
         entry.summary.active_tool = None;

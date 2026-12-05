@@ -262,6 +262,8 @@ pub struct SwarmWorkerRecord {
     pub leased_paths: Vec<String>,
     pub receipt: Option<SwarmArtifactReceipt>,
     pub verified: bool,
+    #[serde(default)]
+    pub merged: bool,
     pub last_activity_ms: i64,
     pub consecutive_stale_scans: u32,
     pub model_override: Option<String>,
@@ -399,6 +401,8 @@ pub fn extract_mentions(body: &str, explicit: &[String]) -> Vec<String> {
 
 type RateLimitMap = HashMap<(String, String), VecDeque<i64>>;
 type ObserverDoneMap = BTreeMap<(String, String), watch::Receiver<bool>>;
+type ObserverHandleMap = BTreeMap<(String, String), tokio::task::JoinHandle<()>>;
+type WatchdogTaskMap = BTreeMap<String, tokio::task::AbortHandle>;
 
 /// Stigmergic proof-carrying swarm coordinator managing crash-safe boards, git worktrees,
 /// SQLite leases, adversarial verification receipts, and stashless verified merges.
@@ -414,6 +418,8 @@ pub struct SwarmCoordinator {
     op_lock: Arc<tokio::sync::Mutex<()>>,
     rate_limits: Arc<Mutex<RateLimitMap>>,
     observer_done: Arc<Mutex<ObserverDoneMap>>,
+    observer_handles: Arc<Mutex<ObserverHandleMap>>,
+    watchdog_tasks: Arc<Mutex<WatchdogTaskMap>>,
 }
 
 impl SwarmCoordinator {
@@ -437,6 +443,8 @@ impl SwarmCoordinator {
             op_lock: Arc::new(tokio::sync::Mutex::new(())),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             observer_done: Arc::new(Mutex::new(BTreeMap::new())),
+            observer_handles: Arc::new(Mutex::new(BTreeMap::new())),
+            watchdog_tasks: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -579,6 +587,24 @@ impl SwarmCoordinator {
                 save_receipts_map(&self.init_receipts_path(), &map)?;
             }
         }
+
+        // Sweep dead-PID orphaned worktrees from any prior swarm directories safely.
+        let prior_swarms: Vec<String> = fs::read_dir(self.swarm_root())
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                    .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+                    .filter(|name| name.starts_with("swarm_"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for prior_sid in prior_swarms {
+            let _ = self.worktrees.sweep_stale_worktrees(&prior_sid).await;
+        }
+        let _ = self.worktrees.sweep_stale_worktrees(&swarm_id).await;
+
+        self.start_watchdog_loop(&swarm_id);
 
         self.emit_update(
             &swarm_id,
@@ -908,6 +934,7 @@ impl SwarmCoordinator {
             leased_paths: leased_paths.clone(),
             receipt: None,
             verified: false,
+            merged: false,
             last_activity_ms: now,
             consecutive_stale_scans: 0,
             model_override,
@@ -966,7 +993,7 @@ impl SwarmCoordinator {
         let obs_sid = sid.clone();
         let obs_name = name.to_string();
         let obs_sub_id = subagent_id;
-        tokio::spawn(async move {
+        let obs_handle = tokio::spawn(async move {
             let summary = coord
                 .subagents
                 .collect_with_timeout(&obs_sub_id, None)
@@ -974,6 +1001,10 @@ impl SwarmCoordinator {
             let _ = coord.finalize_worker(&obs_sid, &obs_name, summary).await;
             let _ = done_tx.send_replace(true);
         });
+        if let Ok(mut handles) = self.observer_handles.lock() {
+            handles.insert((sid.clone(), name.to_string()), obs_handle);
+        }
+        self.ensure_watchdog_loop(&sid);
 
         Ok(record)
     }
@@ -984,18 +1015,6 @@ impl SwarmCoordinator {
         worker_name: &str,
         summary_res: Result<SubagentSummary>,
     ) -> Result<()> {
-        let (worker, swarm_stopped) = {
-            let _io = self.lock_io()?;
-            let manifest = load_manifest(&self.manifest_path(swarm_id))?;
-            let Some(rec) = manifest.workers.get(worker_name).cloned() else {
-                return Ok(());
-            };
-            if rec.status != TaskStatus::Running && rec.receipt.is_some() {
-                return Ok(());
-            }
-            (rec, manifest.status == "stopped")
-        };
-
         let (completed_ok, turns, tool_calls, guard_blocks, cost_usd, outcome_text) =
             match summary_res {
                 Ok(s) => {
@@ -1020,148 +1039,237 @@ impl SwarmCoordinator {
                 Err(err) => (false, 0, 0, 0, 0.0, err.to_string()),
             };
 
-        if cost_usd.is_finite() && cost_usd > 0.0 {
-            let _ = self.dag.add_swarm_cost_usd(swarm_id, cost_usd);
-        }
+        let mut siblings_to_cancel: Vec<String> = Vec::new();
+        let mut circuit_break_summary: Option<String> = None;
 
-        let (base_sha, worker_sha, files_changed, insertions, deletions, diff_sha256) =
-            if worker.isolation == IsolationMode::GitWorktree
-                && worker.role == SwarmWorkerRole::Author
-                && worker.branch_name.is_some()
-                && worker.worktree_root.exists()
-                && !swarm_stopped
-            {
-                match self
-                    .worktrees
-                    .compute_worktree_diff(&worker.worktree_handle(swarm_id))
-                    .await
-                {
-                    Ok(diff) => (
-                        Some(diff.base_sha),
-                        Some(diff.worker_sha),
-                        diff.files_changed,
-                        diff.insertions,
-                        diff.deletions,
-                        Some(diff.diff_sha256),
-                    ),
-                    Err(_) => (worker.base_sha.clone(), None, Vec::new(), 0, 0, None),
+        let (next_status, files_len) = {
+            let _op_guard = self.op_lock.lock().await;
+            let worker = {
+                let _io = self.lock_io()?;
+                let manifest = load_manifest(&self.manifest_path(swarm_id))?;
+                // Never overwrite a stopped swarm's worker state or touch cleaned worktrees!
+                if manifest.status == "stopped" {
+                    return Ok(());
                 }
-            } else {
-                (worker.base_sha.clone(), None, Vec::new(), 0, 0, None)
+                let Some(rec) = manifest.workers.get(worker_name).cloned() else {
+                    return Ok(());
+                };
+                if rec.status != TaskStatus::Running && rec.receipt.is_some() {
+                    return Ok(());
+                }
+                rec
             };
 
-        let mut receipt = SwarmArtifactReceipt {
-            worker_name: worker.name.clone(),
-            role: worker.role,
-            task_id: worker.task_id.clone(),
-            isolation: worker.isolation,
-            base_sha,
-            worker_sha,
-            files_changed,
-            insertions,
-            deletions,
-            diff_sha256,
-            turns_executed: turns,
-            tool_calls_executed: tool_calls,
-            guard_blocks,
-            verified_by: None,
-            verified_passed: None,
-            verification_notes: None,
-            tape_uid: None,
-        };
+            let budget_exceeded = if cost_usd.is_finite() && cost_usd > 0.0 {
+                let (spent, exceeded) = self.dag.add_swarm_cost_usd(swarm_id, cost_usd)?;
+                exceeded.then_some(spent)
+            } else {
+                None
+            };
 
-        // Store unforgeable receipt onto TapeStore for content-addressed provenance.
-        if let Ok(mut tape) = self.tape.write() {
-            let uid = format!(
-                "tape:swarm:{}:{}:{}",
-                swarm_id,
-                worker.name,
-                &Uuid::new_v4().simple().to_string()[..8]
-            );
-            if let Ok(val) = serde_json::to_value(&receipt)
-                && let Ok(entry) = tape.put_value(
-                    Some(uid),
-                    &worker.task_id,
+            let (base_sha, worker_sha, files_changed, insertions, deletions, diff_sha256) =
+                if worker.isolation == IsolationMode::GitWorktree
+                    && worker.role == SwarmWorkerRole::Author
+                    && worker.branch_name.is_some()
+                    && worker.worktree_root.exists()
+                {
+                    match self
+                        .worktrees
+                        .compute_worktree_diff(&worker.worktree_handle(swarm_id))
+                        .await
+                    {
+                        Ok(diff) => (
+                            Some(diff.base_sha),
+                            Some(diff.worker_sha),
+                            diff.files_changed,
+                            diff.insertions,
+                            diff.deletions,
+                            Some(diff.diff_sha256),
+                        ),
+                        Err(_) => (worker.base_sha.clone(), None, Vec::new(), 0, 0, None),
+                    }
+                } else {
+                    (worker.base_sha.clone(), None, Vec::new(), 0, 0, None)
+                };
+
+            let lease_mode_note = (worker.isolation == IsolationMode::SharedWorkspaceWithLeases)
+                .then(|| {
+                    "shared workspace lease mode; edits applied in place under lease".to_string()
+                });
+
+            let mut receipt = SwarmArtifactReceipt {
+                worker_name: worker.name.clone(),
+                role: worker.role,
+                task_id: worker.task_id.clone(),
+                isolation: worker.isolation,
+                base_sha,
+                worker_sha,
+                files_changed,
+                insertions,
+                deletions,
+                diff_sha256,
+                turns_executed: turns,
+                tool_calls_executed: tool_calls,
+                guard_blocks,
+                verified_by: None,
+                verified_passed: None,
+                verification_notes: lease_mode_note,
+                tape_uid: None,
+            };
+
+            // Store unforgeable receipt onto TapeStore for content-addressed provenance.
+            if let Ok(mut tape) = self.tape.write() {
+                let uid = format!(
+                    "tape:swarm:{}:{}:{}",
                     swarm_id,
-                    "SwarmArtifactReceipt",
-                    val,
-                    true,
-                )
-            {
-                receipt.tape_uid = Some(entry.uid);
-            }
-        }
-
-        // Proof-carrying invariant: Author completions ALWAYS land in `FinishedUnverified`
-        // (NEVER directly `Done`) until an independent verifier records a passing receipt.
-        let next_status = if !completed_ok {
-            TaskStatus::Failed
-        } else if worker.role == SwarmWorkerRole::Author {
-            TaskStatus::FinishedUnverified
-        } else {
-            TaskStatus::Done
-        };
-
-        let receipt_json = serde_json::to_string(&receipt).ok();
-        if let Ok(Some(cur)) = self.dag.get_task(&worker.task_id) {
-            let _ = self.dag.compare_and_swap_status(
-                &worker.task_id,
-                cur.revision,
-                next_status,
-                receipt_json.as_deref(),
-            );
-        }
-
-        let now = current_epoch_ms();
-        let entry_body = if worker.role == SwarmWorkerRole::Author && completed_ok {
-            format!(
-                "Completed ({}, files={}, +{}/-{}, diff_sha={}): {}",
-                next_status.as_str(),
-                receipt.files_changed.len(),
-                receipt.insertions,
-                receipt.deletions,
-                receipt
-                    .diff_sha256
-                    .as_deref()
-                    .map(|h| &h[..h.len().min(12)])
-                    .unwrap_or("none"),
-                truncate_summary(&outcome_text, 400)
-            )
-        } else {
-            format!(
-                "Finished ({}): {}",
-                next_status.as_str(),
-                truncate_summary(&outcome_text, 400)
-            )
-        };
-
-        {
-            let _io = self.lock_io()?;
-            if let Ok(mut manifest) = load_manifest(&self.manifest_path(swarm_id)) {
-                if let Some(rec) = manifest.workers.get_mut(worker_name) {
-                    rec.status = next_status;
-                    rec.receipt = Some(receipt.clone());
-                    rec.last_activity_ms = now;
-                    rec.consecutive_stale_scans = 0;
+                    worker.name,
+                    &Uuid::new_v4().simple().to_string()[..8]
+                );
+                if let Ok(val) = serde_json::to_value(&receipt)
+                    && let Ok(entry) = tape.put_value(
+                        Some(uid),
+                        &worker.task_id,
+                        swarm_id,
+                        "SwarmArtifactReceipt",
+                        val,
+                        true,
+                    )
+                {
+                    receipt.tape_uid = Some(entry.uid);
                 }
-                manifest.updated_at_ms = now;
-                let _ = save_manifest_atomic(&self.manifest_path(swarm_id), &manifest);
             }
-            let _ = append_board_entry_locked(
-                &self.board_path(swarm_id),
-                swarm_id,
-                worker_name,
-                SwarmEntryKind::Artifact,
-                vec!["coordinator".to_string()],
-                &entry_body,
-                Some(receipt.clone()),
-                None,
-                now,
-            );
-        }
 
-        if worker.role.is_read_only() || next_status == TaskStatus::Failed {
-            let _ = self.dag.release_actor_leases(swarm_id, worker_name);
+            // Proof-carrying invariant: Author completions ALWAYS land in `FinishedUnverified`
+            // (NEVER directly `Done`) until an independent verifier records a passing receipt.
+            let next_status = if !completed_ok {
+                TaskStatus::Failed
+            } else if worker.role == SwarmWorkerRole::Author {
+                TaskStatus::FinishedUnverified
+            } else {
+                TaskStatus::Done
+            };
+
+            let receipt_json = serde_json::to_string(&receipt).ok();
+            if let Ok(Some(cur)) = self.dag.get_task(&worker.task_id) {
+                let _ = self.dag.compare_and_swap_status(
+                    &worker.task_id,
+                    cur.revision,
+                    next_status,
+                    receipt_json.as_deref(),
+                );
+            }
+
+            let now = current_epoch_ms();
+            let entry_body = if worker.role == SwarmWorkerRole::Author && completed_ok {
+                if worker.isolation == IsolationMode::SharedWorkspaceWithLeases {
+                    format!(
+                        "Completed ({}, shared workspace lease mode; edits applied in place under lease): {}",
+                        next_status.as_str(),
+                        truncate_summary(&outcome_text, 400)
+                    )
+                } else {
+                    format!(
+                        "Completed ({}, files={}, +{}/-{}, diff_sha={}): {}",
+                        next_status.as_str(),
+                        receipt.files_changed.len(),
+                        receipt.insertions,
+                        receipt.deletions,
+                        receipt
+                            .diff_sha256
+                            .as_deref()
+                            .map(|h| &h[..h.len().min(12)])
+                            .unwrap_or("none"),
+                        truncate_summary(&outcome_text, 400)
+                    )
+                }
+            } else {
+                format!(
+                    "Finished ({}): {}",
+                    next_status.as_str(),
+                    truncate_summary(&outcome_text, 400)
+                )
+            };
+
+            {
+                let _io = self.lock_io()?;
+                if let Ok(mut manifest) = load_manifest(&self.manifest_path(swarm_id)) {
+                    if manifest.status == "stopped" {
+                        return Ok(());
+                    }
+                    if let Some(rec) = manifest.workers.get_mut(worker_name) {
+                        rec.status = next_status;
+                        rec.receipt = Some(receipt.clone());
+                        rec.last_activity_ms = now;
+                        rec.consecutive_stale_scans = 0;
+                    }
+                    let mut escalate_body: Option<String> = None;
+                    if let Some(spent) = budget_exceeded
+                        && manifest.status != "circuit_broken"
+                    {
+                        manifest.status = "circuit_broken".to_string();
+                        for (other_name, other) in &manifest.workers {
+                            if other_name != worker_name
+                                && other.status == TaskStatus::Running
+                                && let Some(sub_id) = &other.subagent_id
+                            {
+                                siblings_to_cancel.push(sub_id.clone());
+                            }
+                        }
+                        let msg = format!(
+                            "Circuit breaker triggered: budget cap exceeded (${spent:.4} >= ${:.4}); cancelling {} running sibling worker(s).",
+                            manifest.max_cost_usd,
+                            siblings_to_cancel.len()
+                        );
+                        escalate_body = Some(msg.clone());
+                        circuit_break_summary = Some(msg);
+                    }
+                    manifest.updated_at_ms = now;
+                    let _ = save_manifest_atomic(&self.manifest_path(swarm_id), &manifest);
+
+                    let _ = append_board_entry_locked(
+                        &self.board_path(swarm_id),
+                        swarm_id,
+                        worker_name,
+                        SwarmEntryKind::Artifact,
+                        vec!["coordinator".to_string()],
+                        &entry_body,
+                        Some(receipt.clone()),
+                        None,
+                        now,
+                    );
+                    if let Some(esc) = escalate_body {
+                        let _ = append_board_entry_locked(
+                            &self.board_path(swarm_id),
+                            swarm_id,
+                            "coordinator",
+                            SwarmEntryKind::Escalation,
+                            vec!["coordinator".to_string()],
+                            &esc,
+                            None,
+                            None,
+                            now,
+                        );
+                    }
+                }
+            }
+
+            if circuit_break_summary.is_some() {
+                let _ = self.dag.set_swarm_status(swarm_id, "circuit_broken");
+            }
+
+            if worker.role.is_read_only() || next_status == TaskStatus::Failed {
+                let _ = self.dag.release_actor_leases(swarm_id, worker_name);
+            }
+
+            (next_status, receipt.files_changed.len())
+        };
+
+        if let Some(cb_msg) = circuit_break_summary {
+            self.stop_watchdog_loop(swarm_id);
+            for sub_id in siblings_to_cancel {
+                let _ = self.subagents.cancel(&sub_id).await;
+            }
+            self.emit_update(swarm_id, "circuit_broken", "coordinator", cb_msg);
         }
 
         self.emit_update(
@@ -1172,7 +1280,7 @@ impl SwarmCoordinator {
                 "Worker '{}' finished with status {} (files={})",
                 worker_name,
                 next_status.as_str(),
-                receipt.files_changed.len()
+                files_len
             ),
         );
 
@@ -1244,6 +1352,31 @@ impl SwarmCoordinator {
             // Per-sender burst rate limit for worker actors.
             if !is_privileged {
                 self.enforce_rate_limit(&sid, &author_lc, now)?;
+            }
+
+            // Anti-chatter auto-wake breaker for non-user/non-coordinator `@mention` posts
+            // whose kind wakes targets.
+            if !is_privileged
+                && !norm_mentions.is_empty()
+                && kind.wakes_target()
+                && let Err(err) = self.check_and_record_auto_wake(&sid, kind)
+            {
+                let esc_body =
+                    format!("Auto-wake circuit breaker escalated on @{author_trimmed}: {err}");
+                let _ = append_board_entry_locked(
+                    &board_path,
+                    &sid,
+                    "coordinator",
+                    SwarmEntryKind::Escalation,
+                    vec!["coordinator".to_string(), author_trimmed.to_string()],
+                    &esc_body,
+                    None,
+                    None,
+                    now,
+                );
+                drop(_io);
+                self.emit_update(&sid, "auto_wake_limit", author_trimmed, esc_body);
+                return Err(err);
             }
 
             let existing = read_board_entries_from_path(&board_path)?;
@@ -1561,6 +1694,7 @@ impl SwarmCoordinator {
             )));
         }
 
+        let _op_guard = self.op_lock.lock().await;
         let worker = {
             let _io = self.lock_io()?;
             let manifest = load_manifest(&self.manifest_path(&sid))?;
@@ -1764,16 +1898,24 @@ impl SwarmCoordinator {
         let outcome = if worker.isolation == IsolationMode::GitWorktree {
             let handle = worker.worktree_handle(&sid);
             if !allow_unverified_override
-                && let Some(expected_sha) = worker
-                    .receipt
-                    .as_ref()
-                    .and_then(|r| r.diff_sha256.as_deref())
+                && let Some(receipt) = worker.receipt.as_ref()
+                && (receipt.diff_sha256.is_some() || receipt.worker_sha.is_some())
             {
                 let live_diff = self.worktrees.compute_worktree_diff(&handle).await?;
-                if live_diff.diff_sha256 != expected_sha {
+                if let Some(expected_diff_sha) = receipt.diff_sha256.as_deref()
+                    && live_diff.diff_sha256 != expected_diff_sha
+                {
                     return Err(ArahError::Security(format!(
-                        "proof-carrying merge gate blocked '{worker_name}': worktree diff_sha256 drifted since verification (verified={expected_sha}, current={}); re-verification is required.",
+                        "proof-carrying merge gate blocked '{worker_name}': worktree diff_sha256 drifted since verification (verified={expected_diff_sha}, current={}); re-verification is required.",
                         live_diff.diff_sha256
+                    )));
+                }
+                if let Some(expected_worker_sha) = receipt.worker_sha.as_deref()
+                    && live_diff.worker_sha != expected_worker_sha
+                {
+                    return Err(ArahError::Security(format!(
+                        "proof-carrying merge gate blocked '{worker_name}': worktree worker_sha drifted since verification (verified={expected_worker_sha}, current={}); re-verification is required.",
+                        live_diff.worker_sha
                     )));
                 }
             }
@@ -1798,11 +1940,23 @@ impl SwarmCoordinator {
                     files_changed.len()
                 ),
             ),
-            MergeOutcome::NoChanges => (
-                SwarmEntryKind::Decision,
-                "merged_no_changes",
-                format!("Worker @{worker_name} produced no file diff to merge."),
-            ),
+            MergeOutcome::NoChanges => {
+                if worker.isolation == IsolationMode::SharedWorkspaceWithLeases {
+                    (
+                        SwarmEntryKind::Decision,
+                        "merged_in_place",
+                        format!(
+                            "Worker @{worker_name} ran in shared workspace lease mode; edits were already applied in place under lease (no git worktree merge required)."
+                        ),
+                    )
+                } else {
+                    (
+                        SwarmEntryKind::Decision,
+                        "merged_no_changes",
+                        format!("Worker @{worker_name} produced no file diff to merge."),
+                    )
+                }
+            }
             MergeOutcome::Conflict {
                 conflicting_files,
                 rescue_branch,
@@ -1821,6 +1975,16 @@ impl SwarmCoordinator {
 
         {
             let _io = self.lock_io()?;
+            if matches!(&outcome, MergeOutcome::Merged { .. })
+                && let Ok(mut manifest) = load_manifest(&self.manifest_path(&sid))
+            {
+                if let Some(rec) = manifest.workers.get_mut(worker_name) {
+                    rec.merged = true;
+                    rec.last_activity_ms = now;
+                }
+                manifest.updated_at_ms = now;
+                save_manifest_atomic(&self.manifest_path(&sid), &manifest)?;
+            }
             append_board_entry_locked(
                 &self.board_path(&sid),
                 &sid,
@@ -1866,61 +2030,61 @@ impl SwarmCoordinator {
         by_user: bool,
         cleanup_worktrees: bool,
     ) -> Result<SwarmStatusSnapshot> {
-        let _op_guard = self.op_lock.lock().await;
-        let sid = self.resolve_swarm_id(swarm_id)?;
+        // Phase 1 (under op_lock): atomically mark stopped in DAG + manifest, disarm watchdog,
+        // and harvest observer JoinHandles before dropping op_lock so in-flight observers calling
+        // `finalize_worker` see `status == "stopped"` and exit immediately without deadlocking!
+        let (sid, workers_snapshot, obs_handles) = {
+            let _op_guard = self.op_lock.lock().await;
+            let sid = self.resolve_swarm_id(swarm_id)?;
 
-        if by_user {
-            let _ = self.dag.mark_swarm_stopped_by_user(&sid, true)?;
-        }
-        let _ = self.dag.set_swarm_status(&sid, "stopped")?;
+            if by_user {
+                let _ = self.dag.mark_swarm_stopped_by_user(&sid, true)?;
+            }
+            let _ = self.dag.set_swarm_status(&sid, "stopped")?;
+            self.stop_watchdog_loop(&sid);
 
-        let now = current_epoch_ms();
-        let workers_snapshot: Vec<SwarmWorkerRecord> = {
-            let _io = self.lock_io()?;
-            let mut manifest = load_manifest(&self.manifest_path(&sid))?;
-            manifest.status = "stopped".to_string();
-            manifest.updated_at_ms = now;
-            save_manifest_atomic(&self.manifest_path(&sid), &manifest)?;
-            manifest.workers.values().cloned().collect()
+            let now = current_epoch_ms();
+            let workers_snapshot: Vec<SwarmWorkerRecord> = {
+                let _io = self.lock_io()?;
+                let mut manifest = load_manifest(&self.manifest_path(&sid))?;
+                manifest.status = "stopped".to_string();
+                manifest.updated_at_ms = now;
+                save_manifest_atomic(&self.manifest_path(&sid), &manifest)?;
+                manifest.workers.values().cloned().collect()
+            };
+
+            let obs_handles: Vec<tokio::task::JoinHandle<()>> = self
+                .observer_handles
+                .lock()
+                .map(|mut map| {
+                    let keys: Vec<(String, String)> = map
+                        .keys()
+                        .filter(|(k_sid, _)| k_sid == &sid)
+                        .cloned()
+                        .collect();
+                    keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                })
+                .unwrap_or_default();
+
+            (sid, workers_snapshot, obs_handles)
         };
 
+        // Phase 2 (outside op_lock): cancel all worker subagents and await observer JoinHandles
+        // with a 2s timeout BEFORE cleaning up any git worktrees!
         for worker in &workers_snapshot {
             if let Some(ref sub_id) = worker.subagent_id {
                 let _ = self.subagents.cancel(sub_id).await;
             }
-            if worker.status == TaskStatus::Running
-                && let Ok(Some(cur)) = self.dag.get_task(&worker.task_id)
-            {
-                let _ = self.dag.compare_and_swap_status(
-                    &worker.task_id,
-                    cur.revision,
-                    TaskStatus::Failed,
-                    Some("swarm stopped"),
-                );
-            }
-            let _ = self.dag.release_actor_leases(&sid, &worker.name);
         }
-        if let Ok(remaining_leases) = self.dag.list_swarm_leases(&sid) {
-            for lease in remaining_leases {
-                let _ = self.dag.release_actor_leases(&sid, &lease.owner_actor);
-            }
+        if !obs_handles.is_empty() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                futures_util::future::join_all(obs_handles),
+            )
+            .await;
         }
 
-        if cleanup_worktrees {
-            for worker in &workers_snapshot {
-                if worker.isolation == IsolationMode::GitWorktree
-                    && worker.branch_name.as_deref().is_some_and(|b| {
-                        b.starts_with("arah-swarm/") && !b.starts_with("arah-swarm/rescue/")
-                    })
-                {
-                    let _ = self
-                        .worktrees
-                        .cleanup_worktree(&worker.worktree_handle(&sid))
-                        .await;
-                }
-            }
-        }
-
+        // Phase 3 (under op_lock): release leases, clean up worktrees safely, and finalize board.
         let actor = if by_user { "user" } else { "coordinator" };
         let stop_note = if by_user {
             "Swarm stopped by user."
@@ -1928,6 +2092,41 @@ impl SwarmCoordinator {
             "Swarm stopped by coordinator."
         };
         {
+            let _op_guard = self.op_lock.lock().await;
+            for worker in &workers_snapshot {
+                if worker.status == TaskStatus::Running
+                    && let Ok(Some(cur)) = self.dag.get_task(&worker.task_id)
+                {
+                    let _ = self.dag.compare_and_swap_status(
+                        &worker.task_id,
+                        cur.revision,
+                        TaskStatus::Failed,
+                        Some("swarm stopped"),
+                    );
+                }
+                let _ = self.dag.release_actor_leases(&sid, &worker.name);
+            }
+            if let Ok(remaining_leases) = self.dag.list_swarm_leases(&sid) {
+                for lease in remaining_leases {
+                    let _ = self.dag.release_actor_leases(&sid, &lease.owner_actor);
+                }
+            }
+
+            if cleanup_worktrees {
+                for worker in &workers_snapshot {
+                    if worker.isolation == IsolationMode::GitWorktree
+                        && worker.branch_name.as_deref().is_some_and(|b| {
+                            b.starts_with("arah-swarm/") && !b.starts_with("arah-swarm/rescue/")
+                        })
+                    {
+                        let _ = self
+                            .worktrees
+                            .cleanup_worktree(&worker.worktree_handle(&sid))
+                            .await;
+                    }
+                }
+            }
+
             let _io = self.lock_io()?;
             let mut manifest = load_manifest(&self.manifest_path(&sid))?;
             manifest.status = "stopped".to_string();
@@ -2134,6 +2333,75 @@ impl SwarmCoordinator {
         Ok(())
     }
 
+    fn start_watchdog_loop(&self, swarm_id: &str) {
+        let coord = self.clone();
+        let sid = swarm_id.to_string();
+        let handle = tokio::spawn(async move {
+            const SCAN_INTERVAL_SECS: u64 = 30;
+            const STALE_AFTER_MS: i64 = 300_000;
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(SCAN_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick so first scan fires after 30s.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let (is_active, has_running, had_any_workers) = {
+                    let Ok(_io) = coord.lock_io() else {
+                        break;
+                    };
+                    let Ok(manifest) = load_manifest(&coord.manifest_path(&sid)) else {
+                        break;
+                    };
+                    let active = manifest.status == "active";
+                    let running = manifest
+                        .workers
+                        .values()
+                        .any(|w| w.status == TaskStatus::Running);
+                    let had_any = !manifest.workers.is_empty();
+                    (active, running, had_any)
+                };
+                if !is_active {
+                    break;
+                }
+                if !has_running {
+                    if had_any_workers {
+                        break;
+                    }
+                    continue;
+                }
+                let _ = coord.run_watchdog_scan(&sid, STALE_AFTER_MS).await;
+            }
+            if let Ok(mut map) = coord.watchdog_tasks.lock() {
+                map.remove(&sid);
+            }
+        });
+        if let Ok(mut map) = self.watchdog_tasks.lock()
+            && let Some(prev) = map.insert(swarm_id.to_string(), handle.abort_handle())
+        {
+            prev.abort();
+        }
+    }
+
+    fn ensure_watchdog_loop(&self, swarm_id: &str) {
+        let already_armed = self
+            .watchdog_tasks
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(swarm_id));
+        if !already_armed {
+            self.start_watchdog_loop(swarm_id);
+        }
+    }
+
+    fn stop_watchdog_loop(&self, swarm_id: &str) {
+        if let Ok(mut map) = self.watchdog_tasks.lock()
+            && let Some(h) = map.remove(swarm_id)
+        {
+            h.abort();
+        }
+    }
+
     fn emit_update(&self, swarm_id: &str, kind: &str, actor: &str, summary: String) {
         let sink = self.stream_sink.read().ok().and_then(|g| g.clone());
         if let Some(ui) = sink {
@@ -2169,6 +2437,19 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
     let Some(ctx) = current_swarm_actor() else {
         return GuardVerdict::Allow;
     };
+
+    // 0. Unconditionally block recursive subagent escape from inside ANY swarm worker (P0-1).
+    if matches!(
+        req.name.as_str(),
+        "subagent_spawn" | "subagent_cancel" | "subagent_collect"
+    ) {
+        return GuardVerdict::Block(format!(
+            "swarm worker '{}' ({}) cannot invoke '{}' inside a swarm; coordinate via the swarm board instead",
+            ctx.actor,
+            ctx.role.as_str(),
+            req.name
+        ));
+    }
 
     // 1. Role & Privilege Isolation on `swarm` tool.
     if req.name == "swarm" {
@@ -2220,11 +2501,24 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
         };
     }
 
-    // 2. Read-Only Enforcement for Verifier / Explorer / Reviewer.
+    // 2. Strict Explicit Allowlist for Read-Only Workers (Verifier / Explorer / Reviewer) (P0-2).
     if ctx.read_only {
-        if matches!(req.name.as_str(), "write_file" | "hashline_edit") {
+        let allowed_ro = matches!(
+            req.name.as_str(),
+            "vfs_read"
+                | "hashline_read"
+                | "batch_read"
+                | "grep_search"
+                | "glob_find"
+                | "tool_search"
+                | "tool_invoke"
+                | "watchdog_status"
+                | "swarm"
+                | "shell_run"
+        );
+        if !allowed_ro {
             return GuardVerdict::Block(format!(
-                "read-only swarm worker '{}' ({}) cannot call mutating tool '{}'",
+                "read-only swarm worker '{}' ({}) is not permitted to invoke tool '{}'",
                 ctx.actor,
                 ctx.role.as_str(),
                 req.name
@@ -2244,7 +2538,26 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
                     ctx.role.as_str()
                 ));
             }
+            if let Some(bad_path) = find_shell_path_escape(cmd, &ctx.worktree_root) {
+                return GuardVerdict::Block(format!(
+                    "read-only swarm worker '{}' ({}) blocked from shell path escape '{bad_path}'",
+                    ctx.actor,
+                    ctx.role.as_str()
+                ));
+            }
         }
+    } else if ctx.role != SwarmWorkerRole::Coordinator
+        && matches!(
+            req.name.as_str(),
+            "goal" | "fleet_create_task" | "tape_drop" | "continual_refine"
+        )
+    {
+        return GuardVerdict::Block(format!(
+            "swarm worker '{}' ({}) cannot mutate shared coordinator state via '{}'",
+            ctx.actor,
+            ctx.role.as_str(),
+            req.name
+        ));
     }
 
     // 3. Worktree Containment Enforcement for path-bearing tools.
@@ -2297,11 +2610,20 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
     GuardVerdict::Allow
 }
 
-/// Detects mutating or file-redirecting shell commands for read-only swarm workers.
+/// Detects mutating, redirecting, or arbitrary-interpreter shell commands for read-only swarm workers.
 pub fn is_mutating_shell_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
+    }
+
+    // Reject command substitutions, backticks, and process substitutions immediately.
+    if trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
+    {
+        return true;
     }
 
     // Strip harmless fd-to-fd duplications (e.g. `2>&1`, `1>&2`) before checking for output redirects.
@@ -2325,13 +2647,6 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
         if trimmed_seg.is_empty() {
             continue;
         }
-        // Recursively inspect `sh -c ...` / `bash -lc ...` payloads so read-only workers
-        // cannot hide mutating commands inside a nested shell invocation.
-        if let Some(inner_script) = extract_nested_shell_script(trimmed_seg)
-            && is_mutating_shell_command(&inner_script)
-        {
-            return true;
-        }
 
         let tokens: Vec<String> = trimmed_seg
             .split_whitespace()
@@ -2345,23 +2660,227 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
             continue;
         }
 
-        // Skip leading env assignments (`FOO=bar cmd ...`) and wrapper prefixes (`env`, `sudo`, `nohup`, `timeout`, `xargs`).
+        // Peel leading env assignments (`FOO=bar cmd ...`) and wrapper binaries + their flags
+        // (`env`, `sudo`, `xargs`, `timeout`, `nice`, `time`, `stdbuf`, `setsid`, `ionice`,
+        // `nohup`, `command`, `exec`).
         let mut idx = 0;
         while idx < tokens.len() {
-            let tok = tokens[idx].as_str();
-            if tok.contains('=') && !tok.starts_with('-') {
+            let raw_tok = tokens[idx].as_str();
+            if raw_tok.contains('=') && !raw_tok.starts_with('-') {
                 idx += 1;
                 continue;
             }
-            if matches!(tok, "env" | "sudo" | "nohup" | "command" | "exec" | "xargs") {
-                idx += 1;
-                continue;
+            let tok = raw_tok.rsplit('/').next().unwrap_or(raw_tok);
+            match tok {
+                "env" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            a,
+                            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+                        ) {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') || a.contains('=') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "sudo" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(a, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U") {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "xargs" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            a,
+                            "-I" | "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-J" | "-R"
+                        ) {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "timeout" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(a, "-k" | "-s" | "--kill-after" | "--signal") {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    // Skip mandatory duration argument
+                    if idx < tokens.len() {
+                        idx += 1;
+                    }
+                }
+                "nice" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(a, "-n" | "--adjustment") {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "time" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if a == "-o"
+                            || a == "--output"
+                            || a.starts_with("--output=")
+                            || a.starts_with("-o")
+                        {
+                            return true;
+                        }
+                        if matches!(a, "-f" | "--format") {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "stdbuf" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(a, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "setsid" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "ionice" => {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            a,
+                            "-c" | "-n" | "-p" | "-P" | "-u" | "--class" | "--classdata"
+                        ) {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                "nohup" | "command" | "exec" => {
+                    let is_exec = tok == "exec";
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let a = tokens[idx].as_str();
+                        if a == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if is_exec && a == "-a" {
+                            idx += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                _ => break,
             }
-            if tok == "timeout" {
-                idx += 2;
-                continue;
-            }
-            break;
         }
         if idx >= tokens.len() {
             continue;
@@ -2390,11 +2909,75 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 | "unlink"
                 | "shred"
                 | "patch"
-        ) {
+                | "python"
+                | "python3"
+                | "ruby"
+                | "node"
+                | "deno"
+                | "bun"
+                | "perl"
+                | "php"
+                | "lua"
+                | "bash"
+                | "sh"
+                | "zsh"
+                | "dash"
+                | "wget"
+                | "tar"
+                | "unzip"
+                | "zip"
+                | "rsync"
+                | "scp"
+                | "sqlite3"
+        ) || bin.starts_with("python3.")
+            || bin.starts_with("python2")
+        {
             return true;
         }
 
-        if bin == "find" && rest.iter().any(|a| a == "-delete") {
+        if bin == "curl"
+            && rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-o" | "-O"
+                        | "-X"
+                        | "-d"
+                        | "--data"
+                        | "--output"
+                        | "--remote-name"
+                        | "--request"
+                        | "-T"
+                        | "--upload-file"
+                        | "-F"
+                        | "--form"
+                ) || a.starts_with("-o")
+                    || a.starts_with("-O")
+                    || a.starts_with("-X")
+                    || a.starts_with("-d")
+                    || a.starts_with("--data")
+                    || a.starts_with("--output=")
+                    || a.starts_with("--request=")
+            })
+        {
+            return true;
+        }
+
+        if matches!(bin, "awk" | "gawk" | "mawk" | "nawk")
+            && rest
+                .iter()
+                .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--include"))
+        {
+            return true;
+        }
+
+        if bin == "find"
+            && rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+                )
+            })
+        {
             return true;
         }
 
@@ -2403,10 +2986,6 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 .iter()
                 .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"))
         {
-            return true;
-        }
-
-        if bin == "perl" && rest.iter().any(|a| a == "-i" || a.starts_with("-i")) {
             return true;
         }
 
@@ -2425,40 +3004,35 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 }
                 break;
             }
-            if let Some(sub) = rest.get(g).map(String::as_str) {
-                if matches!(
+            if let Some(sub) = rest.get(g).map(String::as_str)
+                && matches!(
                     sub,
-                    "commit"
-                        | "push"
-                        | "add"
-                        | "apply"
+                    "config"
+                        | "tag"
+                        | "branch"
+                        | "commit"
                         | "checkout"
                         | "switch"
                         | "restore"
                         | "reset"
-                        | "clean"
+                        | "apply"
+                        | "am"
                         | "merge"
                         | "rebase"
                         | "cherry-pick"
-                        | "stash"
+                        | "clean"
                         | "rm"
                         | "mv"
+                        | "add"
+                        | "stash"
+                        | "push"
+                        | "pull"
+                        | "fetch"
                         | "init"
                         | "worktree"
-                        | "am"
-                ) {
-                    return true;
-                }
-                if sub == "branch"
-                    && rest[g + 1..].iter().any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-d" | "-D" | "-f" | "-m" | "-M" | "--delete" | "--force"
-                        )
-                    })
-                {
-                    return true;
-                }
+                )
+            {
+                return true;
             }
         }
     }
@@ -2466,34 +3040,74 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
     false
 }
 
-fn extract_nested_shell_script(segment: &str) -> Option<String> {
-    let mut parts = segment.splitn(2, char::is_whitespace);
-    let head = parts.next()?.rsplit('/').next()?;
-    if !matches!(head, "sh" | "bash" | "zsh" | "dash") {
-        return None;
-    }
-    let mut rest = parts.next()?.trim_start();
-    loop {
-        if rest.is_empty() {
-            return None;
-        }
-        let mut flag_parts = rest.splitn(2, char::is_whitespace);
-        let flag = flag_parts.next()?;
-        let after = flag_parts.next().unwrap_or("").trim_start();
-        if flag == "-c" || (flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c'))
-        {
-            let unquoted = after
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .or_else(|| after.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                .unwrap_or(after);
-            return (!unquoted.trim().is_empty()).then(|| unquoted.to_string());
-        }
-        if flag.starts_with('-') {
-            rest = after;
+/// Rejects `..` path traversal tokens or absolute paths outside `worktree_root` inside
+/// read-only worker `shell_run` commands.
+fn find_shell_path_escape(cmd: &str, worktree_root: &Path) -> Option<String> {
+    let normalized = cmd
+        .replace("&&", " ")
+        .replace("||", " ")
+        .replace([';', '|', '\r', '\n'], " ");
+    for raw in normalized.split_whitespace() {
+        let stripped = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '{' | '}'));
+        if stripped.is_empty() {
             continue;
         }
-        return None;
+        // Check both the full token and the RHS of `--flag=/abs/path` or `VAR=../secret`
+        let candidates: [&str; 2] = match stripped.split_once('=') {
+            Some((_, rhs)) => [stripped, rhs],
+            None => [stripped, ""],
+        };
+        for cand in candidates {
+            let c = cand.trim_matches(|ch: char| matches!(ch, '"' | '\''));
+            if c.is_empty() {
+                continue;
+            }
+            if c == ".."
+                || c.starts_with("../")
+                || c.ends_with("/..")
+                || c.contains("/../")
+                || c == "~"
+                || c.starts_with("~/")
+            {
+                return Some(c.to_string());
+            }
+            if c.starts_with('/')
+                && c != "/dev/null"
+                && canonicalize_within_root(worktree_root, Path::new(c)).is_err()
+            {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_glob_base_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains(['*', '?', '[']) {
+        return trimmed.to_string();
+    }
+    let is_abs = trimmed.starts_with('/');
+    let mut prefix: Vec<&str> = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.contains(['*', '?', '[']) {
+            break;
+        }
+        prefix.push(seg);
+    }
+    if prefix.is_empty() {
+        if is_abs {
+            "/".to_string()
+        } else {
+            ".".to_string()
+        }
+    } else if is_abs {
+        format!("/{}", prefix.join("/"))
+    } else {
+        prefix.join("/")
     }
 }
 
@@ -2510,7 +3124,7 @@ fn extract_guard_candidate_paths(tool_name: &str, args: &Value) -> Vec<String> {
             }
         }
         "batch_read" => {
-            for key in ["paths", "files"] {
+            for key in ["requests", "paths", "files"] {
                 if let Some(arr) = args.get(key).and_then(Value::as_array) {
                     for item in arr {
                         if let Some(s) = item.as_str() {
@@ -2521,6 +3135,14 @@ fn extract_guard_candidate_paths(tool_name: &str, args: &Value) -> Vec<String> {
                             .and_then(Value::as_str)
                         {
                             out.push(s.to_string());
+                        } else if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                            if let Some((scheme, rest)) = uri.split_once("://") {
+                                if scheme.eq_ignore_ascii_case("file") {
+                                    out.push(rest.to_string());
+                                }
+                            } else {
+                                out.push(uri.to_string());
+                            }
                         }
                     }
                 }
@@ -2542,12 +3164,30 @@ fn extract_guard_candidate_paths(tool_name: &str, args: &Value) -> Vec<String> {
             }
         }
         "grep_search" | "glob_find" => {
-            if let Some(p) = args.get("path").and_then(Value::as_str)
-                && !p.trim().is_empty()
-                && !p.contains('*')
-                && !p.contains('?')
+            for key in ["subdir", "path"] {
+                if let Some(p) = args.get(key).and_then(Value::as_str)
+                    && !p.trim().is_empty()
+                {
+                    out.push(extract_glob_base_dir(p));
+                }
+            }
+            if tool_name == "glob_find"
+                && let Some(pat) = args.get("pattern").and_then(Value::as_str)
+                && (pat.trim().starts_with('/') || pat.contains(".."))
             {
-                out.push(p.to_string());
+                out.push(extract_glob_base_dir(pat));
+            }
+        }
+        "shell_run" => {
+            if let Some(cwd) = args
+                .get("cwd")
+                .or_else(|| args.get("working_dir"))
+                .or_else(|| args.get("workdir"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(cwd.to_string());
             }
         }
         _ => {}
@@ -2618,11 +3258,12 @@ fn render_swarm_anchor_from_parts(
                 .map(|r| r.files_changed.len())
                 .unwrap_or(0);
             lines.push(format!(
-                "- {} ({}, status={}, verified={}, files={files_n})",
+                "- {} ({}, status={}, verified={}, merged={}, files={files_n})",
                 w.name,
                 w.role.as_str(),
                 w.status.as_str(),
-                w.verified
+                w.verified,
+                w.merged
             ));
         }
     }
@@ -3940,5 +4581,177 @@ mod tests {
         };
         assert!(crate::providers::build_provider(&oc_cfg, None).is_ok());
         assert!(crate::providers::lookup_model_pricing("opencode", "claude-sonnet-4-5").is_none());
+    }
+
+    #[tokio::test]
+    async fn swarm_iter2_hardening_allowlist_shell_wrappers_subagent_block_and_merged_flag() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(wt.join("ok.rs"), "fn ok() {}\n").unwrap();
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+
+        let TestSwarmHarness { dag, pipe, .. } = make_harness(tmp.path());
+        for extra in [
+            "subagent_spawn",
+            "python_repl",
+            "goal",
+            "batch_read",
+            "grep_search",
+        ] {
+            pipe.register_tool(
+                ToolSpec {
+                    name: extra.into(),
+                    description: extra.into(),
+                    parameters: json!({"type": "object"}),
+                    concurrency_safe: true,
+                    owner_plugin: "core".into(),
+                },
+                Arc::new(|_| Box::pin(async { Ok(json!({"ok": true})) })),
+            )
+            .unwrap();
+        }
+        let snap = pipe.snapshot();
+
+        let ro_ctx = SwarmActorContext {
+            swarm_id: "sw_h".into(),
+            actor: "verifier-1".into(),
+            role: SwarmWorkerRole::Verifier,
+            read_only: true,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::GitWorktree,
+        };
+        let author_ctx = SwarmActorContext {
+            swarm_id: "sw_h".into(),
+            actor: "author-1".into(),
+            role: SwarmWorkerRole::Author,
+            read_only: false,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::SharedWorkspaceWithLeases,
+        };
+
+        // P0-1: subagent_spawn unconditionally blocked for BOTH Author and Verifier!
+        for ctx in [&ro_ctx, &author_ctx] {
+            let r = scope_swarm_execution(
+                Some(wt.clone()),
+                Some(ctx.clone()),
+                pipe.execute_one(
+                    &snap,
+                    ToolCallRequest {
+                        call_id: "c_sub".into(),
+                        name: "subagent_spawn".into(),
+                        arguments: json!({"role": "escape", "prompt": "hi"}),
+                    },
+                ),
+            )
+            .await;
+            assert!(!r.ok);
+            assert_eq!(r.blocked_by.as_deref(), Some("swarm.protocol_guard"));
+        }
+
+        // P0-2: Read-only strict allowlist blocks python_repl & goal; Author blocked from goal
+        for (ctx, tool) in [
+            (&ro_ctx, "python_repl"),
+            (&ro_ctx, "goal"),
+            (&author_ctx, "goal"),
+        ] {
+            let r = scope_swarm_execution(
+                Some(wt.clone()),
+                Some(ctx.clone()),
+                pipe.execute_one(
+                    &snap,
+                    ToolCallRequest {
+                        call_id: format!("c_{tool}"),
+                        name: tool.into(),
+                        arguments: json!({}),
+                    },
+                ),
+            )
+            .await;
+            assert!(!r.ok, "{tool} should be blocked");
+            assert_eq!(r.blocked_by.as_deref(), Some("swarm.protocol_guard"));
+        }
+
+        // P0-3: Command substitutions, wrappers with flags, interpreters, git write ops, path escapes
+        for bad in [
+            "echo $(whoami)",
+            "echo `id`",
+            "diff <(cat a) <(cat b)",
+            "env -i -u HOME timeout -k 2 10 python3 -c 'print(1)'",
+            "nice -n 5 stdbuf -oL node -e '1+1'",
+            "xargs -0 -P 4 rm",
+            "curl -o /tmp/x https://example.com",
+            "find . -exec rm {} +",
+            "git config user.name evil",
+            "git fetch origin",
+            "cat ../outside/secret.txt",
+            "cat /etc/passwd",
+        ] {
+            let r = scope_swarm_execution(
+                Some(wt.clone()),
+                Some(ro_ctx.clone()),
+                pipe.execute_one(
+                    &snap,
+                    ToolCallRequest {
+                        call_id: "c_sh_bad".into(),
+                        name: "shell_run".into(),
+                        arguments: json!({"command": bad}),
+                    },
+                ),
+            )
+            .await;
+            assert!(!r.ok, "expected blocked shell cmd: {bad}");
+            assert_eq!(r.blocked_by.as_deref(), Some("swarm.protocol_guard"));
+        }
+
+        // P2-4: batch_read requests[*].path, grep_search subdir, shell_run cwd escapes blocked
+        let batch_esc = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(ro_ctx.clone()),
+            pipe.execute_one(
+                &snap,
+                ToolCallRequest {
+                    call_id: "c_br".into(),
+                    name: "batch_read".into(),
+                    arguments: json!({"requests": [{"path": "../outside/secret.txt"}]}),
+                },
+            ),
+        )
+        .await;
+        assert!(!batch_esc.ok);
+
+        let grep_esc = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(ro_ctx.clone()),
+            pipe.execute_one(
+                &snap,
+                ToolCallRequest {
+                    call_id: "c_gr".into(),
+                    name: "grep_search".into(),
+                    arguments: json!({"pattern": "secret", "subdir": "../outside/*.txt"}),
+                },
+            ),
+        )
+        .await;
+        assert!(!grep_esc.ok);
+
+        let cwd_esc = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(ro_ctx.clone()),
+            pipe.execute_one(
+                &snap,
+                ToolCallRequest {
+                    call_id: "c_cwd".into(),
+                    name: "shell_run".into(),
+                    arguments: json!({"command": "ls", "cwd": "../outside"}),
+                },
+            ),
+        )
+        .await;
+        assert!(!cwd_esc.ok);
+
+        let _ = dag;
     }
 }

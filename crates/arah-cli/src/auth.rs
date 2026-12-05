@@ -519,6 +519,7 @@ pub struct ProviderAuthStatus {
 /// Returns live credential status across all built-in providers without leaking secrets.
 pub fn provider_auth_status_list(active_provider: &str) -> Vec<ProviderAuthStatus> {
     let saved = load_saved_credentials_map();
+    let active_canonical = find_preset(active_provider).map(|p| p.id);
     PROVIDER_PRESETS
         .iter()
         .map(|p| {
@@ -562,7 +563,9 @@ pub fn provider_auth_status_list(active_provider: &str) -> Vec<ProviderAuthStatu
                 env_key: p.default_env_key.to_string(),
                 source,
                 fingerprint: fp,
-                active: p.id == active_provider,
+                active: active_canonical
+                    .map(|id| p.id == id)
+                    .unwrap_or_else(|| p.id.eq_ignore_ascii_case(active_provider.trim())),
             }
         })
         .collect()
@@ -3149,5 +3152,28 @@ mod tests {
             assert_eq!(resolved.id, "sub:opencode");
         }
         assert_eq!(ByosKind::OpenCode.mcp_target_name(), "opencode");
+    }
+
+    #[test]
+    fn provider_auth_status_list_normalizes_byos_aliases_and_model_targets() {
+        for active_input in [
+            "opencode",
+            "OPENCODE",
+            "opencode-sub",
+            "sub:opencode",
+            "sub:opencode/anthropic/claude-sonnet-4-5",
+        ] {
+            let list = provider_auth_status_list(active_input);
+            let active_ids: Vec<&str> = list
+                .iter()
+                .filter(|s| s.active)
+                .map(|s| s.id.as_str())
+                .collect();
+            assert_eq!(
+                active_ids,
+                vec!["sub:opencode"],
+                "expected active preset 'sub:opencode' for input '{active_input}'"
+            );
+        }
     }
 }

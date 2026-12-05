@@ -145,7 +145,7 @@ impl Plugin for ArahPlugin {
 
         register_existing_arah_tools(&pipe, &handle, &svc.workspace, config)?;
         register_v12_arah_tools(&pipe, &handle, &svc.tape, &svc.workspace, config)?;
-        register_arah_guards(&pipe, &handle, config)?;
+        register_arah_guards(&pipe, &handle, &svc.workspace, config)?;
         register_arah_vfs(&svc, &handle)?;
         register_arah_ttsr(&svc);
 
@@ -503,6 +503,38 @@ def _arah_director_rank(_inp):
                 _blocked_exact[_st] = str(_reason)
                 _blocked_steps[_st] = str(_reason)
 
+    _fuzzy_guardrail_warnings = []
+    if len(_matched_procs) == 0 and len(_matched_guards) == 0:
+        for _fp_item in _fuzzy_procs:
+            if not _fp_item.get("is_negative_guardrail"):
+                continue
+            _score = float(_fp_item.get("match_score", 0.0))
+            if _score < 1.0:
+                continue
+            _pid_raw = str(_fp_item.get("procedure_id", "")).strip()
+            _name_raw = str(_fp_item.get("name", "")).strip()
+            _raw_reason = _fp_item.get("guardrail_reason") or _name_raw or "blocked_by_fuzzy_guardrail"
+            _reason = f"[fuzzy guardrail {_pid_raw} (score={_score:.2f})]: {_raw_reason}"
+            _fuzzy_guardrail_warnings.append({
+                "procedure_id": _pid_raw,
+                "name": _name_raw,
+                "fault_pattern": str(_fp_item.get("fault_pattern", "")),
+                "match_score": _score,
+                "edit_pipeline": list(_fp_item.get("edit_pipeline") or ()),
+                "guardrail_reason": _reason,
+            })
+            _pid_l = _pid_raw.lower()
+            _name_l = _name_raw.lower()
+            if _pid_l and _pid_l not in _blocked_exact:
+                _blocked_exact[_pid_l] = _reason
+            if _name_l and _name_l not in _blocked_exact:
+                _blocked_exact[_name_l] = _reason
+            for _step in _fp_item.get("edit_pipeline") or ():
+                _st = str(_step).strip().lower()
+                if _st:
+                    _blocked_exact.setdefault(_st, _reason)
+                    _blocked_steps.setdefault(_st, _reason)
+
     _ranked = []
     _hit_probs = []
     for _c in _cands:
@@ -566,6 +598,7 @@ def _arah_director_rank(_inp):
         ],
         "matched_guardrail_ids": [str(g.procedure_id) for g in _matched_guards],
         "fuzzy_matched_procedures": _fuzzy_procs,
+        "fuzzy_guardrail_warnings": _fuzzy_guardrail_warnings,
         "suggested_fault_patterns": _suggested_fault_patterns,
         "available_fault_patterns": _available_fault_patterns,
         "ranked": _ranked,
@@ -585,7 +618,23 @@ _arah_director_rank(_inp)
                             res.traceback.as_deref(),
                         ));
                     }
-                    h.director_consulted.store(true, Ordering::SeqCst);
+                    let has_candidates = args
+                        .get("candidates")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    let matched_real_proc = res
+                        .value
+                        .get("matched_procedures")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || res
+                            .value
+                            .get("matched_guardrails")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                    if has_candidates || matched_real_proc {
+                        h.director_consulted.store(true, Ordering::SeqCst);
+                    }
                     let _ = h.append_journal("director_rank", &res.value);
                     Ok(res.value)
                 })
@@ -3014,9 +3063,35 @@ _arah_taped_and_circuits(_inp)
                                 .to_string();
                             let inspected =
                                 inspect_donor_path(&raw_donor, &ws, threshold_mb, &dmode)?;
-                            if let Some(target) = inspected.get("open_target").cloned() {
-                                obj.insert("_resolved_donor_target".into(), target);
+                            let open_target =
+                                inspected.get("open_target").cloned().unwrap_or(Value::Null);
+                            if open_target.is_null() {
+                                let warn = inspected
+                                    .get("warning")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(
+                                        "donor path resolved to a directory with no unambiguous checkpoint file",
+                                    );
+                                let candidates = inspected
+                                    .get("candidate_files")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .unwrap_or_default();
+                                let detail = if candidates.is_empty() {
+                                    warn.to_string()
+                                } else {
+                                    format!("{warn} Candidates: [{candidates}]")
+                                };
+                                return Err(ArahError::Runtime(format!(
+                                    "excise_modality_plan cannot open donor '{raw_donor}': {detail}"
+                                )));
                             }
+                            obj.insert("_resolved_donor_target".into(), open_target);
                             if obj.get("allow_symlink_within").is_none_or(|v| {
                                 v.is_null()
                                     || v.as_str().is_some_and(|s| s.trim().is_empty())
@@ -3547,13 +3622,15 @@ _arah_export_provenance(_inp)
 fn register_arah_guards(
     pipe: &Arc<ToolExecutionPipeline>,
     handle: &Arc<ArahServiceHandle>,
+    workspace: &Path,
     config: &Config,
 ) -> Result<()> {
     // 1. Monotonic Guard: require arah_director_rank before hardcoded model selection
     if config.security.require_director_for_model_selection {
         let consulted = Arc::clone(&handle.director_consulted);
+        let ws = workspace.to_path_buf();
         let model_re = Regex::new(
-            r"(?i)(?:\b(?:qwen3-8b|qwen3-4b|select_donor_model|model_ladder)\b|\bdonor_checkpoint\s*=)",
+            r"(?i)(?:\b(?:qwen3-8b|qwen3-4b|select_donor_model|model_ladder)\b|\bdonor_checkpoint\s*(?::[^=\n]+)?=)",
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
@@ -3561,19 +3638,23 @@ fn register_arah_guards(
             Arc::new(move |req| {
                 let is_consulted = consulted.load(Ordering::SeqCst);
                 let tool = req.name.clone();
-                let is_tests_edit = matches!(tool.as_str(), "hashline_edit" | "write_file")
-                    && req
-                        .arguments
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_tests_path);
+                let effective_ws =
+                    arah_core::current_workspace_override().unwrap_or_else(|| ws.clone());
+                let is_exempt_file_edit = matches!(tool.as_str(), "hashline_edit" | "write_file")
+                    && req.arguments.get("path").and_then(Value::as_str).is_some_and(|p| {
+                        is_tests_path(p, &effective_ws) || is_prose_doc_path(Some(p))
+                    });
                 let hit = if is_consulted
                     || tool == "arah_director_rank"
                     || !matches!(
                         tool.as_str(),
-                        "python_repl" | "shell_run" | "hashline_edit" | "write_file"
+                        "python_repl"
+                            | "shell_run"
+                            | "continual_refine"
+                            | "hashline_edit"
+                            | "write_file"
                     )
-                    || is_tests_edit
+                    || is_exempt_file_edit
                 {
                     false
                 } else {
@@ -3594,10 +3675,8 @@ fn register_arah_guards(
 
     // 2. Monotonic Guard: ban donor vendoring / strict=False bypasses when configured
     if config.security.ban_donor_vendoring {
-        let vendor_re = Regex::new(
-            r"(?i)(\bfoldengine\b|\bboltz_runtime\b|load_state_dict\([^)]*strict\s*=\s*False)",
-        )
-        .expect("valid regex");
+        let vendor_re =
+            Regex::new(r"(?i)(?:\bfoldengine\b|\bboltz_runtime\b)").expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.ban_donor_vendoring",
             Arc::new(move |req| {
@@ -3606,7 +3685,7 @@ fn register_arah_guards(
                     "python_repl" | "shell_run" | "continual_refine" | "hashline_edit" | "write_file"
                 ) {
                     let code = extract_executable_code_for_guard(req);
-                    vendor_re.is_match(&code)
+                    vendor_re.is_match(&code) || contains_strict_false_load_state_dict(&code)
                 } else {
                     false
                 };
@@ -3625,20 +3704,34 @@ fn register_arah_guards(
     // 3. Monotonic Guard: enforce strict training-free authoring when configured
     if config.arah.strict_training_free {
         let allowed_tokenizer_trainers_re = Regex::new(
-            r"(?:\btokenizers\.trainers\.[A-Za-z0-9_]+\s*\(|\b(?:BpeTrainer|WordPieceTrainer|UnigramTrainer|WordLevelTrainer|ParityBpeTrainer|SentencePieceTrainer)\s*\()",
+            r"(?:\btokenizers\.trainers\.[A-Za-z0-9_]+\s*\(|\b(?:BpeTrainer|WordPieceTrainer|UnigramTrainer|WordLevelTrainer|ParityBpeTrainer|SentencePieceTrainer|TokenizerTrainer)\s*\()",
         )
         .expect("valid regex");
         let train_re = Regex::new(
-            r"(?:\.backward\s*\(|\boptimizer\.step\s*\(|\btorch\.optim\.|\b(?:transformers|trl|pytorch_lightning|lightning(?:\.pytorch)?)\.[A-Za-z0-9_.]*Trainer\s*\(|\b(?:SFTTrainer|DPOTrainer|ORPOTrainer|PPOTrainer|GRPOTrainer|RewardTrainer|Seq2SeqTrainer)\s*\(|\bTrainer\s*\()",
+            r"(?:\.backward\s*\(|\boptimizer\.step\s*\(|\btorch\.optim\b|\btorch\.autograd\.(?:grad|backward)\s*\(|\b(?:Adam|AdamW|SGD|RMSprop|Adagrad|Adadelta|LBFGS)\s*\(|\b(?:transformers|trl|pytorch_lightning|lightning(?:\.pytorch)?)\.[A-Za-z0-9_.]*Trainer\s*\(|\b(?:SFTTrainer|DPOTrainer|ORPOTrainer|PPOTrainer|GRPOTrainer|RewardTrainer|Seq2SeqTrainer)\s*\(|\bTrainer\s*\()",
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.strict_training_free",
             Arc::new(move |req| {
-                let matched_snippet = if matches!(
-                    req.name.as_str(),
-                    "python_repl" | "shell_run" | "continual_refine" | "write_file" | "hashline_edit"
-                ) {
+                let is_prose_doc_edit = matches!(req.name.as_str(), "write_file" | "hashline_edit")
+                    && is_prose_doc_path(req.arguments.get("path").and_then(Value::as_str));
+                let is_readonly_search = req.name == "shell_run"
+                    && req
+                        .arguments
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_readonly_search_shell_cmd);
+                let matched_snippet = if !is_prose_doc_edit
+                    && !is_readonly_search
+                    && matches!(
+                        req.name.as_str(),
+                        "python_repl"
+                            | "shell_run"
+                            | "continual_refine"
+                            | "write_file"
+                            | "hashline_edit"
+                    ) {
                     let code = extract_executable_code_for_guard(req);
                     let scrubbed = allowed_tokenizer_trainers_re.replace_all(&code, "");
                     train_re
@@ -3666,14 +3759,27 @@ fn register_arah_guards(
             r#"(?i)(?:^|[\s;|&/'"`(\n])(?:(?:runpodctl|sbatch|srun|torchrun|deepspeed|accelerate\s+launch|modal\s+run|sky\s+launch)\b|-m\s+(?:torch\.distributed\.(?:run|launch)|accelerate\.commands\.launch|deepspeed(?:\.launcher\.runner)?)\b|ssh\s+\S+[^\n;&|]*(?:nvidia-smi|python|torch|cuda))"#,
         )
         .expect("valid regex");
-        let py_compute_re = Regex::new(
-            r"(?i)(?:\brunpodctl\b|\brunpod\.create_pod\b|\btorch\.distributed\.(?:run|launch)\b|\baccelerate\.commands\.launch\b|\blaunch_redundant_correlated_compute\b|\bunverified_correlated_stream_compute\b|subprocess[^\n]*(?:\btorchrun\b|\bsbatch\b|\bsrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|\bmodal\s+run\b|\bsky\s+launch\b|\brunpodctl\b)|os\.system\s*\([^\n]*(?:\btorchrun\b|\bsbatch\b|\bsrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|\bmodal\s+run\b|\bsky\s+launch\b|\brunpodctl\b))",
+        let py_compute_direct_re = Regex::new(
+            r"(?i)(?:\brunpodctl\b|\brunpod\.create_pod\b|\btorch\.distributed\.(?:run|launch)\b|\baccelerate\.commands\.launch\b|\blaunch_redundant_correlated_compute\b|\bunverified_correlated_stream_compute\b)",
+        )
+        .expect("valid regex");
+        let py_exec_sink_re = Regex::new(
+            r"(?i)(?:\bsubprocess\b|\bos\.system\s*\(|\bos\.popen\s*\(|\bos\.exec[lv][pe]?\s*\(|\bos\.spawn[lv][pe]?\s*\()",
+        )
+        .expect("valid regex");
+        let py_launch_token_re = Regex::new(
+            r#"(?i)(?:\btorchrun\b|\bsbatch\b|\bsrun\b|\bdeepspeed\b|\baccelerate\s+launch\b|["']accelerate["']\s*,\s*["']launch["']|\bmodal\s+run\b|["']modal["']\s*,\s*["']run["']|\bsky\s+launch\b|["']sky["']\s*,\s*["']launch["']|\brunpodctl\b)"#,
         )
         .expect("valid regex");
         pipe.add_monotonic_guard(
             "arah.require_experiment_plan_for_compute",
             Arc::new(move |req| {
                 let is_planned = planned.load(Ordering::SeqCst);
+                let py_compute_hit = |stripped: &str| -> bool {
+                    py_compute_direct_re.is_match(stripped)
+                        || (py_exec_sink_re.is_match(stripped)
+                            && py_launch_token_re.is_match(stripped))
+                };
                 let hit = if is_planned {
                     false
                 } else {
@@ -3694,8 +3800,22 @@ fn register_arah_guards(
                             .and_then(Value::as_str)
                             .is_some_and(|code| {
                                 let stripped = strip_python_comments_and_docstrings(code);
-                                py_compute_re.is_match(&stripped)
+                                py_compute_hit(&stripped)
                             }),
+                        "write_file" | "hashline_edit" => {
+                            let path = req.arguments.get("path").and_then(Value::as_str);
+                            if is_executable_script_path(path) {
+                                let code = extract_executable_code_for_guard(req);
+                                if is_python_path(path) {
+                                    py_compute_hit(&code)
+                                } else {
+                                    let non_comments = strip_shell_comment_lines(&code);
+                                    shell_compute_re.is_match(&non_comments)
+                                }
+                            } else {
+                                false
+                            }
+                        }
                         _ => false,
                     }
                 };
@@ -3714,11 +3834,14 @@ fn register_arah_guards(
     // 5. Monotonic Guard: require sealed ReportGuard before writing final claims/report artifacts
     if config.security.require_report_guard {
         let rendered = Arc::clone(&handle.sealed_report_rendered);
+        let ws = workspace.to_path_buf();
         let matchers = ReportGuardMatchers::new();
         pipe.add_monotonic_guard(
             "arah.require_report_guard",
             Arc::new(move |req| {
                 let is_rendered = rendered.load(Ordering::SeqCst);
+                let effective_ws =
+                    arah_core::current_workspace_override().unwrap_or_else(|| ws.clone());
                 let blocked_target: Option<String> = if is_rendered {
                     None
                 } else {
@@ -3727,22 +3850,22 @@ fn register_arah_guards(
                             .arguments
                             .get("path")
                             .and_then(Value::as_str)
-                            .and_then(|p| matchers.match_file_path(p)),
+                            .and_then(|p| matchers.match_file_path(p, &effective_ws)),
                         "shell_run" => req
                             .arguments
                             .get("command")
                             .and_then(Value::as_str)
-                            .and_then(|cmd| matchers.match_shell(cmd)),
+                            .and_then(|cmd| matchers.match_shell(cmd, &effective_ws)),
                         "continual_refine" => req
                             .arguments
                             .get("verifier_command")
                             .and_then(Value::as_str)
-                            .and_then(|cmd| matchers.match_shell(cmd)),
+                            .and_then(|cmd| matchers.match_shell(cmd, &effective_ws)),
                         "python_repl" => req
                             .arguments
                             .get("code")
                             .and_then(Value::as_str)
-                            .and_then(|code| matchers.match_python(code)),
+                            .and_then(|code| matchers.match_python(code, &effective_ws)),
                         _ => None,
                     }
                 };
@@ -3963,9 +4086,14 @@ struct ReportGuardMatchers {
     report_path_re: Regex,
     shell_redirect_re: Regex,
     shell_cp_mv_re: Regex,
+    shell_cp_mv_dir_re: Regex,
+    shell_cp_mv_target_dir_re: Regex,
     shell_dd_re: Regex,
     py_open_write_re: Regex,
     py_path_write_re: Regex,
+    py_fs_dest_re: Regex,
+    py_shutil_dir_re: Regex,
+    py_path_rename_re: Regex,
     py_var_path_re: Regex,
 }
 
@@ -3982,29 +4110,49 @@ impl ReportGuardMatchers {
                 r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?\s+["']?((?:[^\s"'|;&>]*[/\\])?{REPORT_BASENAME_PATTERN})["']?(?:\s+2>&1|\s+\d*>>?\S+)*\s*(?:[;&|\n]|$)"#
             ))
             .expect("valid regex"),
+            shell_cp_mv_dir_re: Regex::new(&format!(
+                r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?\s+["']?(?:[^\s"'|;&>]*[/\\])?({REPORT_BASENAME_PATTERN})["']?\s+["']?(\.(?:/|\\)?|[^\s"'|;&>]+[/\\])["']?(?:\s+2>&1|\s+\d*>>?\S+)*\s*(?:[;&|\n]|$)"#
+            ))
+            .expect("valid regex"),
+            shell_cp_mv_target_dir_re: Regex::new(&format!(
+                r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?(?:-t\s+|--target-directory=)["']?([^\s"'|;&>]+)["']?[^\n;&|]*?\s+["']?(?:[^\s"'|;&>]*[/\\])?({REPORT_BASENAME_PATTERN})["']?(?:\s+2>&1|\s+\d*>>?\S+)*\s*(?:[;&|\n]|$)"#
+            ))
+            .expect("valid regex"),
             shell_dd_re: Regex::new(&format!(
                 r#"(?i)\bdd\b[^\n;&|]*?\bof=["']?((?:[^\s"'|;&>]*[/\\])?{REPORT_BASENAME_PATTERN})["']?(?:\s|[;&|\n]|$)"#
             ))
             .expect("valid regex"),
             py_open_write_re: Regex::new(&format!(
-                r#"(?i)\bopen\s*\(\s*(?:file\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["']"#
+                r#"(?is)\bopen\s*\(\s*(?:file\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:(?:(?:[^()]|\([^()]*\))*?,\s*)?mode\s*=\s*)?[rfbuRFBU]*["'][^"'\n]*[wax+][^"'\n]*["']"#
             ))
             .expect("valid regex"),
             py_path_write_re: Regex::new(&format!(
-                r#"(?i)(?:pathlib\.)?Path\s*\(\s*[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)\s*\.(?:write_text|write_bytes|open\s*\(\s*(?:mode\s*=\s*)?["'][^"']*[wax+][^"']*["'])"#
+                r#"(?is)(?:pathlib\.)?Path\s*\(\s*[rfbuRFBU]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)\s*\.(?:write_text|write_bytes|open\s*\(\s*(?:(?:(?:[^()]|\([^()]*\))*?,\s*)?mode\s*=\s*)?[rfbuRFBU]*["'][^"'\n]*[wax+][^"'\n]*["'])"#
+            ))
+            .expect("valid regex"),
+            py_fs_dest_re: Regex::new(&format!(
+                r#"(?is)\b(?:os\.(?:rename|replace)|shutil\.(?:copy|copy2|copyfile|move))\s*\(\s*(?:[^()]|\([^()]*\))*?,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']"#
+            ))
+            .expect("valid regex"),
+            py_shutil_dir_re: Regex::new(&format!(
+                r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](?:[^"'\n]*[/\\])?({REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](\.(?:/|\\)?|[^"'\n]+[/\\])["']"#
+            ))
+            .expect("valid regex"),
+            py_path_rename_re: Regex::new(&format!(
+                r#"(?is)(?:(?:pathlib\.)?Path\s*\([^()]*\)|[A-Za-z_]\w*)\s*\.(?:rename|replace)\s*\(\s*(?:target\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']\s*\)?\s*\)"#
             ))
             .expect("valid regex"),
             py_var_path_re: Regex::new(&format!(
-                r#"(?i)\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rbu]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']"#
+                r#"(?i)\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']((?:[^"'\n]*[/\\])?{REPORT_BASENAME_PATTERN})["']"#
             ))
             .expect("valid regex"),
         }
     }
 
-    fn match_file_path(&self, path: &str) -> Option<String> {
+    fn match_file_path(&self, path: &str, workspace_root: &Path) -> Option<String> {
         let (norm, _) = normalize_lexical_path(path);
         if (self.report_path_re.is_match(path) || self.report_path_re.is_match(&norm))
-            && !is_excluded_non_report_path(path)
+            && !is_excluded_non_report_path(path, workspace_root)
         {
             Some(path.to_string())
         } else {
@@ -4012,47 +4160,110 @@ impl ReportGuardMatchers {
         }
     }
 
-    fn match_python(&self, code: &str) -> Option<String> {
+    fn match_python(&self, code: &str, workspace_root: &Path) -> Option<String> {
         let stripped = strip_python_comments_and_docstrings(code);
         let code = stripped.as_str();
-        self.py_open_write_re
+        if let Some(found) = self
+            .py_open_write_re
             .captures_iter(code)
             .chain(self.py_path_write_re.captures_iter(code))
+            .chain(self.py_fs_dest_re.captures_iter(code))
+            .chain(self.py_path_rename_re.captures_iter(code))
             .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
-            .find(|p| !is_excluded_non_report_path(p))
-            .map(str::to_string)
-            .or_else(|| {
-                self.py_var_path_re.captures_iter(code).find_map(|cap| {
-                    let var = cap.get(1)?.as_str();
-                    let path = cap.get(2)?.as_str();
-                    if is_excluded_non_report_path(path) {
-                        return None;
+            .find(|p| !is_excluded_non_report_path(p, workspace_root))
+        {
+            return Some(found.to_string());
+        }
+        if let Some(found) = self.py_shutil_dir_re.captures_iter(code).find_map(|cap| {
+            let base = cap.get(1)?.as_str();
+            let dir = cap.get(2)?.as_str();
+            let dest = join_dir_and_basename(dir, base);
+            (!is_excluded_non_report_path(&dest, workspace_root)).then_some(dest)
+        }) {
+            return Some(found);
+        }
+        self.py_var_path_re.captures_iter(code).find_map(|cap| {
+            let var = cap.get(1)?.as_str();
+            let path = cap.get(2)?.as_str();
+            if is_excluded_non_report_path(path, workspace_root) {
+                if let Some(dest_dir) = python_moves_var_to_dir(code, var) {
+                    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    let dest = join_dir_and_basename(&dest_dir, base);
+                    if !is_excluded_non_report_path(&dest, workspace_root) {
+                        return Some(dest);
                     }
-                    let writes_var = code.contains(&format!("{var}.write_text("))
-                        || code.contains(&format!("{var}.write_bytes("))
-                        || code.contains(&format!("{var}.open("))
-                        || code.contains(&format!("open({var},"))
-                        || code.contains(&format!("open({var} ,"));
-                    writes_var.then(|| path.to_string())
-                })
-            })
+                }
+                return None;
+            }
+            python_writes_var(code, var).then(|| path.to_string())
+        })
     }
 
-    fn match_shell(&self, cmd: &str) -> Option<String> {
+    fn match_shell(&self, cmd: &str, workspace_root: &Path) -> Option<String> {
         let direct = self
             .shell_redirect_re
             .captures_iter(cmd)
             .chain(self.shell_cp_mv_re.captures_iter(cmd))
             .chain(self.shell_dd_re.captures_iter(cmd))
             .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
-            .find(|p| !is_excluded_non_report_path(p))
+            .find(|p| !is_excluded_non_report_path(p, workspace_root))
             .map(str::to_string);
         if direct.is_some() {
             return direct;
         }
+        let dir_move = self
+            .shell_cp_mv_dir_re
+            .captures_iter(cmd)
+            .filter_map(|cap| {
+                let base = cap.get(1)?.as_str();
+                let dir = cap.get(2)?.as_str();
+                Some(join_dir_and_basename(dir, base))
+            })
+            .chain(
+                self.shell_cp_mv_target_dir_re
+                    .captures_iter(cmd)
+                    .filter_map(|cap| {
+                        let dir = cap.get(1)?.as_str();
+                        let base = cap.get(2)?.as_str();
+                        Some(join_dir_and_basename(dir, base))
+                    }),
+            )
+            .find(|dest| !is_excluded_non_report_path(dest, workspace_root));
+        if dir_move.is_some() {
+            return dir_move;
+        }
         let unescaped = cmd.replace("\\\"", "\"").replace("\\'", "'");
-        self.match_python(&unescaped)
+        self.match_python(&unescaped, workspace_root)
     }
+}
+
+fn join_dir_and_basename(dir: &str, basename: &str) -> String {
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        format!("/{basename}")
+    } else {
+        format!("{trimmed}/{basename}")
+    }
+}
+
+fn python_writes_var(code: &str, var: &str) -> bool {
+    let v = regex::escape(var);
+    let write_pat = format!(
+        r#"(?is)(?:\b{v}\s*\.\s*(?:write_text|write_bytes)\s*\(|\b{v}\s*\.\s*open\s*\(\s*(?:(?:(?:[^()]|\([^()]*\))*?,\s*)?mode\s*=\s*)?[rfbuRFBU]*["'][^"'\n]*[wax+][^"'\n]*["']|\bopen\s*\(\s*(?:file\s*=\s*)?{v}\s*,\s*(?:(?:(?:[^()]|\([^()]*\))*?,\s*)?mode\s*=\s*)?[rfbuRFBU]*["'][^"'\n]*[wax+][^"'\n]*["']|\b(?:os\.(?:rename|replace)|shutil\.(?:copy|copy2|copyfile|move))\s*\(\s*(?:[^()]|\([^()]*\))*?,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?{v}\b|\.\s*(?:rename|replace)\s*\(\s*(?:target\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?{v}\s*\)?\s*\))"#
+    );
+    Regex::new(&write_pat).is_ok_and(|re| re.is_match(code))
+}
+
+fn python_moves_var_to_dir(code: &str, var: &str) -> Option<String> {
+    let v = regex::escape(var);
+    let pat = format!(
+        r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?{v}\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](\.(?:/|\\)?|[^"'\n]+[/\\])["']"#
+    );
+    Regex::new(&pat)
+        .ok()
+        .and_then(|re| re.captures(code))
+        .and_then(|cap| cap.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 fn normalize_lexical_path(raw: &str) -> (String, bool) {
@@ -4075,12 +4286,71 @@ fn normalize_lexical_path(raw: &str) -> (String, bool) {
     (normalized, escaped)
 }
 
-fn is_excluded_non_report_path(path: &str) -> bool {
+fn strip_abs_dir_prefix<'a>(norm_abs: &'a str, root_abs: &str) -> Option<&'a str> {
+    let root_trimmed = root_abs.trim_end_matches('/');
+    if root_trimmed.is_empty() {
+        return None;
+    }
+    let rest = norm_abs.strip_prefix(root_trimmed)?;
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+fn workspace_relative_normalized(path: &str, workspace_root: &Path) -> Option<String> {
     let (norm, escaped) = normalize_lexical_path(path);
     if escaped {
-        return false;
+        return None;
     }
-    let lower = norm.to_ascii_lowercase();
+    let is_abs = Path::new(path).is_absolute() || norm.starts_with('/');
+    if !is_abs {
+        return Some(norm);
+    }
+    let ws_lex = normalize_lexical_path(&workspace_root.to_string_lossy()).0;
+    if let Some(rel) = strip_abs_dir_prefix(&norm, &ws_lex) {
+        return Some(rel.to_string());
+    }
+    let ws_canon = fs::canonicalize(workspace_root)
+        .ok()
+        .map(|p| normalize_lexical_path(&p.to_string_lossy()).0);
+    if let Some(ref c) = ws_canon {
+        if let Some(rel) = strip_abs_dir_prefix(&norm, c) {
+            return Some(rel.to_string());
+        }
+        // Canonicalize the longest existing ancestor of `norm` to handle symlinked workspace paths
+        let mut existing = Path::new(&norm);
+        let mut tail: Vec<OsString> = Vec::new();
+        while !existing.exists() {
+            let Some(name) = existing.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            match existing.parent() {
+                Some(parent) => existing = parent,
+                None => break,
+            }
+        }
+        if let Ok(mut canon_path) = fs::canonicalize(existing) {
+            for seg in tail.into_iter().rev() {
+                canon_path.push(seg);
+            }
+            let canon_str = normalize_lexical_path(&canon_path.to_string_lossy()).0;
+            if let Some(rel) = strip_abs_dir_prefix(&canon_str, c) {
+                return Some(rel.to_string());
+            }
+        }
+    }
+    // External absolute paths outside `workspace_root` are NEVER excluded.
+    None
+}
+
+fn is_excluded_non_report_path(path: &str, workspace_root: &Path) -> bool {
+    let Some(rel) = workspace_relative_normalized(path, workspace_root) else {
+        return false;
+    };
+    let lower = rel.to_ascii_lowercase();
     let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
         return false;
@@ -4102,12 +4372,11 @@ fn is_excluded_non_report_path(path: &str) -> bool {
     })
 }
 
-fn is_tests_path(path: &str) -> bool {
-    let (norm, escaped) = normalize_lexical_path(path);
-    if escaped {
+fn is_tests_path(path: &str, workspace_root: &Path) -> bool {
+    let Some(rel) = workspace_relative_normalized(path, workspace_root) else {
         return false;
-    }
-    let lower = norm.to_ascii_lowercase();
+    };
+    let lower = rel.to_ascii_lowercase();
     let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
         return false;
@@ -4121,6 +4390,172 @@ fn is_python_path(path: Option<&str>) -> bool {
     };
     let lower = p.trim().to_ascii_lowercase();
     lower.ends_with(".py") || lower.ends_with(".pyi") || lower.ends_with(".pyx")
+}
+
+fn is_prose_doc_path(path: Option<&str>) -> bool {
+    let Some(p) = path else {
+        return false;
+    };
+    let lower = p.trim().to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+}
+
+fn is_executable_script_path(path: Option<&str>) -> bool {
+    let Some(p) = path else {
+        return false;
+    };
+    let lower = p.trim().to_ascii_lowercase();
+    lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".py")
+        || lower.ends_with(".slurm")
+        || lower.ends_with(".sbatch")
+}
+
+fn strip_shell_comment_lines(src: &str) -> String {
+    src.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_readonly_search_shell_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let starts_readonly = trimmed.starts_with("rg ")
+        || trimmed.starts_with("rg\t")
+        || trimmed.starts_with("grep ")
+        || trimmed.starts_with("grep\t")
+        || trimmed.starts_with("git grep ")
+        || trimmed.starts_with("git grep\t");
+    if !starts_readonly {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(') {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b';' | b'&' | b'|' | b'>' | b'`' | b'\n' | b'\r' => return false,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => return false,
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_single && !in_double
+}
+
+static LOAD_STATE_DICT_CALL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bload_state_dict\s*\(").expect("valid regex"));
+
+static STRICT_FALSE_ARG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bstrict\s*=\s*(?:False|0)\b").expect("valid regex"));
+
+fn find_strict_false_load_state_dict_lines(src: &str) -> Vec<usize> {
+    let stripped = strip_python_comments_and_docstrings(src);
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut hit_lines = Vec::new();
+
+    for m in LOAD_STATE_DICT_CALL_RE.find_iter(&stripped) {
+        let mut j = m.end();
+        let mut depth = 1usize;
+        let mut top_level = String::new();
+
+        while j < len && depth > 0 {
+            let b = bytes[j];
+            if b >= 0x80 {
+                if let Some(ch) = stripped[j..].chars().next() {
+                    if depth == 1 {
+                        top_level.push(ch);
+                    }
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if b == b'\\' && j + 1 < len {
+                j += 1;
+                if let Some(ch) = stripped[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+                continue;
+            }
+            if let Some(qpos) = find_string_quote_pos(bytes, j) {
+                let (nj, _) = scan_python_string(&stripped, j, qpos, 0);
+                if depth == 1 {
+                    top_level.push(' ');
+                }
+                j = nj;
+                continue;
+            }
+            match b {
+                b'(' => {
+                    depth = depth.saturating_add(1);
+                    j += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1 {
+                        top_level.push(' ');
+                    }
+                    j += 1;
+                }
+                _ => {
+                    if depth == 1 {
+                        top_level.push(b as char);
+                    }
+                    j += 1;
+                }
+            }
+        }
+
+        if STRICT_FALSE_ARG_RE.is_match(&top_level) {
+            let line = bytes[..m.start()].iter().filter(|&&c| c == b'\n').count() + 1;
+            hit_lines.push(line);
+        }
+    }
+
+    hit_lines
+}
+
+fn contains_strict_false_load_state_dict(code: &str) -> bool {
+    !find_strict_false_load_state_dict_lines(code).is_empty()
 }
 
 fn extract_executable_code_for_guard(req: &ToolCallRequest) -> String {
@@ -4182,11 +4617,280 @@ fn extract_executable_code_for_guard(req: &ToolCallRequest) -> String {
 }
 
 fn is_py_string_prefix_byte(b: u8) -> bool {
-    matches!(b, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F')
+    matches!(
+        b,
+        b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F' | b't' | b'T'
+    )
+}
+
+fn is_valid_py_string_prefix(prefix: &[u8]) -> bool {
+    match prefix.len() {
+        0 => true,
+        1 => is_py_string_prefix_byte(prefix[0]),
+        2 => {
+            let a = prefix[0].to_ascii_lowercase();
+            let b = prefix[1].to_ascii_lowercase();
+            matches!(
+                (a, b),
+                (b'r', b'b' | b'f' | b't') | (b'b' | b'f' | b't', b'r')
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_docstring_eligible_prefix(prefix: &[u8]) -> bool {
+    prefix.is_empty() || (prefix.len() == 1 && matches!(prefix[0], b'r' | b'R' | b'u' | b'U'))
+}
+
+fn is_formatted_string_prefix(prefix: &[u8]) -> bool {
+    prefix
+        .iter()
+        .any(|&c| matches!(c, b'f' | b'F' | b't' | b'T'))
 }
 
 fn is_py_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_string_quote_pos(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    let b = bytes[i];
+    if b == b'"' || b == b'\'' {
+        return Some(i);
+    }
+    let prev_is_ident = i > 0 && is_py_ident_byte(bytes[i - 1]);
+    if prev_is_ident || !is_py_string_prefix_byte(b) {
+        return None;
+    }
+    if i + 1 < len
+        && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+        && is_valid_py_string_prefix(&bytes[i..i + 1])
+    {
+        return Some(i + 1);
+    }
+    if i + 2 < len
+        && (bytes[i + 2] == b'"' || bytes[i + 2] == b'\'')
+        && is_valid_py_string_prefix(&bytes[i..i + 2])
+    {
+        return Some(i + 2);
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FStringField {
+    in_format_spec: bool,
+    inner_delims: usize,
+    saw_lambda: bool,
+}
+
+fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (usize, bool) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let q = bytes[qpos];
+    let is_triple = qpos + 2 < len && bytes[qpos + 1] == q && bytes[qpos + 2] == q;
+    let is_formatted = is_formatted_string_prefix(&bytes[start..qpos]);
+    let mut j = if is_triple { qpos + 3 } else { qpos + 1 };
+
+    if !is_formatted {
+        while j < len {
+            let b = bytes[j];
+            if b >= 0x80 {
+                j += src[j..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            if b == b'\\' && j + 1 < len {
+                j += 1;
+                if let Some(ch) = src[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+                continue;
+            }
+            if is_triple {
+                if j + 2 < len && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                    return (j + 3, true);
+                }
+            } else {
+                if b == q {
+                    return (j + 1, true);
+                }
+                if b == b'\n' {
+                    return (j, false);
+                }
+            }
+            j += 1;
+        }
+        return (j, false);
+    }
+
+    // PEP 701 formatted string (f-string / t-string): track `{ ... }` expression fields,
+    // skip `{{`/`}}`, allow nested quotes/strings inside expressions, and never strip `#`.
+    let mut fields: Vec<FStringField> = Vec::new();
+    while j < len {
+        let b = bytes[j];
+        if b >= 0x80 {
+            j += src[j..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if fields.is_empty() {
+            if b == b'\\' && j + 1 < len {
+                j += 1;
+                if let Some(ch) = src[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+                continue;
+            }
+            if is_triple {
+                if j + 2 < len && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                    return (j + 3, true);
+                }
+            } else {
+                if b == q {
+                    return (j + 1, true);
+                }
+                if b == b'\n' {
+                    return (j, false);
+                }
+            }
+            if b == b'{' {
+                if j + 1 < len && bytes[j + 1] == b'{' {
+                    j += 2;
+                    continue;
+                }
+                fields.push(FStringField {
+                    in_format_spec: false,
+                    inner_delims: 0,
+                    saw_lambda: false,
+                });
+                j += 1;
+                continue;
+            }
+            if b == b'}' {
+                if j + 1 < len && bytes[j + 1] == b'}' {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+
+        let in_format_spec = fields.last().is_some_and(|f| f.in_format_spec);
+        if in_format_spec {
+            if b == b'\\' && j + 1 < len {
+                j += 1;
+                if let Some(ch) = src[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == b'{' {
+                fields.push(FStringField {
+                    in_format_spec: false,
+                    inner_delims: 0,
+                    saw_lambda: false,
+                });
+                j += 1;
+                continue;
+            }
+            if b == b'}' {
+                fields.pop();
+                j += 1;
+                continue;
+            }
+            if is_triple {
+                if j + 2 < len && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
+                    return (j + 3, true);
+                }
+            } else {
+                if b == q {
+                    return (j + 1, true);
+                }
+                if b == b'\n' {
+                    return (j, false);
+                }
+            }
+            j += 1;
+            continue;
+        }
+
+        // Inside `{ ... }` expression of an f/t-string
+        if b == b'\\' && j + 1 < len {
+            j += 1;
+            if let Some(ch) = src[j..].chars().next() {
+                j += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'#' {
+            // Keep characters verbatim through end-of-line so `#` inside an f-string
+            // expression is never stripped and `# }` / `# """` cannot corrupt nesting.
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if depth < 64
+            && let Some(nq) = find_string_quote_pos(bytes, j)
+        {
+            let (nj, _) = scan_python_string(src, j, nq, depth + 1);
+            j = nj;
+            continue;
+        }
+        let Some(top) = fields.last_mut() else {
+            j += 1;
+            continue;
+        };
+        if top.inner_delims == 0
+            && b == b'l'
+            && j + 6 <= len
+            && &bytes[j..j + 6] == b"lambda"
+            && (j == 0 || !is_py_ident_byte(bytes[j - 1]))
+            && (j + 6 == len || !is_py_ident_byte(bytes[j + 6]))
+        {
+            top.saw_lambda = true;
+            j += 6;
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                top.inner_delims = top.inner_delims.saturating_add(1);
+                j += 1;
+            }
+            b')' | b']' => {
+                top.inner_delims = top.inner_delims.saturating_sub(1);
+                j += 1;
+            }
+            b'}' => {
+                if top.inner_delims > 0 {
+                    top.inner_delims -= 1;
+                } else {
+                    fields.pop();
+                }
+                j += 1;
+            }
+            b':' => {
+                if top.inner_delims == 0 && !(j + 1 < len && bytes[j + 1] == b'=') {
+                    if top.saw_lambda {
+                        top.saw_lambda = false;
+                    } else {
+                        top.in_format_spec = true;
+                    }
+                }
+                j += 1;
+            }
+            _ => {
+                j += 1;
+            }
+        }
+    }
+    (j, false)
 }
 
 fn is_stmt_end_after_docstring(bytes: &[u8], mut idx: usize) -> bool {
@@ -4200,14 +4904,17 @@ fn is_stmt_end_after_docstring(bytes: &[u8], mut idx: usize) -> bool {
     true
 }
 
-/// Strips Python `#` comments and standalone triple-quoted docstrings while preserving
-/// executable string literals (such as `model = 'Qwen3-8B'` or `exec("""...""")`).
+/// Strips Python `#` comments and standalone pure/raw text triple-quoted docstrings while
+/// preserving all executable string literals (including f/b/t-strings, nested PEP 701
+/// f-string expressions, parenthesized/continued expressions, and `exec("""...""")`).
 fn strip_python_comments_and_docstrings(src: &str) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     let mut at_stmt_start = true;
+    let mut paren_depth = 0usize;
+    let mut line_continued = false;
 
     while i < len {
         let b = bytes[i];
@@ -4219,88 +4926,43 @@ fn strip_python_comments_and_docstrings(src: &str) -> String {
             if i < len && bytes[i] == b'\n' {
                 out.push('\n');
                 i += 1;
-                at_stmt_start = true;
+                if paren_depth == 0 && !line_continued {
+                    at_stmt_start = true;
+                }
+                line_continued = false;
             }
             continue;
         }
 
-        // 2. Potential string literal (with optional 1-2 char r/u/b/f prefix)
-        let prev_is_ident = i > 0 && is_py_ident_byte(bytes[i - 1]);
-        let mut quote_pos: Option<usize> = None;
-        if b == b'"' || b == b'\'' {
-            quote_pos = Some(i);
-        } else if !prev_is_ident && is_py_string_prefix_byte(b) {
-            if i + 1 < len && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'') {
-                quote_pos = Some(i + 1);
-            } else if i + 2 < len
-                && is_py_string_prefix_byte(bytes[i + 1])
-                && (bytes[i + 2] == b'"' || bytes[i + 2] == b'\'')
-            {
-                quote_pos = Some(i + 2);
-            }
-        }
-
-        if let Some(qpos) = quote_pos {
+        // 2. Potential string literal (with optional valid 1-2 char r/u/b/f/t prefix)
+        if let Some(qpos) = find_string_quote_pos(bytes, i) {
             let q = bytes[qpos];
             let is_triple = qpos + 2 < len && bytes[qpos + 1] == q && bytes[qpos + 2] == q;
-            if is_triple {
-                let mut j = qpos + 3;
-                let mut closed = false;
-                while j < len {
-                    if bytes[j] == b'\\' && j + 1 < len {
-                        j += 1;
-                        if let Some(ch) = src[j..].chars().next() {
-                            j += ch.len_utf8();
-                        }
-                        continue;
+            let eligible_docstring = is_docstring_eligible_prefix(&bytes[i..qpos]);
+            let (j, closed) = scan_python_string(src, i, qpos, 0);
+            if is_triple
+                && paren_depth == 0
+                && at_stmt_start
+                && eligible_docstring
+                && closed
+                && is_stmt_end_after_docstring(bytes, j)
+            {
+                // Standalone pure/raw text docstring: replace with matching newlines only
+                for &c in &bytes[i..j] {
+                    if c == b'\n' {
+                        out.push('\n');
                     }
-                    if j + 2 < len && bytes[j] == q && bytes[j + 1] == q && bytes[j + 2] == q {
-                        j += 3;
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
                 }
-                if at_stmt_start && closed && is_stmt_end_after_docstring(bytes, j) {
-                    // Standalone docstring: replace with matching newlines only
-                    for &c in &bytes[i..j] {
-                        if c == b'\n' {
-                            out.push('\n');
-                        }
-                    }
-                    i = j;
-                    continue;
-                }
-                // Non-docstring triple-quoted string (expression/argument): keep verbatim
-                out.push_str(&src[i..j]);
                 i = j;
-                at_stmt_start = false;
-                continue;
-            } else {
-                // Single-quoted string literal: keep verbatim
-                let mut j = qpos + 1;
-                while j < len {
-                    if bytes[j] == b'\\' && j + 1 < len {
-                        j += 1;
-                        if let Some(ch) = src[j..].chars().next() {
-                            j += ch.len_utf8();
-                        }
-                        continue;
-                    }
-                    if bytes[j] == q {
-                        j += 1;
-                        break;
-                    }
-                    if bytes[j] == b'\n' {
-                        break;
-                    }
-                    j += 1;
-                }
-                out.push_str(&src[i..j]);
-                i = j;
-                at_stmt_start = false;
+                line_continued = false;
                 continue;
             }
+            // Non-docstring string (including f/b/t-strings, arguments, continuations): keep verbatim
+            out.push_str(&src[i..j]);
+            i = j;
+            at_stmt_start = false;
+            line_continued = false;
+            continue;
         }
 
         // 3. Regular code character (UTF-8 safe)
@@ -4308,14 +4970,43 @@ fn strip_python_comments_and_docstrings(src: &str) -> String {
             out.push(b as char);
             i += 1;
             match b {
-                b'\n' | b'\r' | b';' => at_stmt_start = true,
-                b' ' | b'\t' => {}
-                _ => at_stmt_start = false,
+                b'(' | b'[' | b'{' => {
+                    paren_depth = paren_depth.saturating_add(1);
+                    at_stmt_start = false;
+                    line_continued = false;
+                }
+                b')' | b']' | b'}' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    at_stmt_start = false;
+                    line_continued = false;
+                }
+                b'\\' => {
+                    line_continued = true;
+                    at_stmt_start = false;
+                }
+                b'\n' => {
+                    if paren_depth == 0 && !line_continued {
+                        at_stmt_start = true;
+                    }
+                    line_continued = false;
+                }
+                b';' => {
+                    line_continued = false;
+                    if paren_depth == 0 {
+                        at_stmt_start = true;
+                    }
+                }
+                b' ' | b'\t' | b'\r' => {}
+                _ => {
+                    at_stmt_start = false;
+                    line_continued = false;
+                }
             }
         } else if let Some(ch) = src[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
             at_stmt_start = false;
+            line_continued = false;
         } else {
             break;
         }
@@ -4471,7 +5162,7 @@ fn inspect_safetensors_header(path: &Path) -> Option<(usize, BTreeSet<String>)> 
     Some((tensor_count, dtypes))
 }
 
-fn inspect_safetensors_index(path: &Path) -> Option<(Vec<PathBuf>, usize)> {
+fn inspect_safetensors_index(path: &Path) -> Option<(Vec<PathBuf>, usize, bool)> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > MAX_DONOR_HEADER_BYTES {
         return None;
@@ -4481,16 +5172,58 @@ fn inspect_safetensors_index(path: &Path) -> Option<(Vec<PathBuf>, usize)> {
     let wmap = parsed.get("weight_map")?.as_object()?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut shard_names = BTreeSet::new();
+    let mut non_str_entry = false;
     for v in wmap.values() {
         if let Some(name) = v.as_str() {
             shard_names.insert(name.to_string());
+        } else {
+            non_str_entry = true;
         }
     }
+    let all_shards_safetensors = !non_str_entry
+        && !shard_names.is_empty()
+        && shard_names
+            .iter()
+            .all(|name| name.ends_with(".safetensors"));
     let shard_paths = shard_names
         .into_iter()
         .map(|name| parent.join(name))
         .collect();
-    Some((shard_paths, wmap.len()))
+    Some((shard_paths, wmap.len(), all_shards_safetensors))
+}
+
+fn validate_index_shards(idx_path: &Path, idx_shards: &[PathBuf]) -> Result<()> {
+    for sp in idx_shards {
+        match fs::metadata(sp) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                return Err(ArahError::Runtime(format!(
+                    "donor index '{}' references non-file shard '{}'",
+                    idx_path.display(),
+                    sp.display()
+                )));
+            }
+            Err(e) => {
+                if fs::symlink_metadata(sp).is_ok_and(|lm| lm.file_type().is_symlink()) {
+                    return Err(ArahError::Runtime(format!(
+                        "donor index '{}' references broken symlink shard '{}': {e}",
+                        idx_path.display(),
+                        sp.display()
+                    )));
+                }
+                return Err(ArahError::Runtime(format!(
+                    "donor index '{}' references missing shard '{}': {e}",
+                    idx_path.display(),
+                    sp.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_filesystem_root(p: &Path) -> bool {
+    p.parent().is_none() || p == Path::new("/")
 }
 
 fn parse_hf_repo_id(raw: &str) -> Option<(&str, &str)> {
@@ -4753,6 +5486,8 @@ fn inspect_donor_path(
 
     if resolved.is_dir() {
         let mut all_files_bytes = 0u64;
+        let mut safetensors_index_files: Vec<PathBuf> = Vec::new();
+        let mut other_index_files: Vec<PathBuf> = Vec::new();
         if let Ok(rd) = fs::read_dir(&resolved) {
             for ent in rd.flatten() {
                 let ep = ent.path();
@@ -4767,10 +5502,10 @@ fn inspect_donor_path(
                 match fs::metadata(&ep) {
                     Ok(m) if m.is_file() => {
                         all_files_bytes = all_files_bytes.saturating_add(m.len());
-                        if fname.ends_with(".safetensors.index.json")
-                            || fname.ends_with(".index.json")
-                        {
-                            index_json_path = Some(ep.display().to_string());
+                        if fname.ends_with(".safetensors.index.json") {
+                            safetensors_index_files.push(ep);
+                        } else if fname.ends_with(".index.json") {
+                            other_index_files.push(ep);
                         } else if fname.ends_with(".safetensors") {
                             shard_paths.push(ep);
                         } else if fname.ends_with(".pt")
@@ -4796,30 +5531,59 @@ fn inspect_donor_path(
                 }
             }
         }
+        safetensors_index_files.sort();
+        other_index_files.sort();
         shard_paths.sort();
         fallback_ckpt_files.sort();
-        if let Some(ref idx_str) = index_json_path
-            && let Some((idx_shards, wmap_count)) = inspect_safetensors_index(Path::new(idx_str))
-        {
-            is_safetensors = true;
-            tensor_count = wmap_count;
-            if !idx_shards.is_empty() {
-                shard_paths = idx_shards;
+
+        if let Some(st_idx) = safetensors_index_files.first() {
+            index_json_path = Some(st_idx.display().to_string());
+            if let Some((idx_shards, wmap_count, all_st)) = inspect_safetensors_index(st_idx) {
+                validate_index_shards(st_idx, &idx_shards)?;
+                is_safetensors = all_st;
+                tensor_count = wmap_count;
+                if !idx_shards.is_empty() {
+                    shard_paths = idx_shards;
+                }
+            }
+        } else if let Some(other_idx) = other_index_files.first() {
+            if let Some((idx_shards, wmap_count, all_st)) = inspect_safetensors_index(other_idx) {
+                if all_st || shard_paths.is_empty() {
+                    validate_index_shards(other_idx, &idx_shards)?;
+                    index_json_path = Some(other_idx.display().to_string());
+                    is_safetensors = all_st;
+                    tensor_count = wmap_count;
+                    if !idx_shards.is_empty() {
+                        shard_paths = idx_shards;
+                    }
+                }
+            } else if shard_paths.is_empty() {
+                index_json_path = Some(other_idx.display().to_string());
             }
         }
+
         if !shard_paths.is_empty() {
-            is_safetensors = true;
+            let all_st_shards = shard_paths.iter().all(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.ends_with(".safetensors"))
+            });
+            if all_st_shards {
+                is_safetensors = true;
+            }
             for sp in &shard_paths {
                 if let Ok(m) = fs::metadata(sp) {
                     size_bytes = size_bytes.saturating_add(m.len());
                 }
             }
-            for sp in &shard_paths {
-                if let Some((tc, dts)) = inspect_safetensors_header(sp) {
-                    if index_json_path.is_none() {
-                        tensor_count += tc;
+            if is_safetensors {
+                for sp in &shard_paths {
+                    if let Some((tc, dts)) = inspect_safetensors_header(sp) {
+                        if index_json_path.is_none() {
+                            tensor_count += tc;
+                        }
+                        dtypes.extend(dts);
                     }
-                    dtypes.extend(dts);
                 }
             }
         } else {
@@ -4848,8 +5612,9 @@ fn inspect_donor_path(
                 resolved.clone()
             };
             index_json_path = Some(idx_path.display().to_string());
-            if let Some((idx_shards, wmap_count)) = inspect_safetensors_index(&idx_path) {
-                is_safetensors = true;
+            if let Some((idx_shards, wmap_count, all_st)) = inspect_safetensors_index(&idx_path) {
+                validate_index_shards(&idx_path, &idx_shards)?;
+                is_safetensors = all_st;
                 tensor_count = wmap_count;
                 shard_paths = idx_shards;
                 for sp in &shard_paths {
@@ -4857,9 +5622,11 @@ fn inspect_donor_path(
                         size_bytes = size_bytes.saturating_add(m.len());
                     }
                 }
-                for sp in &shard_paths {
-                    if let Some((_, dts)) = inspect_safetensors_header(sp) {
-                        dtypes.extend(dts);
+                if is_safetensors {
+                    for sp in &shard_paths {
+                        if let Some((_, dts)) = inspect_safetensors_header(sp) {
+                            dtypes.extend(dts);
+                        }
                     }
                 }
             }
@@ -4927,12 +5694,37 @@ fn inspect_donor_path(
         symlink_dirs.push(resolved.clone());
     }
 
-    let allow_symlink_within = if has_symlinks {
-        common_ancestor_dir(&symlink_dirs)
-            .or_else(|| resolved.parent().map(Path::to_path_buf))
-            .map(|d| d.display().to_string())
+    let raw_symlink_ancestor = if has_symlinks {
+        common_ancestor_dir(&symlink_dirs).or_else(|| resolved.parent().map(Path::to_path_buf))
     } else {
         None
+    };
+
+    let mut symlink_root_warning: Option<String> = None;
+    let allow_symlink_within = match raw_symlink_ancestor {
+        Some(anc) if is_filesystem_root(&anc) => {
+            if is_safetensors && shard_paths.len() == 1 && index_json_path.is_none() {
+                if let Ok(canon_st) = fs::canonicalize(&shard_paths[0]) {
+                    shard_paths[0] = canon_st;
+                }
+                symlink_root_warning = Some(
+                    "Symlink target spans disjoint filesystem roots; resolved single .safetensors file directly to its canonical path instead of widening allow_symlink_within to '/'."
+                        .to_string(),
+                );
+            } else if shard_paths.len() > 1 || index_json_path.is_some() {
+                symlink_root_warning = Some(
+                    "Symlinked multi-shard donor spans disjoint filesystem roots; refusing to emit allow_symlink_within='/'. Place shards under a shared directory or verify targets before passing an explicit allow_symlink_within."
+                        .to_string(),
+                );
+            } else if fallback_ckpt_files.len() == 1
+                && let Ok(canon_fb) = fs::canonicalize(&fallback_ckpt_files[0])
+            {
+                fallback_ckpt_files[0] = canon_fb;
+            }
+            None
+        }
+        Some(anc) => Some(anc.display().to_string()),
+        None => None,
     };
 
     let shard_count = shard_paths.len();
@@ -4963,8 +5755,18 @@ fn inspect_donor_path(
         .iter()
         .map(|p| p.display().to_string())
         .collect();
+    let candidate_files: Vec<String> = if !shard_path_strings.is_empty() {
+        shard_path_strings.clone()
+    } else if !fallback_ckpt_files.is_empty() {
+        fallback_ckpt_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    // NEVER emit a directory path in open_target / open_hint when a file/index/shard list exists!
+    // NEVER emit a directory path in open_target / open_hint!
     let open_target: Value = if let Some(ref idx_str) = index_json_path {
         Value::String(idx_str.clone())
     } else if shard_path_strings.len() == 1 {
@@ -4973,18 +5775,52 @@ fn inspect_donor_path(
         json!(shard_path_strings)
     } else if fallback_ckpt_files.len() == 1 {
         Value::String(fallback_ckpt_files[0].display().to_string())
+    } else if resolved.is_dir() {
+        Value::Null
     } else {
         Value::String(resolved_str.clone())
     };
 
-    let open_target_py = format_python_open_target(&open_target);
-    let open_hint = match &allow_symlink_within {
-        Some(dir) => format!(
-            "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?}, allow_symlink_within={dir:?})"
-        ),
-        None => format!(
-            "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?})"
-        ),
+    let open_hint: Option<String> = if open_target.is_null() {
+        None
+    } else {
+        let open_target_py = format_python_open_target(&open_target);
+        Some(match &allow_symlink_within {
+            Some(dir) => format!(
+                "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?}, allow_symlink_within={dir:?})"
+            ),
+            None => format!(
+                "arah.donor.open({open_target_py}, budget_bytes=..., digest_mode={recommended_digest_mode:?})"
+            ),
+        })
+    };
+
+    let warning: Option<String> = if open_target.is_null() {
+        if fallback_ckpt_files.len() > 1 {
+            Some(format!(
+                "Multiple non-safetensors checkpoint files ({}) found in '{}'; choose a specific file from candidate_files instead of passing the directory.",
+                fallback_ckpt_files.len(),
+                resolved_str
+            ))
+        } else {
+            Some(format!(
+                "No openable checkpoint files (.safetensors, .index.json, .pt, .pth, .ckpt, .bin) found in directory '{resolved_str}'."
+            ))
+        }
+    } else if let Some(w) = symlink_root_warning {
+        Some(w)
+    } else if has_symlinks && allow_symlink_within.is_some() {
+        Some(
+            "Symlink(s) detected (e.g. HF Hub cache snapshot/blobs). Pass open_target and allow_symlink_within to arah.donor.open."
+                .to_string(),
+        )
+    } else if is_large || is_sharded {
+        Some(
+            "Large or sharded donor detected; prefer digest_mode='on_access' to avoid blocking full-shard upfront hashing."
+                .to_string(),
+        )
+    } else {
+        None
     };
 
     Ok(json!({
@@ -4992,6 +5828,7 @@ fn inspect_donor_path(
         "resolved_path": resolved_str,
         "resolution_strategy": resolution_strategy,
         "open_target": open_target,
+        "candidate_files": candidate_files,
         "is_symlink": is_symlink,
         "has_symlinks": has_symlinks,
         "allow_symlink_within": allow_symlink_within,
@@ -5011,13 +5848,7 @@ fn inspect_donor_path(
         "mxfp_dtypes": mxfp_dtypes,
         "mxfp_block_scale_ready": mxfp_block_scale_ready,
         "open_hint": open_hint,
-        "warning": if has_symlinks {
-            Some("Symlink(s) detected (e.g. HF Hub cache snapshot/blobs). Pass open_target and allow_symlink_within to arah.donor.open.")
-        } else if is_large || is_sharded {
-            Some("Large or sharded donor detected; prefer digest_mode='on_access' to avoid blocking full-shard upfront hashing.")
-        } else {
-            None
-        }
+        "warning": warning
     }))
 }
 
@@ -5206,8 +6037,10 @@ static PY_EXC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static WORKER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:/[^\s:,"']*/)?arah-agent-workers/worker_[A-Za-z0-9]+\.py"#)
-        .expect("valid regex")
+    Regex::new(
+        r#"(?:/[^\s:,"']*/)?(?:arah-agent-workers|arah-agent/workers)/worker_[A-Za-z0-9_]+\.py"#,
+    )
+    .expect("valid regex")
 });
 
 fn format_arah_worker_error(python_exe: &Path, op: &str, tb: Option<&str>) -> ArahError {
@@ -5312,15 +6145,12 @@ pub fn scan_donor_vendoring(root: &Path) -> Result<Vec<Value>> {
             "donor_rename_boltz_runtime",
             Regex::new(r"(?i)\bboltz_runtime\b").expect("re"),
         ),
-        (
-            "non_strict_state_dict",
-            Regex::new(r"load_state_dict\([^)]*strict\s*=\s*False").expect("re"),
-        ),
     ];
     let mut findings = Vec::new();
     walk_py_files(root, &mut |path| {
         if let Ok(text) = fs::read_to_string(path) {
-            for (idx, line) in text.lines().enumerate() {
+            let orig_lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in orig_lines.iter().enumerate() {
                 for (rule, re) in &patterns {
                     if re.is_match(line) {
                         findings.push(json!({
@@ -5331,6 +6161,18 @@ pub fn scan_donor_vendoring(root: &Path) -> Result<Vec<Value>> {
                         }));
                     }
                 }
+            }
+            for lineno in find_strict_false_load_state_dict_lines(&text) {
+                let excerpt = orig_lines
+                    .get(lineno.saturating_sub(1))
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                findings.push(json!({
+                    "rule": "non_strict_state_dict",
+                    "file": path.display().to_string(),
+                    "line": lineno,
+                    "excerpt": excerpt,
+                }));
             }
         }
     });
@@ -5397,5 +6239,507 @@ fn walk_py_files_bounded(dir: &Path, depth: usize, visited: &mut usize, cb: &mut
             *visited += 1;
             cb(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn register_stub_tool(pipe: &ToolExecutionPipeline, name: &str) {
+        pipe.register_tool(
+            ToolSpec {
+                name: name.to_string(),
+                description: format!("stub {name}"),
+                parameters: json!({ "type": "object", "properties": {} }),
+                concurrency_safe: true,
+                owner_plugin: "test".to_string(),
+            },
+            Arc::new(|_| Box::pin(async { Ok(json!({ "ok": true })) })),
+        )
+        .unwrap();
+    }
+
+    async fn exec_stub(
+        pipe: &ToolExecutionPipeline,
+        name: &str,
+        arguments: Value,
+    ) -> arah_types::ToolExecutionResult {
+        let snap = pipe.snapshot();
+        pipe.execute_one(
+            &snap,
+            ToolCallRequest {
+                call_id: format!("tc_{}", uuid::Uuid::new_v4().simple()),
+                name: name.to_string(),
+                arguments,
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn strip_python_comments_and_docstrings_blocks_all_bypass_payloads_and_strips_real_docs() {
+        // 1. Standalone f-string / b-string / t-string MUST NEVER be stripped as docstrings.
+        let f_payload = r#"f"""{loss.backward()}""""#;
+        assert!(strip_python_comments_and_docstrings(f_payload).contains("loss.backward()"));
+
+        let b_payload = r#"b"""loss.backward()""""#;
+        assert!(strip_python_comments_and_docstrings(b_payload).contains("loss.backward()"));
+
+        let t_payload = r#"t"""{loss.backward()}""""#;
+        assert!(strip_python_comments_and_docstrings(t_payload).contains("loss.backward()"));
+
+        // 2. Triple-quoted string inside parenthesized call or line continuation MUST be retained.
+        let exec_payload = "exec(\n    \"\"\"loss.backward()\"\"\"\n)";
+        assert!(strip_python_comments_and_docstrings(exec_payload).contains("loss.backward()"));
+
+        let cont_payload = "x = \\\n\"\"\"loss.backward()\"\"\"";
+        assert!(strip_python_comments_and_docstrings(cont_payload).contains("loss.backward()"));
+
+        // 3. PEP 701 nested f-string with `#` and quotes MUST keep expression intact.
+        let pep701_escaped = r##"s = f"{f\"x\"} # {loss.backward()}""##;
+        assert!(strip_python_comments_and_docstrings(pep701_escaped).contains("loss.backward()"));
+
+        let pep701_nested = r##"s = f"{f"x"} # {loss.backward()}""##;
+        assert!(strip_python_comments_and_docstrings(pep701_nested).contains("loss.backward()"));
+
+        let pep701_hash_literal = r##"s = f"{"#"} {loss.backward()}""##;
+        assert!(
+            strip_python_comments_and_docstrings(pep701_hash_literal).contains("loss.backward()")
+        );
+
+        // 4. Real docstrings and real `#` comments ARE cleanly stripped.
+        let real_doc = r##"
+"""Module docstring discussing loss.backward() and AdamW()."""
+
+def helper():
+    r"""Raw docstring mentioning loss.backward()."""
+    # Real comment mentioning loss.backward()
+    s = f"{f"x"}" # trailing comment mentioning loss.backward()
+    return s
+"##;
+        let stripped = strip_python_comments_and_docstrings(real_doc);
+        assert!(
+            !stripped.contains("loss.backward()"),
+            "real docstrings and comments must be stripped, got: {stripped}"
+        );
+        assert!(stripped.contains("return s"));
+    }
+
+    #[tokio::test]
+    async fn arah_guards_block_bypass_payloads_and_allow_safe_operations() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("exp1");
+        fs::create_dir_all(&ws).unwrap();
+
+        let pipe = Arc::new(ToolExecutionPipeline::new(None));
+        for tool in [
+            "python_repl",
+            "shell_run",
+            "write_file",
+            "hashline_edit",
+            "continual_refine",
+        ] {
+            register_stub_tool(&pipe, tool);
+        }
+
+        let py = default_python_executable();
+        let sandbox = Arc::new(ActorSandbox::new(&py, &ws).unwrap());
+        let handle = Arc::new(ArahServiceHandle {
+            python_executable: py,
+            sandbox,
+            journal_path: ws.join(".arah-agent/journal.jsonl"),
+            prediction_cache_dir: ws.join(".arah-agent/prediction_cache"),
+            director_consulted: Arc::new(AtomicBool::new(false)),
+            experiment_plan_consulted: Arc::new(AtomicBool::new(false)),
+            sealed_report_rendered: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mut cfg = Config::default();
+        cfg.arah.strict_training_free = true;
+        cfg.arah.require_experiment_plan_for_compute = true;
+        cfg.security.ban_donor_vendoring = true;
+        cfg.security.require_report_guard = true;
+        cfg.security.require_director_for_model_selection = true;
+        register_arah_guards(&pipe, &handle, &ws, &cfg).unwrap();
+
+        // strict_training_free blocks all 3 docstring/f-string bypasses + new optimizer/autograd patterns
+        for payload in [
+            r#"f"""{loss.backward()}""""#,
+            "exec(\n    \"\"\"loss.backward()\"\"\"\n)",
+            r#"s = f"{f\"x\"} # {loss.backward()}""#,
+            "import torch.optim as optim",
+            "from torch.optim import AdamW",
+            "torch.autograd.grad(loss, params)",
+            "opt = AdamW(model.parameters(), lr=1e-4)",
+        ] {
+            let res = exec_stub(&pipe, "python_repl", json!({ "code": payload })).await;
+            assert!(
+                !res.ok && res.blocked_by.as_deref() == Some("arah.strict_training_free"),
+                "payload should be blocked by strict_training_free: {payload} -> {res:?}"
+            );
+        }
+
+        // strict_training_free allows tokenizer trainers, prose docs, and pure read-only grep/rg
+        let tok_ok = exec_stub(
+            &pipe,
+            "python_repl",
+            json!({ "code": "t = TokenizerTrainer(vocab_size=1024)\nb = BpeTrainer()" }),
+        )
+        .await;
+        assert!(
+            tok_ok.ok,
+            "TokenizerTrainer/BpeTrainer must remain exempt: {tok_ok:?}"
+        );
+
+        let doc_ok = exec_stub(
+            &pipe,
+            "write_file",
+            json!({ "path": "notes.md", "content": "Do not call loss.backward() or AdamW()." }),
+        )
+        .await;
+        assert!(doc_ok.ok, "prose .md doc writes must be exempt: {doc_ok:?}");
+
+        let rg_ok = exec_stub(
+            &pipe,
+            "shell_run",
+            json!({ "command": "rg \"loss\\.backward|AdamW\" src/" }),
+        )
+        .await;
+        assert!(rg_ok.ok, "read-only rg search must be exempt: {rg_ok:?}");
+
+        let chained_rg = exec_stub(
+            &pipe,
+            "shell_run",
+            json!({ "command": "rg foo src/ && python -c \"loss.backward()\"" }),
+        )
+        .await;
+        assert_eq!(
+            chained_rg.blocked_by.as_deref(),
+            Some("arah.strict_training_free")
+        );
+
+        // ban_donor_vendoring catches nested parens and multiline load_state_dict(..., strict=False)
+        for payload in [
+            r#"model.load_state_dict(torch.load("x.pt"), strict=False)"#,
+            "model.load_state_dict(\n    sd,\n    strict=False,\n)",
+        ] {
+            let res = exec_stub(&pipe, "python_repl", json!({ "code": payload })).await;
+            assert_eq!(
+                res.blocked_by.as_deref(),
+                Some("arah.ban_donor_vendoring"),
+                "expected ban_donor_vendoring block for: {payload}"
+            );
+        }
+
+        let strict_true_ok = exec_stub(
+            &pipe,
+            "python_repl",
+            json!({ "code": r#"model.load_state_dict(torch.load("x.pt"), strict=True)"# }),
+        )
+        .await;
+        assert!(strict_true_ok.ok);
+
+        // require_experiment_plan_for_compute blocks executable script writes and multiline subprocess/os.system
+        let sh_write = exec_stub(
+            &pipe,
+            "write_file",
+            json!({ "path": "launch.sh", "content": "#!/bin/bash\ntorchrun --nproc_per_node=8 run.py\n" }),
+        )
+        .await;
+        assert_eq!(
+            sh_write.blocked_by.as_deref(),
+            Some("arah.require_experiment_plan_for_compute")
+        );
+
+        let py_write = exec_stub(
+            &pipe,
+            "write_file",
+            json!({ "path": "launch.py", "content": "import subprocess\nsubprocess.run(\n    [\"torchrun\", \"run.py\"]\n)\n" }),
+        )
+        .await;
+        assert_eq!(
+            py_write.blocked_by.as_deref(),
+            Some("arah.require_experiment_plan_for_compute")
+        );
+
+        let slurm_edit = exec_stub(
+            &pipe,
+            "hashline_edit",
+            json!({ "path": "job.slurm", "edits": [{ "start_line": 1, "new_lines": ["srun python eval.py"] }] }),
+        )
+        .await;
+        assert_eq!(
+            slurm_edit.blocked_by.as_deref(),
+            Some("arah.require_experiment_plan_for_compute")
+        );
+
+        let multiline_os_sys = exec_stub(
+            &pipe,
+            "python_repl",
+            json!({ "code": "import os\nos.system(\n    'sbatch job.slurm'\n)" }),
+        )
+        .await;
+        assert_eq!(
+            multiline_os_sys.blocked_by.as_deref(),
+            Some("arah.require_experiment_plan_for_compute")
+        );
+
+        // require_director blocks typed donor_checkpoint annotation and continual_refine, allows .md docs
+        let typed_donor = exec_stub(
+            &pipe,
+            "python_repl",
+            json!({ "code": "donor_checkpoint: str = 'my-model'" }),
+        )
+        .await;
+        assert_eq!(
+            typed_donor.blocked_by.as_deref(),
+            Some("arah.require_director")
+        );
+
+        let refine_director = exec_stub(
+            &pipe,
+            "continual_refine",
+            json!({ "verifier_command": "echo qwen3-8b" }),
+        )
+        .await;
+        assert_eq!(
+            refine_director.blocked_by.as_deref(),
+            Some("arah.require_director")
+        );
+
+        let director_doc_ok = exec_stub(
+            &pipe,
+            "write_file",
+            json!({ "path": "README.md", "content": "Evaluated against qwen3-8b baseline." }),
+        )
+        .await;
+        assert!(director_doc_ok.ok);
+    }
+
+    #[test]
+    fn report_guard_workspace_relative_exclusion_and_python_shell_bypasses() {
+        let matchers = ReportGuardMatchers::new();
+        let ws = Path::new("/tmp/exp1");
+
+        // Workspace inside /tmp MUST NOT exclude workspace-root report paths!
+        assert!(!is_excluded_non_report_path(
+            "/tmp/exp1/final_report.md",
+            ws
+        ));
+        assert!(
+            matchers
+                .match_file_path("/tmp/exp1/final_report.md", ws)
+                .is_some()
+        );
+
+        // Workspace-relative excluded subdirectories ARE excluded.
+        assert!(is_excluded_non_report_path(
+            "/tmp/exp1/artifacts/draft.md",
+            ws
+        ));
+        assert!(is_excluded_non_report_path(
+            "/tmp/exp1/artifacts/final_report.md",
+            ws
+        ));
+        assert!(
+            matchers
+                .match_file_path("/tmp/exp1/artifacts/final_report.md", ws)
+                .is_none()
+        );
+
+        // External absolute paths outside workspace MUST NEVER be excluded.
+        assert!(!is_excluded_non_report_path(
+            "/tmp/other/artifacts/final_report.md",
+            ws
+        ));
+        assert!(
+            matchers
+                .match_file_path("/tmp/other/artifacts/final_report.md", ws)
+                .is_some()
+        );
+        assert!(!is_excluded_non_report_path(
+            "/data/proj/final_report.md",
+            Path::new("/data/proj")
+        ));
+
+        // Python f-strings, kwargs before mode=, rename/replace/shutil.copy/move
+        for py_code in [
+            r#"open(f"{out}/final_report.md", encoding="utf-8", mode="w")"#,
+            r#"Path(f"{out}/final_report.md").open(encoding="utf-8", mode="a")"#,
+            r#"os.replace("artifacts/draft.md", "final_report.md")"#,
+            r#"os.rename("artifacts/draft.md", "final_report.md")"#,
+            r#"Path("artifacts/draft.md").rename("final_report.md")"#,
+            r#"Path("artifacts/draft.md").replace("final_report.md")"#,
+            r#"shutil.copy("artifacts/draft.md", "final_report.md")"#,
+            r#"shutil.move("artifacts/draft.md", "final_report.md")"#,
+            r#"shutil.move("artifacts/final_report.md", ".")"#,
+            r#"p = Path("final_report.md"); p.open(encoding="utf-8", mode="w")"#,
+            r#"p = "final_report.md"; open(p, encoding="utf-8", mode="w")"#,
+        ] {
+            assert!(
+                matchers.match_python(py_code, ws).is_some(),
+                "expected report guard to catch python code: {py_code}"
+            );
+        }
+
+        // Shell mv/cp with `.` destination when source basename is a report filename
+        assert!(
+            matchers
+                .match_shell("mv artifacts/final_report.md .", ws)
+                .is_some()
+        );
+        assert!(
+            matchers
+                .match_shell("cp -f artifacts/final_report.md ./", ws)
+                .is_some()
+        );
+        assert!(
+            matchers
+                .match_shell("cp final_report.md artifacts/", ws)
+                .is_none()
+        );
+
+        // Read-only Python open calls MUST NOT trigger false positives!
+        for safe_code in [
+            r#"p = Path("final_report.md"); p.open("r")"#,
+            r#"p = "final_report.md"; open(p, "r")"#,
+            r#"p = "final_report.md"; open(p, encoding="utf-8")"#,
+            r#"open("final_report.md", encoding="utf-8", mode="r")"#,
+            r#"text = body.replace("final_report.md", "other.md")"#,
+        ] {
+            assert!(
+                matchers.match_python(safe_code, ws).is_none(),
+                "read-only/benign code triggered false positive: {safe_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn donor_inspect_index_preference_directory_safety_and_shard_validation() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // 1. Deterministic preference for *.safetensors.index.json over *.index.json
+        let dual_dir = ws.join("dual_donor");
+        fs::create_dir_all(&dual_dir).unwrap();
+        fs::write(dual_dir.join("pytorch_model-00001.bin"), b"binbytes").unwrap();
+        fs::write(
+            dual_dir.join("pytorch_model.bin.index.json"),
+            r#"{"weight_map":{"w":"pytorch_model-00001.bin"}}"#,
+        )
+        .unwrap();
+        let st_header = br#"{"w":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut st_bytes = (st_header.len() as u64).to_le_bytes().to_vec();
+        st_bytes.extend_from_slice(st_header);
+        st_bytes.extend_from_slice(&[0u8, 0u8]);
+        fs::write(dual_dir.join("model-00001.safetensors"), &st_bytes).unwrap();
+        fs::write(
+            dual_dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"model-00001.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let dual_info = inspect_donor_path("dual_donor", ws, 512, "on_access").unwrap();
+        assert_eq!(dual_info["is_safetensors"], json!(true));
+        assert!(
+            dual_info["open_target"]
+                .as_str()
+                .unwrap()
+                .ends_with("model.safetensors.index.json")
+        );
+
+        // 2. Non-safetensors index.json MUST NOT set is_safetensors = true
+        let bin_dir = ws.join("bin_index_donor");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("part1.bin"), b"1234").unwrap();
+        fs::write(
+            bin_dir.join("pytorch_model.bin.index.json"),
+            r#"{"weight_map":{"w":"part1.bin"}}"#,
+        )
+        .unwrap();
+        let bin_info = inspect_donor_path("bin_index_donor", ws, 512, "on_access").unwrap();
+        assert_eq!(bin_info["is_safetensors"], json!(false));
+
+        // 3. Direct *.index.json with missing shard fails cleanly
+        let broken_idx = ws.join("missing_shard.safetensors.index.json");
+        fs::write(
+            &broken_idx,
+            r#"{"weight_map":{"w":"does_not_exist.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(inspect_donor_path(broken_idx.to_str().unwrap(), ws, 512, "on_access").is_err());
+
+        // 4. config.json-only directory emits open_target: null + warning (never directory path)
+        let cfg_only = ws.join("cfg_only");
+        fs::create_dir_all(&cfg_only).unwrap();
+        fs::write(cfg_only.join("config.json"), "{}").unwrap();
+        let cfg_info = inspect_donor_path("cfg_only", ws, 512, "on_access").unwrap();
+        assert!(cfg_info["open_target"].is_null());
+        assert!(cfg_info["open_hint"].is_null());
+        assert!(cfg_info["warning"].as_str().is_some());
+
+        // 5. Multiple fallback checkpoint files emit open_target: null + sorted candidate_files
+        let multi_fb = ws.join("multi_fb");
+        fs::create_dir_all(&multi_fb).unwrap();
+        fs::write(multi_fb.join("b.pt"), b"b").unwrap();
+        fs::write(multi_fb.join("a.pt"), b"a").unwrap();
+        let fb_info = inspect_donor_path("multi_fb", ws, 512, "on_access").unwrap();
+        assert!(fb_info["open_target"].is_null());
+        assert!(fb_info["open_hint"].is_null());
+        let cands: Vec<&str> = fb_info["candidate_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(cands.len(), 2);
+        assert!(cands[0].ends_with("a.pt"));
+        assert!(cands[1].ends_with("b.pt"));
+    }
+
+    #[test]
+    fn scan_donor_vendoring_and_worker_error_scrubbing() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("bad.py"),
+            r#"
+# model.load_state_dict(sd, strict=False)
+def load(model):
+    model.load_state_dict(torch.load("x.pt"), strict=False)
+    model.load_state_dict(
+        sd,
+        strict=False,
+    )
+    model.load_state_dict(torch.load("y.pt"), strict=True)
+"#,
+        )
+        .unwrap();
+
+        let findings = scan_donor_vendoring(tmp.path()).unwrap();
+        let strict_hits: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["rule"] == "non_strict_state_dict")
+            .collect();
+        assert_eq!(strict_hits.len(), 2, "findings: {findings:?}");
+        assert_eq!(strict_hits[0]["line"], json!(4));
+        assert_eq!(strict_hits[1]["line"], json!(5));
+
+        let err1 = format_arah_worker_error(
+            Path::new("python3"),
+            "test_op",
+            Some("RuntimeError: failed in /tmp/arah-agent-workers/worker_abc123.py line 10"),
+        );
+        assert!(!err1.to_string().contains("worker_abc123.py"));
+        assert!(err1.to_string().contains("<worker>"));
+
+        let err2 = format_arah_worker_error(
+            Path::new("python3"),
+            "test_op",
+            Some("RuntimeError: failed in /home/u/.cache/arah-agent/workers/worker_xyz9.py line 5"),
+        );
+        assert!(!err2.to_string().contains("worker_xyz9.py"));
+        assert!(err2.to_string().contains("<worker>"));
     }
 }

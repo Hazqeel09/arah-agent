@@ -287,7 +287,7 @@ impl ToolExecutionPipeline {
         let q = query.trim().to_ascii_lowercase();
         let mut terms: Vec<&str> = Vec::new();
         for tok in q.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if tok.len() >= 2 && !terms.contains(&tok) {
+            if tok.len() >= 2 && !SEARCH_STOPWORDS.contains(&tok) && !terms.contains(&tok) {
                 terms.push(tok);
             }
         }
@@ -318,11 +318,21 @@ impl ToolExecutionPipeline {
                     return Some((1, spec.clone()));
                 }
                 let name_lc = spec.name.to_ascii_lowercase();
+                let name_tokens: Vec<&str> = name_lc.split('_').filter(|t| !t.is_empty()).collect();
                 let desc_lc = spec.description.to_ascii_lowercase();
+                let desc_tokens = split_search_tokens(&desc_lc);
                 let owner_l = spec.owner_plugin.to_ascii_lowercase();
-                let mut param_tokens = Vec::new();
-                collect_param_search_tokens(&spec.parameters, &mut param_tokens);
-                let param_text = param_tokens.join(" ");
+                let mut param_key_parts = Vec::new();
+                let mut param_desc_parts = Vec::new();
+                collect_param_search_tokens(
+                    &spec.parameters,
+                    &mut param_key_parts,
+                    &mut param_desc_parts,
+                );
+                let param_key_text = param_key_parts.join(" ");
+                let param_key_tokens = split_search_tokens(&param_key_text);
+                let param_desc_text = param_desc_parts.join(" ");
+                let param_desc_tokens = split_search_tokens(&param_desc_text);
 
                 let mut score = 0i32;
                 let mut matched_terms = 0usize;
@@ -333,17 +343,26 @@ impl ToolExecutionPipeline {
                     if name_lc == *term {
                         score += 100;
                         matched_terms += 1;
-                    } else if name_lc.contains(term) {
+                    } else if name_tokens.iter().any(|nt| token_matches_term(nt, term)) {
                         score += 40;
                         matched_terms += 1;
-                    } else if owner_l == *term || owner_l.contains(term) {
+                    } else if owner_l == *term || token_matches_term(&owner_l, term) {
                         score += 25;
                         matched_terms += 1;
-                    } else if param_text.contains(term) {
+                    } else if param_key_tokens
+                        .iter()
+                        .any(|pt| token_matches_term(pt, term))
+                    {
                         score += 20;
                         matched_terms += 1;
-                    } else if desc_lc.contains(term) {
+                    } else if desc_tokens.iter().any(|dt| token_matches_term(dt, term)) {
                         score += 15;
+                        matched_terms += 1;
+                    } else if param_desc_tokens
+                        .iter()
+                        .any(|pd| token_matches_term(pd, term))
+                    {
+                        score += 10;
                         matched_terms += 1;
                     }
                 }
@@ -660,31 +679,201 @@ impl ToolExecutionPipeline {
     }
 }
 
-fn collect_param_search_tokens(schema: &Value, out: &mut Vec<String>) {
+const SEARCH_STOPWORDS: &[&str] = &[
+    "in", "on", "to", "of", "or", "an", "at", "as", "by", "is", "it", "for", "the", "and", "with",
+    "from", "into",
+];
+
+fn split_search_tokens(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Exact token match OR >=4-char prefix/stem match (e.g. `plan`/`planner`, `select`/`selection`,
+/// `excis`/`excise`/`excision`) while rejecting noisy 2-char substring false hits.
+fn token_matches_term(token: &str, term: &str) -> bool {
+    if token == term {
+        return true;
+    }
+    let min_len = token.len().min(term.len());
+    if min_len >= 4 && (token.starts_with(term) || term.starts_with(token)) {
+        return true;
+    }
+    if min_len >= 5 {
+        let shared = token
+            .bytes()
+            .zip(term.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared >= 5 && shared * 10 >= min_len * 7 {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_param_search_tokens(
+    schema: &Value,
+    key_enum_out: &mut Vec<String>,
+    desc_out: &mut Vec<String>,
+) {
     let Some(obj) = schema.as_object() else {
         return;
     };
+    if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            desc_out.push(trimmed.to_ascii_lowercase());
+        }
+    }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (prop_name, prop_schema) in props {
-            out.push(prop_name.to_ascii_lowercase());
-            collect_param_search_tokens(prop_schema, out);
+            key_enum_out.push(prop_name.to_ascii_lowercase());
+            collect_param_search_tokens(prop_schema, key_enum_out, desc_out);
         }
     }
     if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
         for item in enum_vals {
             if let Some(s) = item.as_str() {
-                out.push(s.to_ascii_lowercase());
+                key_enum_out.push(s.to_ascii_lowercase());
             }
         }
     }
     if let Some(items) = obj.get("items") {
-        collect_param_search_tokens(items, out);
+        collect_param_search_tokens(items, key_enum_out, desc_out);
     }
     for key in ["oneOf", "anyOf", "allOf"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for sub in arr {
-                collect_param_search_tokens(sub, out);
+                collect_param_search_tokens(sub, key_enum_out, desc_out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn search_specs_indexes_param_descriptions_stems_and_filters_stopwords() {
+        let pipe = ToolExecutionPipeline::new(None);
+        let noop: ToolHandler = Arc::new(|_| Box::pin(async { Ok(json!({})) }));
+
+        let specs = [
+            ToolSpec {
+                name: "arah_plan_experiment".into(),
+                description: "Build a structured next-step scientific experiment proposal.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "strategy": {
+                            "type": "string",
+                            "description": "Experiment planner mode for correlated compute schedules."
+                        }
+                    }
+                }),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            ToolSpec {
+                name: "arah_director_rank".into(),
+                description: "Rank candidate structural interventions by fault diagnosis.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "fault_pattern": {
+                            "type": "string",
+                            "description": "Fault pattern such as spectral_collapse, attention_sink_drift, or layer_excision_gap."
+                        }
+                    }
+                }),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            ToolSpec {
+                name: "arah_donor_inspect".into(),
+                description: "Inspect donor checkpoint tensors, encoder hidden shapes, and distillation readiness.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "digest_mode": {"type": "string", "enum": ["eager", "parallel", "on_access"]}
+                    }
+                }),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            ToolSpec {
+                name: "arah_xfer_and_surgery_audit".into(),
+                description: "Audit cross-architecture layer transfer, surgery mapping, and donor layer selection.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "transfer_strategy": {"type": "string", "enum": ["cka_layer_selection"]}
+                    }
+                }),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            ToolSpec {
+                name: "arah_ucb1_select".into(),
+                description: "UCB1 multi-armed bandit layer and donor transfer selection policy.".into(),
+                parameters: json!({"type": "object"}),
+                concurrency_safe: true,
+                owner_plugin: "arah".into(),
+            },
+            ToolSpec {
+                name: "write_file".into(),
+                description: "Write a file into the workspace.".into(),
+                parameters: json!({"type": "object"}),
+                concurrency_safe: false,
+                owner_plugin: "core".into(),
+            },
+        ];
+
+        for spec in specs {
+            pipe.register_tool(spec, Arc::clone(&noop)).unwrap();
+        }
+
+        // "planner" matches `arah_plan_experiment` via both `plan` stem and param description!
+        let planner_hits = pipe.search_specs("planner", None, 10);
+        assert!(
+            planner_hits
+                .first()
+                .is_some_and(|s| s.name == "arah_plan_experiment"),
+            "expected arah_plan_experiment first for 'planner', got {:?}",
+            planner_hits.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+
+        // Parameter description fault_pattern matches `arah_director_rank`
+        let fault_hits = pipe.search_specs("spectral_collapse", None, 10);
+        assert!(
+            fault_hits.iter().any(|s| s.name == "arah_director_rank"),
+            "expected arah_director_rank for param description fault_pattern"
+        );
+
+        // Stem matching: excise / excision matches `layer_excision_gap`
+        let excise_hits = pipe.search_specs("excise", None, 10);
+        assert!(excise_hits.iter().any(|s| s.name == "arah_director_rank"));
+
+        // Multi-word domain query ranks donor/transfer/ucb1_select cleanly at the top
+        let xfer_hits = pipe.search_specs(
+            "distillation encoder donor transfer layer selection",
+            None,
+            10,
+        );
+        let top3: Vec<&str> = xfer_hits.iter().take(3).map(|s| s.name.as_str()).collect();
+        assert!(
+            top3.contains(&"arah_donor_inspect")
+                && top3.contains(&"arah_xfer_and_surgery_audit")
+                && top3.contains(&"arah_ucb1_select"),
+            "expected all 3 domain tools in top 3, got {top3:?}"
+        );
+
+        // Stopwords in query do NOT pull in unrelated tools like `write_file` ("into the")
+        let stop_hits = pipe.search_specs("planner in the workspace", None, 10);
+        assert_eq!(stop_hits[0].name, "arah_plan_experiment");
     }
 }

@@ -1841,17 +1841,109 @@ fn flush_thinking_buf(st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>, e
     }
 }
 
+const AUTO_REFINE_OK_MARKER: &str = "[AUTO_REFINE_OK]";
+
+/// Strips the internal `[AUTO_REFINE_OK]` sentinel from a line of streamed text.
+/// Returns `None` when the line consisted solely of the sentinel and whitespace,
+/// preventing sentinel-only auto-refine responses from leaking into scrollback.
+fn strip_auto_refine_ok_line(line: &str) -> Option<String> {
+    if !line.contains(AUTO_REFINE_OK_MARKER) {
+        return Some(line.to_string());
+    }
+    let stripped = line.replace(AUTO_REFINE_OK_MARKER, "");
+    if stripped.trim().is_empty() {
+        None
+    } else if line.trim_start().starts_with(AUTO_REFINE_OK_MARKER) {
+        Some(stripped.trim_start().to_string())
+    } else {
+        Some(stripped.trim_end().to_string())
+    }
+}
+
+/// Returns `true` when `trimmed_l` looks like a piped or pipeless GFM table row
+/// (not inside a code fence, heading `#`, or blockquote `>`).
+fn looks_like_table_row(trimmed_l: &str) -> bool {
+    if trimmed_l.is_empty()
+        || trimmed_l.starts_with('#')
+        || trimmed_l.starts_with('>')
+        || trimmed_l.starts_with("```")
+    {
+        return false;
+    }
+    if trimmed_l.starts_with('|') {
+        return true;
+    }
+    if !trimmed_l.contains('|') {
+        return false;
+    }
+    let chars: Vec<char> = trimmed_l.chars().collect();
+    let mut i = 0usize;
+    let mut code_ticks = 0usize;
+    let mut pipes = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && code_ticks == 0 && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            let mut run = 0usize;
+            while i + run < chars.len() && chars[i + run] == '`' {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                let mut j = i + run;
+                let mut has_close = false;
+                while j < chars.len() {
+                    if chars[j] == '`' {
+                        let mut crun = 0usize;
+                        while j + crun < chars.len() && chars[j + crun] == '`' {
+                            crun += 1;
+                        }
+                        if crun == run {
+                            has_close = true;
+                            break;
+                        }
+                        j += crun;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if has_close {
+                    code_ticks = run;
+                }
+            } else if run == code_ticks {
+                code_ticks = 0;
+            }
+            i += run;
+            continue;
+        }
+        if ch == '|' && code_ticks == 0 {
+            pipes += 1;
+        }
+        i += 1;
+    }
+    pipes >= 1
+}
+
 /// Flushes any buffered Markdown table/fence block and partial trailing line together through
 /// `render_markdown` so column widths, alignment, and inline spans render identically during
 /// streaming and after completion.
 fn flush_markdown_buffers(st: &mut StreamTurnState, ctx: &mut StreamRenderCtx<'_>) {
     let rem_line = std::mem::take(&mut st.live_line_buf);
     let rem_line_clean = rem_line.trim_end_matches('\r');
-    if !rem_line_clean.trim().is_empty() {
+    let effective_rem = if st.in_fence {
+        Some(rem_line_clean.to_string())
+    } else {
+        strip_auto_refine_ok_line(rem_line_clean)
+    };
+    if let Some(ref clean_rem) = effective_rem
+        && !clean_rem.trim().is_empty()
+    {
         if !st.block_buf.is_empty() && !st.block_buf.ends_with('\n') {
             st.block_buf.push('\n');
         }
-        st.block_buf.push_str(rem_line_clean);
+        st.block_buf.push_str(clean_rem);
     }
     st.in_fence = false;
     st.in_table = false;
@@ -1888,13 +1980,28 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             st.thinking_buf.push_str(&t);
         }
         StreamEvent::TextDelta(t) => {
-            if !t.is_empty() && !st.thinking_buf.is_empty() {
+            if !st.thinking_buf.is_empty()
+                && t.trim().is_empty()
+                && st.live_line_buf.is_empty()
+                && st.block_buf.is_empty()
+            {
+                return;
+            }
+            if !t.trim().is_empty() && !st.thinking_buf.is_empty() {
                 flush_thinking_buf(st, ctx, true);
             }
             st.live_line_buf.push_str(&t);
             while let Some(nl) = st.live_line_buf.find('\n') {
-                let settled_line = st.live_line_buf[..nl].trim_end_matches('\r').to_string();
+                let raw_line = st.live_line_buf[..nl].trim_end_matches('\r').to_string();
                 st.live_line_buf.drain(..=nl);
+                let settled_line = if st.in_fence {
+                    raw_line
+                } else {
+                    match strip_auto_refine_ok_line(&raw_line) {
+                        Some(clean) => clean,
+                        None => continue,
+                    }
+                };
                 let trimmed_l = settled_line.trim_start();
                 if trimmed_l.starts_with("```") {
                     if st.in_table && !st.block_buf.is_empty() {
@@ -1920,7 +2027,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                     st.block_buf.push('\n');
                     continue;
                 }
-                if trimmed_l.starts_with('|') {
+                if looks_like_table_row(trimmed_l) {
                     st.in_table = true;
                     st.block_buf.push_str(&settled_line);
                     st.block_buf.push('\n');
@@ -2045,6 +2152,8 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                     ctx.theme.warn(guard)
                 ));
             }
+            flush_markdown_buffers(st, ctx);
+            flush_thinking_buf(st, ctx, true);
             push_commit_chunk(ctx.pending_commit, &card);
             st.committed_tool_cards += 1;
         }
@@ -2058,6 +2167,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             details,
         } => {
             flush_markdown_buffers(st, ctx);
+            flush_thinking_buf(st, ctx, true);
             let title = if max_passes > 0 && pass > 0 {
                 format!("Auto-refine ({phase} {pass}/{max_passes})")
             } else {
@@ -2143,6 +2253,8 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             if state_lc == "running" && prev_milestone.is_none() {
                 st.subagent_last_milestone
                     .insert(subagent_id, "running".to_string());
+                flush_markdown_buffers(st, ctx);
+                flush_thinking_buf(st, ctx, true);
                 push_commit_chunk(
                     ctx.pending_commit,
                     &format!(
@@ -2178,6 +2290,8 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                         ))
                     ),
                 };
+                flush_markdown_buffers(st, ctx);
+                flush_thinking_buf(st, ctx, true);
                 push_commit_chunk(ctx.pending_commit, &line);
             }
         }
@@ -2241,6 +2355,7 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             summary_preview: _,
         } => {
             flush_markdown_buffers(st, ctx);
+            flush_thinking_buf(st, ctx, true);
             st.last_compacted_tokens = Some(after_tokens);
             let before_s = format_tokens_compact(before_tokens);
             let after_s = format_tokens_compact(after_tokens);
@@ -2283,14 +2398,16 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
 
             let kind_lc = kind.trim().to_ascii_lowercase();
             let line_opt = match kind_lc.as_str() {
-                "merge_conflict" | "watchdog_escalation" | "escalation" => Some(format!(
-                    "  {} {}",
-                    ctx.theme.warn("!"),
-                    ctx.theme.warn(&format!(
-                        "swarm {actor} · {kind}: {}",
-                        truncate_to_width(&summary, w.saturating_sub(24))
+                "merge_conflict" | "watchdog_escalation" | "budget_exceeded" | "escalation" => {
+                    Some(format!(
+                        "  {} {}",
+                        ctx.theme.warn("!"),
+                        ctx.theme.warn(&format!(
+                            "swarm {actor} · {kind}: {}",
+                            truncate_to_width(&summary, w.saturating_sub(24))
+                        ))
                     ))
-                )),
+                }
                 "merged" | "verification_receipt" => Some(format!(
                     "  {} {}",
                     ctx.theme.ok("✓"),
@@ -2311,6 +2428,8 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
                 _ => None,
             };
             if let Some(line) = line_opt {
+                flush_markdown_buffers(st, ctx);
+                flush_thinking_buf(st, ctx, true);
                 push_commit_chunk(ctx.pending_commit, &line);
             }
         }
@@ -2571,6 +2690,12 @@ fn format_goal_status_tui(theme: &ResolvedTheme, rec: Option<&GoalRecord>) -> St
     out
 }
 
+fn format_goal_kickoff_prompt(objective: &str) -> String {
+    format!(
+        "Pursue and complete this durable goal thoroughly. Break down concrete acceptance criteria with `goal(action=\"update_checklist\", ...)`, execute and verify every requirement with real tool receipts, and call `goal(action=\"complete\", summary=...)` once fully verified (or `goal(action=\"block\", reason=...)` if genuinely blocked).\n\nObjective: {objective}"
+    )
+}
+
 fn handle_goal_tui<W: Write>(
     app: &ArahAgentApp,
     stdout: &mut W,
@@ -2717,10 +2842,7 @@ fn handle_goal_tui<W: Write>(
                 ),
             )?;
             if allow_kickoff {
-                let model_prompt = format!(
-                    "Pursue and complete this durable goal thoroughly. Break down concrete acceptance criteria with `goal(action=\"set_checklist\", ...)`, execute and verify every requirement with real tool receipts, and call `goal(action=\"complete\", summary=...)` once fully verified.\n\nObjective: {}",
-                    rec.objective
-                );
+                let model_prompt = format_goal_kickoff_prompt(&rec.objective);
                 return Ok(Some(KickoffTurn {
                     display_text: rec.objective.clone(),
                     model_prompt,
@@ -6968,12 +7090,19 @@ pub async fn run_interactive_tui(app: Arc<ArahAgentApp>) -> Result<()> {
                     text: g_line.clone(),
                 });
             }
-            if stream_banners.len() < 3 && !stream_state.live_line_buf.trim().is_empty() {
+            let live_preview = stream_state
+                .live_line_buf
+                .replace(AUTO_REFINE_OK_MARKER, "");
+            let live_preview_trimmed = live_preview.trim();
+            if stream_banners.len() < 3
+                && !live_preview_trimmed.is_empty()
+                && !AUTO_REFINE_OK_MARKER.starts_with(live_preview_trimmed)
+            {
                 stream_banners.push(DockBanner {
                     group: BannerGroup::Environment,
                     tone: SemanticTone::Muted,
                     badge: String::new(),
-                    text: truncate_to_width(stream_state.live_line_buf.trim(), w.saturating_sub(6)),
+                    text: truncate_to_width(live_preview_trimmed, w.saturating_sub(6)),
                 });
             }
             if let Some((t_msg, _)) = &toast {
@@ -9061,9 +9190,10 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
                                     "Durable goal started ({}, max {} rounds): {}",
                                     rec.id, rec.max_rounds, rec.objective
                                 )?;
+                                let model_prompt = format_goal_kickoff_prompt(&rec.objective);
                                 kickoff_turn = Some(KickoffTurn {
                                     display_text: rec.objective.clone(),
-                                    model_prompt: rec.objective.clone(),
+                                    model_prompt,
                                     badge: Some("goal".to_string()),
                                     goal_override: Some(rec.objective),
                                 });
@@ -9198,19 +9328,21 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             let _ = writer.flush();
         }
         let streamed_any = Arc::new(AtomicBool::new(false));
-        let streamed_flag = Arc::clone(&streamed_any);
-        let stream_sink: Option<arah_core::StreamSink> = if is_tty {
-            Some(Arc::new(move |ev: StreamEvent| {
-                if let StreamEvent::TextDelta(t) = ev {
-                    streamed_flag.store(true, Ordering::Relaxed);
-                    let mut out = std::io::stdout();
-                    let _ = write!(out, "{t}");
-                    let _ = out.flush();
-                }
-            }))
+        let plain_stream_state = if is_tty {
+            Some(Arc::new(Mutex::new(PlainReplStreamState::default())))
         } else {
             None
         };
+        let stream_sink: Option<arah_core::StreamSink> =
+            plain_stream_state.as_ref().map(|st_arc| {
+                let st_for_sink = Arc::clone(st_arc);
+                Arc::new(move |ev: StreamEvent| {
+                    if let Ok(mut st) = st_for_sink.lock() {
+                        let mut out = std::io::stdout();
+                        handle_plain_stream_event(ev, &mut st, &mut out);
+                    }
+                }) as arah_core::StreamSink
+            });
         app.sync_stream_sinks(stream_sink.clone());
         let _stream_sink_guard = StreamSinkGuard {
             app: Arc::clone(&app),
@@ -9225,14 +9357,20 @@ pub async fn run_interactive_chat<R: BufRead, W: Write>(
             )
             .await;
         drop(_stream_sink_guard);
+        if let Some(st_arc) = plain_stream_state
+            && let Ok(mut st) = st_arc.lock()
+        {
+            let mut out = std::io::stdout();
+            flush_plain_stream_state(&mut st, &mut out);
+            if st.streamed_any {
+                streamed_any.store(true, Ordering::Relaxed);
+            }
+        }
         match turn_res {
             Ok(out) => {
                 renderer.clear_progress();
                 if is_tty {
                     let _ = write!(writer, "{}", osc9_4_progress(0, 0));
-                    if streamed_any.load(Ordering::Relaxed) {
-                        let _ = writeln!(writer);
-                    }
                 }
                 if !out.tool_results.is_empty() || out.usage.input_tokens > 0 {
                     writeln!(
@@ -9328,6 +9466,12 @@ fn persist_safe_compaction_checkpoint(app: &ArahAgentApp) -> (usize, usize, usiz
             recent_lines.join("\n")
         ));
     }
+    if let Some(anchor) = app.swarm.render_active_swarm_anchor() {
+        let combined_so_far = sections.join("\n");
+        if !combined_so_far.contains(&anchor) {
+            sections.push(anchor);
+        }
+    }
     if !live_uids.is_empty() {
         let uid_vec: Vec<String> = live_uids.iter().cloned().collect();
         let combined_so_far = sections.join("\n");
@@ -9346,6 +9490,7 @@ fn persist_safe_compaction_checkpoint(app: &ArahAgentApp) -> (usize, usize, usiz
     if let Ok(mut s) = app.session.write() {
         let _ = s.append_compaction_checkpoint(&checkpoint_body, &uid_list);
     }
+    app.clear_prompt_anchor();
     (
         before.estimated_tokens,
         after_tokens,
@@ -9355,7 +9500,459 @@ fn persist_safe_compaction_checkpoint(app: &ArahAgentApp) -> (usize, usize, usiz
     )
 }
 
+#[derive(Default)]
+struct PlainReplStreamState {
+    pending_text: String,
+    on_mid_line: bool,
+    need_turn_newline: bool,
+    stripped_marker_at_line_start: bool,
+    streamed_any: bool,
+}
+
+fn trailing_marker_prefix_len(buf: &str, marker: &str) -> usize {
+    let max_check = buf.len().min(marker.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = buf.len() - len;
+        if buf.is_char_boundary(start) && marker.starts_with(&buf[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn emit_plain_text_chunk(st: &mut PlainReplStreamState, out: &mut dyn Write, flush_all: bool) {
+    if st.pending_text.contains(AUTO_REFINE_OK_MARKER) {
+        if !st.on_mid_line
+            && st
+                .pending_text
+                .trim_start()
+                .starts_with(AUTO_REFINE_OK_MARKER)
+        {
+            st.stripped_marker_at_line_start = true;
+        }
+        st.pending_text = st.pending_text.replace(AUTO_REFINE_OK_MARKER, "");
+    }
+    let hold_len = if flush_all {
+        0
+    } else {
+        trailing_marker_prefix_len(&st.pending_text, AUTO_REFINE_OK_MARKER)
+    };
+    let emit_end = st.pending_text.len().saturating_sub(hold_len);
+    if emit_end == 0 {
+        return;
+    }
+    let mut chunk: String = st.pending_text.drain(..emit_end).collect();
+    if st.stripped_marker_at_line_start {
+        let trimmed = chunk.trim_start();
+        if trimmed.is_empty() {
+            return;
+        }
+        chunk = trimmed.to_string();
+        st.stripped_marker_at_line_start = false;
+    }
+    if chunk.is_empty() {
+        return;
+    }
+    if st.need_turn_newline {
+        if !chunk.starts_with('\n') {
+            let _ = writeln!(out);
+        }
+        st.need_turn_newline = false;
+        st.on_mid_line = false;
+    }
+    let _ = write!(out, "{chunk}");
+    let _ = out.flush();
+    if !chunk.trim().is_empty() {
+        st.streamed_any = true;
+    }
+    st.on_mid_line = !chunk.ends_with('\n');
+}
+
+fn emit_plain_milestone(st: &mut PlainReplStreamState, out: &mut dyn Write, line: &str) {
+    emit_plain_text_chunk(st, out, true);
+    if st.on_mid_line {
+        let _ = writeln!(out);
+        st.on_mid_line = false;
+    }
+    st.need_turn_newline = false;
+    st.stripped_marker_at_line_start = false;
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn handle_plain_stream_event(ev: StreamEvent, st: &mut PlainReplStreamState, out: &mut dyn Write) {
+    match ev {
+        StreamEvent::TurnStart { turn } => {
+            emit_plain_text_chunk(st, out, true);
+            st.stripped_marker_at_line_start = false;
+            if turn > 1 && st.on_mid_line {
+                st.need_turn_newline = true;
+            }
+        }
+        StreamEvent::TextDelta(t) => {
+            if t.is_empty() {
+                return;
+            }
+            st.pending_text.push_str(&t);
+            emit_plain_text_chunk(st, out, false);
+        }
+        StreamEvent::ToolStart {
+            name, args_preview, ..
+        } => {
+            let trimmed = args_preview.trim();
+            let line = if trimmed.is_empty() {
+                format!("[tool] {name}")
+            } else {
+                format!("[tool] {name} ({})", truncate_to_width(trimmed, 72))
+            };
+            emit_plain_milestone(st, out, &line);
+        }
+        StreamEvent::ToolEnd {
+            name,
+            ok,
+            blocked_by,
+            elapsed_ms,
+            summary,
+            ..
+        } => {
+            let dur = format_duration_compact(elapsed_ms);
+            let line = if let Some(guard) = blocked_by {
+                format!("[tool] {name} blocked:{guard} ({dur})")
+            } else if ok {
+                format!("[tool] {name} ok ({dur})")
+            } else {
+                let note = summary.trim();
+                if note.is_empty() {
+                    format!("[tool] {name} failed ({dur})")
+                } else {
+                    format!(
+                        "[tool] {name} failed ({dur}): {}",
+                        truncate_to_width(note, 80)
+                    )
+                }
+            };
+            emit_plain_milestone(st, out, &line);
+        }
+        StreamEvent::AutoRefine {
+            phase,
+            pass,
+            max_passes,
+            verifier_passed,
+            summary,
+            ..
+        } => {
+            let verdict = if verifier_passed {
+                "verified"
+            } else {
+                "pending"
+            };
+            let line = if max_passes > 0 && pass > 0 {
+                format!(
+                    "[auto-refine] {phase} {pass}/{max_passes} ({verdict}): {}",
+                    truncate_to_width(summary.trim(), 88)
+                )
+            } else {
+                format!(
+                    "[auto-refine] {phase} ({verdict}): {}",
+                    truncate_to_width(summary.trim(), 88)
+                )
+            };
+            emit_plain_milestone(st, out, &line);
+        }
+        StreamEvent::Compaction {
+            before_tokens,
+            after_tokens,
+            ..
+        } => {
+            let before_s = format_tokens_compact(before_tokens);
+            let after_s = format_tokens_compact(after_tokens);
+            emit_plain_milestone(
+                st,
+                out,
+                &format!("[compaction] {before_s} -> {after_s} (checkpoint persisted)"),
+            );
+        }
+        StreamEvent::SwarmUpdate {
+            actor,
+            kind,
+            summary,
+            ..
+        } => {
+            emit_plain_milestone(
+                st,
+                out,
+                &format!(
+                    "[swarm] {actor} ({kind}): {}",
+                    truncate_to_width(summary.trim(), 96)
+                ),
+            );
+        }
+        StreamEvent::GoalProgress {
+            round,
+            max_rounds,
+            status,
+            summary,
+        } => {
+            let trimmed = summary.trim();
+            let line = if trimmed.is_empty() {
+                format!("[goal] round {round}/{max_rounds} ({status})")
+            } else {
+                format!(
+                    "[goal] round {round}/{max_rounds} ({status}): {}",
+                    truncate_to_width(trimmed, 96)
+                )
+            };
+            emit_plain_milestone(st, out, &line);
+        }
+        _ => {}
+    }
+}
+
+fn flush_plain_stream_state(st: &mut PlainReplStreamState, out: &mut dyn Write) {
+    emit_plain_text_chunk(st, out, true);
+    if st.on_mid_line {
+        let _ = writeln!(out);
+        let _ = out.flush();
+        st.on_mid_line = false;
+    }
+}
+
 /// Builds a live LLM provider, resolving API keys from shell env OR saved `credentials.env`.
 pub fn build_live_provider(cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>> {
     Ok(build_provider(cfg, None)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_kickoff_prompt_uses_update_checklist_complete_and_block() {
+        let prompt = format_goal_kickoff_prompt("Ship verified parser");
+        assert!(prompt.contains("action=\"update_checklist\""));
+        assert!(prompt.contains("action=\"complete\""));
+        assert!(prompt.contains("action=\"block\""));
+        assert!(!prompt.contains("set_checklist"));
+        assert!(prompt.contains("Ship verified parser"));
+    }
+
+    #[test]
+    fn looks_like_table_row_handles_piped_pipeless_and_exclusions() {
+        assert!(looks_like_table_row("| Col A | Col B |"));
+        assert!(looks_like_table_row("Col A | Col B"));
+        assert!(looks_like_table_row("--- | ---"));
+        assert!(looks_like_table_row("foo | bar | baz"));
+        assert!(!looks_like_table_row(""));
+        assert!(!looks_like_table_row("# Heading | Sub"));
+        assert!(!looks_like_table_row("> Quote | Part"));
+        assert!(!looks_like_table_row("```rust | demo"));
+        assert!(!looks_like_table_row("Use `a | b` inline"));
+        assert!(!looks_like_table_row("escaped \\| pipe"));
+    }
+
+    #[test]
+    fn strip_auto_refine_ok_line_suppresses_sentinel() {
+        assert_eq!(strip_auto_refine_ok_line("[AUTO_REFINE_OK]"), None);
+        assert_eq!(strip_auto_refine_ok_line("  [AUTO_REFINE_OK]  "), None);
+        assert_eq!(
+            strip_auto_refine_ok_line("[AUTO_REFINE_OK] Verified summary."),
+            Some("Verified summary.".to_string())
+        );
+        assert_eq!(
+            strip_auto_refine_ok_line("All checks pass. [AUTO_REFINE_OK]"),
+            Some("All checks pass.".to_string())
+        );
+        assert_eq!(strip_auto_refine_ok_line(""), Some(String::new()));
+    }
+
+    #[test]
+    fn streaming_buffers_pipeless_gfm_table_and_preserves_flush_order() {
+        let theme = ResolvedTheme::resolve("plain");
+        let mut st = StreamTurnState::default();
+        let mut pending = String::new();
+        let mut ledger = TranscriptOutputLedger::new(32);
+        let mut last_diff = String::new();
+        let mut ctx = StreamRenderCtx {
+            pending_commit: &mut pending,
+            theme: &theme,
+            detail_level: DetailLevel::Compact,
+            width: 80,
+            output_ledger: &mut ledger,
+            last_diff_text: &mut last_diff,
+            goal_store: None,
+            swarm: None,
+        };
+
+        // Pure whitespace TextDelta must NOT flush thinking_buf.
+        process_stream_event(
+            StreamEvent::ThinkingDelta("step one".into()),
+            &mut st,
+            &mut ctx,
+        );
+        process_stream_event(StreamEvent::TextDelta("   \n".into()), &mut st, &mut ctx);
+        assert_eq!(st.thinking_buf, "step one");
+        assert!(ctx.pending_commit.is_empty());
+
+        // Compaction must flush thinking_buf BEFORE committing compaction notice.
+        process_stream_event(
+            StreamEvent::Compaction {
+                before_tokens: 10_000,
+                after_tokens: 3_000,
+                summary_preview: "summary".into(),
+            },
+            &mut st,
+            &mut ctx,
+        );
+        assert!(st.thinking_buf.is_empty());
+        assert_eq!(
+            ctx.output_ledger.count_by_kind(InspectableKind::Thinking),
+            1
+        );
+        let think_pos = ctx.pending_commit.find("thought").unwrap_or(usize::MAX);
+        let comp_pos = ctx
+            .pending_commit
+            .find("compacted context")
+            .unwrap_or(usize::MAX);
+        assert!(
+            think_pos < comp_pos,
+            "thinking summary must precede compaction line: {}",
+            ctx.pending_commit
+        );
+
+        // Pipeless GFM table streamed line-by-line then flushed by SwarmUpdate milestone.
+        ctx.pending_commit.clear();
+        process_stream_event(
+            StreamEvent::TextDelta("Metric | Score\n--- | ---\nAcc | 0.99\n".into()),
+            &mut st,
+            &mut ctx,
+        );
+        // Table rows should still be buffered until non-table line or milestone flush.
+        assert!(st.in_table);
+        process_stream_event(
+            StreamEvent::SwarmUpdate {
+                swarm_id: "sw_1".into(),
+                kind: "merged".into(),
+                actor: "worker-1".into(),
+                summary: "Merged diff".into(),
+            },
+            &mut st,
+            &mut ctx,
+        );
+        assert!(!st.in_table);
+        let tbl_pos = ctx.pending_commit.find("Metric").unwrap_or(usize::MAX);
+        let acc_pos = ctx.pending_commit.find("0.99").unwrap_or(usize::MAX);
+        let swarm_pos = ctx
+            .pending_commit
+            .find("swarm worker-1")
+            .unwrap_or(usize::MAX);
+        assert!(
+            tbl_pos < acc_pos && acc_pos < swarm_pos,
+            "pipeless table must flush intact before swarm milestone: {}",
+            ctx.pending_commit
+        );
+        assert!(
+            ctx.pending_commit.contains('┌') || ctx.pending_commit.contains('─'),
+            "expected box-drawn GFM table output: {}",
+            ctx.pending_commit
+        );
+
+        // Split-chunk [AUTO_REFINE_OK] sentinel must never leak into pending_commit.
+        ctx.pending_commit.clear();
+        process_stream_event(StreamEvent::TextDelta("[AUTO_".into()), &mut st, &mut ctx);
+        process_stream_event(
+            StreamEvent::TextDelta("REFINE_OK]\n".into()),
+            &mut st,
+            &mut ctx,
+        );
+        flush_markdown_buffers(&mut st, &mut ctx);
+        assert!(!ctx.pending_commit.contains("[AUTO_REFINE_OK]"));
+        assert!(ctx.pending_commit.trim().is_empty());
+    }
+
+    #[test]
+    fn plain_stream_handler_emits_milestones_separates_turns_and_strips_sentinel() {
+        let mut st = PlainReplStreamState::default();
+        let mut buf: Vec<u8> = Vec::new();
+
+        handle_plain_stream_event(StreamEvent::TurnStart { turn: 1 }, &mut st, &mut buf);
+        handle_plain_stream_event(
+            StreamEvent::TextDelta("First turn text".into()),
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(
+            StreamEvent::ToolStart {
+                call_id: "c1".into(),
+                name: "grep_search".into(),
+                args_preview: "pattern=foo".into(),
+            },
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(
+            StreamEvent::ToolEnd {
+                call_id: "c1".into(),
+                name: "grep_search".into(),
+                ok: true,
+                blocked_by: None,
+                elapsed_ms: 15,
+                summary: "ok".into(),
+                diff: None,
+                output_preview: None,
+                output_full: None,
+                output_lines: 1,
+            },
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(
+            StreamEvent::Compaction {
+                before_tokens: 12_000,
+                after_tokens: 4_000,
+                summary_preview: "compacted".into(),
+            },
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(
+            StreamEvent::SwarmUpdate {
+                swarm_id: "sw_1".into(),
+                kind: "worker_spawned".into(),
+                actor: "author-1".into(),
+                summary: "Spawned worker".into(),
+            },
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(
+            StreamEvent::GoalProgress {
+                round: 1,
+                max_rounds: 5,
+                status: "continuing".into(),
+                summary: "Working".into(),
+            },
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(StreamEvent::TurnStart { turn: 2 }, &mut st, &mut buf);
+        handle_plain_stream_event(StreamEvent::TextDelta("[AUTO_".into()), &mut st, &mut buf);
+        handle_plain_stream_event(
+            StreamEvent::TextDelta("REFINE_OK] Second".into()),
+            &mut st,
+            &mut buf,
+        );
+        handle_plain_stream_event(StreamEvent::TurnStart { turn: 3 }, &mut st, &mut buf);
+        handle_plain_stream_event(StreamEvent::TextDelta("Third".into()), &mut st, &mut buf);
+        flush_plain_stream_state(&mut st, &mut buf);
+
+        let rendered = String::from_utf8(buf).expect("utf-8 output");
+        assert!(rendered.contains("First turn text\n[tool] grep_search (pattern=foo)\n"));
+        assert!(rendered.contains("[tool] grep_search ok (15ms)\n"));
+        assert!(rendered.contains("[compaction]"));
+        assert!(rendered.contains("[swarm] author-1 (worker_spawned): Spawned worker\n"));
+        assert!(rendered.contains("[goal] round 1/5 (continuing): Working\n"));
+        assert!(rendered.contains("Second\nThird\n"));
+        assert!(!rendered.contains("[AUTO_REFINE_OK]"));
+        assert!(st.streamed_any);
+    }
 }

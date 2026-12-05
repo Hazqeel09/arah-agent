@@ -196,21 +196,45 @@ fn compact_ident_only(raw: &str) -> String {
     out
 }
 
-/// Returns true if `text` contains any numeric literal/digit or standalone NaN/Inf token
-/// (used to prevent numeric score leaks from piggybacking on diagnostic protocol violation messages).
+/// Returns true if `text` contains a standalone numeric score/metric literal
+/// (e.g. decimal floats `0.9412`, key-value numbers `score=0.92` / `loss: 1.2`,
+/// standalone integers `87`, scientific notation `1e-5`) or a standalone NaN/Inf token,
+/// while ignoring digits embedded inside identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`
+/// containing at least one ASCII letter, such as `step_1`, `v2`, `sha256`, `f16`).
 fn contains_numeric_score_token(text: &str) -> bool {
-    if text.bytes().any(|b| b.is_ascii_digit()) {
-        return true;
+    let mut clean = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            clean.push(' ');
+        } else if ch.is_numeric() && !ch.is_ascii_digit() {
+            // Non-ASCII numeric digits (e.g. fullwidth/Unicode digits) fail closed.
+            return true;
+        } else if !is_invisible_or_control(ch) {
+            clean.push(ch.to_ascii_lowercase());
+        }
     }
-    let lower = text.to_ascii_lowercase();
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-')
-        .any(|tok| {
-            matches!(
-                tok,
-                "nan" | "inf" | "-inf" | "+inf" | "infinity" | "-infinity" | "+infinity"
-            )
-        })
+
+    for tok in clean.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if tok.is_empty() {
+            continue;
+        }
+        if matches!(tok, "nan" | "inf" | "infinity") {
+            return true;
+        }
+        let bytes = tok.as_bytes();
+        if !bytes.iter().any(u8::is_ascii_digit) {
+            continue;
+        }
+        // Any token starting with a digit (e.g. `87`, `0`, `9412`, `1e5`, `0x10`, `50pct`)
+        // or containing digits without any alphabetic identifier character (e.g. `_94`)
+        // is treated as a numeric score/metric literal rather than an identifier token.
+        let starts_with_digit = bytes[0].is_ascii_digit();
+        let has_alpha = bytes.iter().any(u8::is_ascii_alphabetic);
+        if starts_with_digit || !has_alpha {
+            return true;
+        }
+    }
+    false
 }
 
 /// Detects `_seal` references or assignments (`'_seal'`, `"_seal"`, `._seal`, `_seal = ...`,
@@ -490,5 +514,72 @@ impl ActorSandbox {
         let _ = self.author.shutdown().await;
         let _ = self.verifier.shutdown().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn protocol_certify_step_identifier_passes_while_real_numeric_leaks_are_blocked() {
+        // Real `arah_protocol_certify` freeze-monotonicity diagnostic with default `step_1` ID
+        let diagnostic_msg = "step 'step_1' violated freeze monotonicity (artifact_frozen=False, influences_future_proposal=True) after frozen gate_raw read";
+        assert!(
+            scan_text_for_leaks(diagnostic_msg, "$.violations[0].message").is_ok(),
+            "benign identifier 'step_1' in diagnostic violation must not false-positive"
+        );
+
+        // Full structured protocol_certify payload with `step_1`, `v2`, `sha256`, `f16`
+        let payload = json!({
+            "passed": false,
+            "certificate_finalized": true,
+            "violations": [
+                {
+                    "step_id": "step_1",
+                    "code": "protocol.freeze_monotonicity",
+                    "channel": "gate_raw",
+                    "message": diagnostic_msg
+                },
+                {
+                    "step_id": "v2",
+                    "code": "protocol.raw_gate_leak",
+                    "channel": "gate_raw",
+                    "message": "step 'v2' (sha256, f16) illegally read gate_raw"
+                }
+            ]
+        });
+        assert!(
+            assert_leak_free_for_author(&payload).is_ok(),
+            "diagnostic protocol_certify payload with identifier digits should pass cleanly"
+        );
+
+        // Real numeric score/metric leaks MUST remain strictly blocked even on diagnostic paths!
+        for leaky in [
+            "gate_raw accuracy=0.9412",
+            "gate_raw score: 87",
+            "gate_raw score=0.92",
+            "gate_raw loss: 1.2",
+            "gate_raw 0.9412",
+            "gate_raw 87",
+            "gate_raw -0.5",
+            "gate_raw 1e-5",
+            "gate_raw v0.94",
+            "gate_raw _87",
+            "gate_raw NaN",
+            "gate_raw -inf",
+            "gate_raw +infinity",
+            "gate_raw 0\u{200b}.94",
+            "gate_raw\n87",
+        ] {
+            assert!(
+                scan_text_for_leaks(leaky, "$.violations[0].message").is_err(),
+                "expected real leak '{leaky}' to be strictly blocked"
+            );
+        }
+
+        // Non-diagnostic paths MUST still block `gate_raw` even without numeric literals!
+        assert!(scan_text_for_leaks(diagnostic_msg, "verifier.stdout").is_err());
     }
 }

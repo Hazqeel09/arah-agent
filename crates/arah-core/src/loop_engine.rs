@@ -7,7 +7,7 @@
 //! - Anti-defeatism goal continuation & post-compaction `auto_refine_after_compaction` distillation
 //! - Optional `operations_only_chat` amino-acid redaction preventing hosted safety false aborts
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -96,6 +96,8 @@ pub struct LoopTurnOutcome {
     pub goal_rounds_executed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_prompt_anchor: Option<AnchoredTokenHint>,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -135,6 +137,77 @@ fn clip_chars_head_tail(s: &str, max_chars: usize) -> String {
 
 fn strip_auto_refine_ok_marker(text: &str) -> String {
     text.replace(AUTO_REFINE_OK_MARKER, "").trim().to_string()
+}
+
+/// Incremental streaming filter that strips `[AUTO_REFINE_OK]` (even when split across arbitrary
+/// SSE text delta boundaries) so the internal self-review sentinel never leaks into the UI stream.
+struct AutoRefineMarkerFilter {
+    pending: String,
+    trim_leading_ws: bool,
+}
+
+impl AutoRefineMarkerFilter {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            trim_leading_ws: false,
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> String {
+        let mut out = String::new();
+        self.pending.push_str(delta);
+        loop {
+            if let Some(pos) = self.pending.find(AUTO_REFINE_OK_MARKER) {
+                out.push_str(&self.pending[..pos]);
+                let after = pos + AUTO_REFINE_OK_MARKER.len();
+                self.pending.drain(..after);
+                self.trim_leading_ws = true;
+                continue;
+            }
+            if self.trim_leading_ws {
+                let trimmed_len = self.pending.len() - self.pending.trim_start().len();
+                if trimmed_len > 0 {
+                    self.pending.drain(..trimmed_len);
+                }
+                if !self.pending.is_empty() {
+                    self.trim_leading_ws = false;
+                }
+            }
+            let mut hold = 0usize;
+            let max_check = self
+                .pending
+                .len()
+                .min(AUTO_REFINE_OK_MARKER.len().saturating_sub(1));
+            for k in (1..=max_check).rev() {
+                let start = self.pending.len() - k;
+                if self.pending.is_char_boundary(start)
+                    && AUTO_REFINE_OK_MARKER.starts_with(&self.pending[start..])
+                {
+                    hold = k;
+                    break;
+                }
+            }
+            let emit_len = self.pending.len() - hold;
+            if emit_len > 0 {
+                out.push_str(&self.pending[..emit_len]);
+                self.pending.drain(..emit_len);
+            }
+            break;
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.trim_leading_ws {
+            let rest = self.pending.trim_start().to_string();
+            self.pending.clear();
+            self.trim_leading_ws = false;
+            rest
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
 }
 
 fn summarize_tool_outcomes(results: &[ToolExecutionResult]) -> String {
@@ -210,12 +283,88 @@ fn goal_round_internal_meta() -> BTreeMap<String, serde_json::Value> {
     meta
 }
 
-fn compute_round_activity_digest(results: &[ToolExecutionResult]) -> String {
-    if results.is_empty() {
+fn compute_workspace_activity_fingerprint(root: &Path) -> String {
+    const MAX_FILES: usize = 5000;
+    const MAX_DEPTH: usize = 12;
+
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || entries.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            if entries.len() >= MAX_FILES {
+                break;
+            }
+            let fname = item.file_name();
+            let name_s = fname.to_string_lossy();
+            if matches!(
+                name_s.as_ref(),
+                ".arah-agent" | ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+            ) {
+                continue;
+            }
+            let path = item.path();
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push((path, depth + 1));
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let (len, mtime_ns) = item
+                    .metadata()
+                    .ok()
+                    .map(|m| {
+                        let ns = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map_or(0, |d| d.as_nanos());
+                        (m.len(), ns)
+                    })
+                    .unwrap_or((0, 0));
+                entries.push((rel, len, mtime_ns));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (rel, len, mtime_ns) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime_ns.to_le_bytes());
+        hasher.update(b"\x1e");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn compute_round_activity_digest(
+    results: &[ToolExecutionResult],
+    noop_call_ids: &BTreeSet<String>,
+) -> String {
+    let meaningful: Vec<&ToolExecutionResult> = results
+        .iter()
+        .filter(|tr| !noop_call_ids.contains(&tr.call_id))
+        .collect();
+    if meaningful.is_empty() {
         return String::new();
     }
     let mut hasher = Sha256::new();
-    for tr in results {
+    for tr in meaningful {
         hasher.update(tr.name.as_bytes());
         hasher.update(b"\x1f");
         hasher.update(if tr.ok { b"1" } else { b"0" });
@@ -231,6 +380,20 @@ fn compute_round_activity_digest(results: &[ToolExecutionResult]) -> String {
         hasher.update(tr.to_compact_model_text().as_bytes());
         hasher.update(b"\x1e");
     }
+    hex::encode(hasher.finalize())
+}
+
+fn compute_byos_round_activity_digest(workspace_fp: &str, final_response: &str) -> String {
+    let norm_resp = final_response
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(b"byos_ws_v1\x1f");
+    hasher.update(workspace_fp.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(norm_resp.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -748,6 +911,8 @@ pub struct AgentLoop {
     auto_refine_blocked_patterns: Vec<String>,
     auto_refine_state: Arc<RwLock<AutoRefineTriggerState>>,
     goal_store: Option<Arc<RwLock<GoalStore>>>,
+    swarm: Option<Arc<crate::swarm::SwarmCoordinator>>,
+    initial_prompt_anchor: Option<AnchoredTokenHint>,
 }
 
 impl AgentLoop {
@@ -787,6 +952,8 @@ impl AgentLoop {
             auto_refine_blocked_patterns,
             auto_refine_state: Arc::new(RwLock::new(AutoRefineTriggerState::default())),
             goal_store: None,
+            swarm: None,
+            initial_prompt_anchor: None,
         }
     }
 
@@ -796,31 +963,79 @@ impl AgentLoop {
         self
     }
 
+    /// Attaches a `SwarmCoordinator` so active `<active_swarm>` state always survives compaction.
+    pub fn with_swarm(mut self, swarm: Arc<crate::swarm::SwarmCoordinator>) -> Self {
+        self.swarm = Some(swarm);
+        self
+    }
+
+    /// Seeds the initial usage-anchored prompt token hint carried across turns.
+    pub fn with_initial_prompt_anchor(mut self, anchor: Option<AnchoredTokenHint>) -> Self {
+        self.initial_prompt_anchor = anchor;
+        self
+    }
+
+    fn auto_pause_active_goal(&self) {
+        if let Some(ref gs) = self.goal_store
+            && let Ok(mut g) = gs.write()
+        {
+            let _ = g.pause();
+        }
+    }
+
     fn current_goal_status(&self) -> Option<String> {
         self.goal_store.as_ref().and_then(|gs| {
-            gs.read()
-                .ok()
-                .and_then(|g| g.current().map(|r| r.status.as_str().to_string()))
+            if let Ok(mut g) = gs.write() {
+                g.reload_from_disk();
+                g.current().map(|r| r.status.as_str().to_string())
+            } else {
+                None
+            }
         })
     }
 
     fn active_goal_objective(&self) -> Option<String> {
         self.goal_store.as_ref().and_then(|gs| {
-            gs.read()
-                .ok()
-                .and_then(|g| g.active_objective().map(ToString::to_string))
+            if let Ok(mut g) = gs.write() {
+                g.reload_from_disk();
+                g.active_objective().map(ToString::to_string)
+            } else {
+                None
+            }
         })
     }
 
     fn persist_compaction_result(
         &self,
-        ctx_res: &ContextBuildResult,
-        live_drops: &std::collections::BTreeSet<String>,
+        ctx_res: &mut ContextBuildResult,
+        live_drops: &BTreeSet<String>,
         before_tokens: usize,
+        is_overflow: bool,
     ) -> Result<Option<Vec<ChatMessage>>> {
         let Some(ref summary) = ctx_res.compacted_summary else {
             return Ok(None);
         };
+        // Skip persisting proactive compaction if it achieved zero net token reduction
+        // (avoids JSONL thrashing and pointless KV-cache invalidation).
+        if !is_overflow && ctx_res.estimated_tokens >= before_tokens {
+            return Ok(None);
+        }
+        let mut summary_text = summary.clone();
+        if let Some(anchor) = self
+            .swarm
+            .as_ref()
+            .and_then(|s| s.render_active_swarm_anchor())
+            && !summary_text.contains("<active_swarm")
+        {
+            summary_text.push_str("\n\n");
+            summary_text.push_str(&anchor);
+            ctx_res.compacted_summary = Some(summary_text.clone());
+            if let Some(msg) = ctx_res.messages.iter_mut().find(|m| {
+                m.role == "user" && m.content.starts_with("[NON-DESTRUCTIVE COMPACTION SUMMARY")
+            }) {
+                msg.content = summary_text.clone();
+            }
+        }
         let uids: Vec<String> = live_drops.iter().cloned().collect();
         let new_base = {
             let mut s = self
@@ -828,14 +1043,14 @@ impl AgentLoop {
                 .write()
                 .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
             s.append_compaction_checkpoint_preserving_tail(
-                summary,
+                &summary_text,
                 &uids,
                 &ctx_res.compacted_tail,
             )?;
             s.derive_model_messages(None)?
         };
         if let Some(ui) = &self.stream_sink {
-            let preview = truncate_inline_preview(summary, 160);
+            let preview = truncate_inline_preview(&summary_text, 160);
             ui(StreamEvent::Compaction {
                 before_tokens: before_tokens.max(ctx_res.estimated_tokens),
                 after_tokens: ctx_res.estimated_tokens,
@@ -993,9 +1208,13 @@ impl AgentLoop {
         active_goal: Option<&str>,
     ) -> Result<LoopTurnOutcome> {
         let session_arc = Arc::clone(&self.session);
-        CURRENT_SESSION
+        let res = CURRENT_SESSION
             .scope(session_arc, self.run_turn_inner(user_prompt, active_goal))
-            .await
+            .await;
+        if res.is_err() && self.is_externally_aborted() {
+            self.auto_pause_active_goal();
+        }
+        res
     }
 
     async fn run_turn_inner(
@@ -1008,6 +1227,34 @@ impl AgentLoop {
         } else {
             user_prompt.to_string()
         };
+
+        let (initial_goal_snapshot, goal_workspace) = if let Some(ref gs) = self.goal_store {
+            if let Ok(mut g) = gs.write() {
+                g.reload_from_disk();
+                let snap = g.current().map(|r| (r.id.clone(), r.status, r.updated_ms));
+                let ws = g
+                    .path()
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.workspace.clone());
+                (snap, ws)
+            } else {
+                (None, self.workspace.clone())
+            }
+        } else {
+            (None, self.workspace.clone())
+        };
+        let goal_was_active_at_start = initial_goal_snapshot
+            .as_ref()
+            .is_some_and(|(_, st, _)| *st == GoalStatus::Active);
+        let mut goal_changed_this_turn = false;
+        let mut prev_ws_fp = if self.goal_store.is_some() {
+            Some(compute_workspace_activity_fingerprint(&goal_workspace))
+        } else {
+            None
+        };
+        let mut round_noop_call_ids: BTreeSet<String> = BTreeSet::new();
 
         if let Some(goal) = active_goal {
             self.context_mgr
@@ -1082,7 +1329,9 @@ impl AgentLoop {
         let mut edited_history_override: Option<Vec<ChatMessage>> = None;
         let mut base_cursor: usize = 0;
         let mut last_context_tokens: usize = 0;
-        let mut anchored_prompt_tokens: Option<(usize, usize)> = None;
+        let mut anchored_prompt_tokens: Option<(usize, usize)> = self
+            .initial_prompt_anchor
+            .map(|a| (a.prompt_tokens, a.history_len));
         let pricing_opt =
             lookup_model_pricing(&self.config.provider.name, &self.config.provider.model);
 
@@ -1092,6 +1341,7 @@ impl AgentLoop {
                 && self.config.loop_cfg.max_cost_usd > 0.0
                 && total_usage.estimated_cost_usd >= self.config.loop_cfg.max_cost_usd
             {
+                self.auto_pause_active_goal();
                 let note = format!(
                     "[harness] stopped: reached max_cost_usd cap (${:.2} / ${:.2})",
                     total_usage.estimated_cost_usd, self.config.loop_cfg.max_cost_usd
@@ -1128,6 +1378,12 @@ impl AgentLoop {
                 } else {
                     format!("{cleaned}\n\n{note}")
                 };
+                let final_prompt_anchor =
+                    anchored_prompt_tokens.map(|(prompt_tokens, history_len)| AnchoredTokenHint {
+                        prompt_tokens,
+                        history_len,
+                    });
+                self.initial_prompt_anchor = final_prompt_anchor;
                 return Ok(LoopTurnOutcome {
                     final_response: out_response,
                     turns_executed: turn.saturating_sub(1),
@@ -1143,9 +1399,11 @@ impl AgentLoop {
                     auto_refine_events,
                     goal_rounds_executed,
                     goal_status: self.current_goal_status(),
+                    final_prompt_anchor,
                 });
             }
             if self.is_externally_aborted() {
+                self.auto_pause_active_goal();
                 if let Ok(mut s) = self.session.write() {
                     let _ = s.repair_dangling_tool_calls();
                 }
@@ -1192,7 +1450,7 @@ impl AgentLoop {
                     .map_err(|_| ArahError::Runtime("session lock poisoned".into()))?;
                 s.derive_model_messages(None)?
             };
-            let base_history_len = base_history.len();
+            let mut base_history_len = base_history.len();
             let live_drops = self
                 .tape
                 .read()
@@ -1326,37 +1584,59 @@ impl AgentLoop {
                     prompt_tokens,
                     history_len,
                 });
-            let est_before = history
-                .iter()
-                .map(ContextManager::estimate_message_tokens)
-                .sum::<usize>()
-                .saturating_add(tool_schema_tokens);
-            let before_tokens = last_context_tokens
-                .max(est_before)
-                .max(anchor.map_or(0, |a| a.prompt_tokens));
+            let prefix_est: usize =
+                ContextManager::estimate_tokens(self.context_mgr.stable_prefix())
+                    + 4
+                    + if self.context_mgr.immutable_directives().is_empty() {
+                        0
+                    } else {
+                        self.context_mgr
+                            .immutable_directives()
+                            .iter()
+                            .map(|d| ContextManager::estimate_tokens(d) + 2)
+                            .sum::<usize>()
+                            + 16
+                    }
+                    + digest
+                        .as_deref()
+                        .map_or(0, |d| ContextManager::estimate_tokens(d) + 4)
+                    + tail_notes
+                        .iter()
+                        .map(|t| ContextManager::estimate_tokens(t) + 4)
+                        .sum::<usize>();
+            let est_before = ContextManager::estimate_history_tokens(&history)
+                .saturating_add(tool_schema_tokens)
+                .saturating_add(prefix_est);
+            let before_tokens = last_context_tokens.max(est_before).max(
+                anchor
+                    .filter(|a| a.history_len <= history.len())
+                    .map_or(0, |a| a.prompt_tokens),
+            );
 
             let mut ctx_res = self.context_mgr.build_context_with_anchor(
                 &history,
                 digest.as_deref(),
                 &live_drops,
+                tool_schema_tokens,
                 false,
                 &tail_notes,
                 anchor,
             );
             last_context_tokens = ctx_res.estimated_tokens;
-            if ctx_res.compacted {
+            if ctx_res.compacted
+                && let Some(new_base) =
+                    self.persist_compaction_result(&mut ctx_res, &live_drops, before_tokens, false)?
+            {
                 any_compacted = true;
-                if let Some(new_base) =
-                    self.persist_compaction_result(&ctx_res, &live_drops, before_tokens)?
-                {
-                    base_cursor = new_base.len();
-                    history = new_base;
-                    edited_history_override = None;
-                    anchored_prompt_tokens = None;
-                    last_context_tokens = ctx_res.estimated_tokens;
-                    if let Some(ref mut wc) = working_ctx {
-                        let _ = wc.save_snapshot(&history, false);
-                    }
+                base_cursor = new_base.len();
+                base_history_len = new_base.len();
+                history = new_base;
+                edited_history_override = None;
+                anchored_prompt_tokens = None;
+                last_context_tokens = ctx_res.estimated_tokens;
+                if let Some(ref mut wc) = working_ctx {
+                    wc.clear_edited_pending();
+                    let _ = wc.save_snapshot(&history, false);
                 }
                 // Mode 2A: Synthesize rich, non-redundant compaction memory via
                 // `ContinualHarness::distill_verified_lesson` + cooldown outside `StablePrefix`.
@@ -1450,6 +1730,11 @@ impl AgentLoop {
                 });
                 let stream_buf = Arc::new(Mutex::new(String::new()));
                 let stream_hits: Arc<Mutex<Vec<TtsrMatch>>> = Arc::new(Mutex::new(Vec::new()));
+                let marker_filter = if auto_review_requested {
+                    Some(Arc::new(Mutex::new(AutoRefineMarkerFilter::new())))
+                } else {
+                    None
+                };
 
                 let sink: Option<StreamSink> = if self.config.loop_cfg.enable_ttsr
                     || self.stream_sink.is_some()
@@ -1460,9 +1745,19 @@ impl AgentLoop {
                     let hits_c = Arc::clone(&stream_hits);
                     let ui_sink = self.stream_sink.clone();
                     let tx_c = abort_tx.clone();
+                    let filter_c = marker_filter.clone();
                     Some(Arc::new(move |ev: StreamEvent| {
                         if let Some(ui) = &ui_sink {
-                            ui(ev.clone());
+                            if let (Some(mf), StreamEvent::TextDelta(t)) = (&filter_c, &ev) {
+                                if let Ok(mut f) = mf.lock() {
+                                    let cleaned = f.push(t);
+                                    if !cleaned.is_empty() {
+                                        ui(StreamEvent::TextDelta(cleaned));
+                                    }
+                                }
+                            } else {
+                                ui(ev.clone());
+                            }
                         }
                         if !enable_ttsr {
                             return;
@@ -1513,6 +1808,14 @@ impl AgentLoop {
                 }
                 match stream_res {
                     Ok(r) => {
+                        if let (Some(mf), Some(ui)) = (&marker_filter, &self.stream_sink)
+                            && let Ok(mut f) = mf.lock()
+                        {
+                            let tail = f.finish();
+                            if !tail.is_empty() {
+                                ui(StreamEvent::TextDelta(tail));
+                            }
+                        }
                         if let Some(ref mut wc) = working_ctx {
                             let _ = wc.mark_api_accepted(&history);
                         }
@@ -1521,6 +1824,7 @@ impl AgentLoop {
                     }
                     Err(err) => {
                         if self.is_externally_aborted() {
+                            self.auto_pause_active_goal();
                             if let Ok(mut s) = self.session.write() {
                                 let _ = s.repair_dangling_tool_calls();
                             }
@@ -1562,6 +1866,7 @@ impl AgentLoop {
                                 &history,
                                 digest.as_deref(),
                                 &live_drops,
+                                tool_schema_tokens,
                                 false,
                                 &rb_notes,
                                 None,
@@ -1577,23 +1882,27 @@ impl AgentLoop {
                                 &history,
                                 digest.as_deref(),
                                 &live_drops,
+                                tool_schema_tokens,
                                 true,
                                 &tail_notes,
                                 anchor,
                             );
                             if ctx_res.compacted
                                 && let Some(new_base) = self.persist_compaction_result(
-                                    &ctx_res,
+                                    &mut ctx_res,
                                     &live_drops,
                                     ov_before,
+                                    true,
                                 )?
                             {
                                 base_cursor = new_base.len();
+                                base_history_len = new_base.len();
                                 history = new_base;
                                 edited_history_override = None;
                                 anchored_prompt_tokens = None;
                                 last_context_tokens = ctx_res.estimated_tokens;
                                 if let Some(ref mut wc) = working_ctx {
+                                    wc.clear_edited_pending();
                                     let _ = wc.save_snapshot(&history, false);
                                 }
                             }
@@ -1669,9 +1978,12 @@ impl AgentLoop {
             // Legacy anti-defeatism check when only a string `active_goal` (no active durable
             // `GoalStore`) is present and model stalls with no tool calls.
             let has_active_goal_store = self.goal_store.as_ref().is_some_and(|gs| {
-                gs.read()
+                gs.write()
                     .ok()
-                    .and_then(|g| g.current().map(|r| r.status == GoalStatus::Active))
+                    .and_then(|mut g| {
+                        g.reload_from_disk();
+                        g.current().map(|r| r.status == GoalStatus::Active)
+                    })
                     .unwrap_or(false)
             });
             if !has_active_goal_store
@@ -1779,6 +2091,32 @@ impl AgentLoop {
             }
 
             if !limited_calls.is_empty() {
+                for c in &limited_calls {
+                    let goal_action = if c.name == "goal" {
+                        c.arguments
+                            .get("action")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    } else if c.name == "tool_invoke"
+                        && c.arguments.get("name").and_then(serde_json::Value::as_str)
+                            == Some("goal")
+                    {
+                        c.arguments
+                            .get("arguments")
+                            .and_then(|a| a.get("action"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    if let Some(act) = goal_action {
+                        if act == "get" {
+                            round_noop_call_ids.insert(c.call_id.clone());
+                        } else {
+                            goal_changed_this_turn = true;
+                        }
+                    }
+                }
                 if let Some(ui) = &self.stream_sink {
                     for c in &limited_calls {
                         let args_preview = format_tool_args_preview(&c.name, &c.arguments);
@@ -1803,6 +2141,7 @@ impl AgentLoop {
                                 }
                             }
                         } => {
+                            self.auto_pause_active_goal();
                             // Repair unclosed tool_calls immediately so the next turn never gets HTTP 400!
                             if let Ok(mut s) = self.session.write() {
                                 let _ = s.repair_dangling_tool_calls();
@@ -1985,16 +2324,36 @@ impl AgentLoop {
                                     missing_uids.join(", ")
                                 ));
                             }
+                            if let Some(anchor) = self
+                                .swarm
+                                .as_ref()
+                                .and_then(|sw| sw.render_active_swarm_anchor())
+                                && !merged_summary.contains("<active_swarm")
+                            {
+                                merged_summary.push_str("\n\n");
+                                merged_summary.push_str(&anchor);
+                            }
                             s.append_compaction_checkpoint(&merged_summary, &uids)?;
                             any_compacted = true;
                             edited_history_override = None;
                             anchored_prompt_tokens = None;
                             base_cursor = 0;
+                            if let Some(ref mut wc) = working_ctx {
+                                wc.clear_edited_pending();
+                            }
                         }
                     }
                 }
                 all_tool_results.extend(batch_results);
                 if conclude {
+                    let final_prompt_anchor =
+                        anchored_prompt_tokens.map(|(prompt_tokens, history_len)| {
+                            AnchoredTokenHint {
+                                prompt_tokens,
+                                history_len,
+                            }
+                        });
+                    self.initial_prompt_anchor = final_prompt_anchor;
                     return Ok(LoopTurnOutcome {
                         final_response: strip_auto_refine_ok_marker(&final_response),
                         turns_executed: turn,
@@ -2010,6 +2369,7 @@ impl AgentLoop {
                         auto_refine_events,
                         goal_rounds_executed,
                         goal_status: self.current_goal_status(),
+                        final_prompt_anchor,
                     });
                 }
                 continue;
@@ -2041,25 +2401,56 @@ impl AgentLoop {
                 && within_cost_budget
                 && turn < max_turns
             {
-                let active_meta = gs.read().ok().and_then(|g| {
-                    g.current()
-                        .filter(|r| r.status == GoalStatus::Active)
-                        .map(|r| (r.max_rounds, g.render_goal_brief()))
-                });
-                if let Some((goal_max_rounds, goal_brief)) = active_meta {
-                    let activity_digest =
-                        compute_round_activity_digest(&all_tool_results[round_tool_start_idx..]);
+                let goal_still_active = {
+                    let mut g = gs
+                        .write()
+                        .map_err(|_| ArahError::Runtime("goal store lock poisoned".into()))?;
+                    g.reload_from_disk();
+                    let cur_snap = g.current().map(|r| (r.id.clone(), r.status, r.updated_ms));
+                    if cur_snap != initial_goal_snapshot {
+                        goal_changed_this_turn = true;
+                    }
+                    g.current().is_some_and(|r| r.status == GoalStatus::Active)
+                };
+                if goal_still_active {
+                    let round_slice = &all_tool_results[round_tool_start_idx..];
+                    let mut activity_digest =
+                        compute_round_activity_digest(round_slice, &round_noop_call_ids);
                     round_tool_start_idx = all_tool_results.len();
-                    let (rounds_used, stall_count) = {
+                    round_noop_call_ids.clear();
+                    if activity_digest.is_empty() {
+                        let curr_ws_fp = compute_workspace_activity_fingerprint(&goal_workspace);
+                        let ws_changed = prev_ws_fp
+                            .as_deref()
+                            .is_some_and(|prev| prev != curr_ws_fp.as_str());
+                        if ws_changed
+                            || crate::byos::is_byos_provider_name(&self.config.provider.name)
+                        {
+                            prev_ws_fp = Some(curr_ws_fp.clone());
+                            activity_digest =
+                                compute_byos_round_activity_digest(&curr_ws_fp, &final_response);
+                        }
+                    } else {
+                        prev_ws_fp = Some(compute_workspace_activity_fingerprint(&goal_workspace));
+                    }
+
+                    let (rounds_used, stall_count, goal_max_rounds, goal_brief) = {
                         let mut g = gs
                             .write()
                             .map_err(|_| ArahError::Runtime("goal store lock poisoned".into()))?;
-                        g.record_round_activity(&activity_digest)?
+                        let (r_used, s_cnt) = g.record_round_activity(&activity_digest)?;
+                        let max_r = g
+                            .current()
+                            .map(|r| r.max_rounds)
+                            .unwrap_or(self.config.loop_cfg.goal_max_rounds);
+                        let brief = g.render_goal_brief();
+                        (r_used, s_cnt, max_r, brief)
                     };
                     goal_rounds_executed += 1;
                     let stall_limit = self.config.loop_cfg.goal_stall_limit.clamp(1, 10);
 
                     if rounds_used >= goal_max_rounds {
+                        self.auto_pause_active_goal();
                         if let Some(ui) = &self.stream_sink {
                             ui(StreamEvent::GoalProgress {
                                 round: rounds_used,
@@ -2071,6 +2462,7 @@ impl AgentLoop {
                             });
                         }
                     } else if stall_count >= stall_limit {
+                        self.auto_pause_active_goal();
                         if let Some(ui) = &self.stream_sink {
                             ui(StreamEvent::GoalProgress {
                                 round: rounds_used,
@@ -2092,19 +2484,21 @@ impl AgentLoop {
                                 s.derive_model_messages(None)?
                             };
                             let before_goal_comp = last_context_tokens;
-                            let comp_res = self.context_mgr.build_context_with_anchor(
+                            let mut comp_res = self.context_mgr.build_context_with_anchor(
                                 &cur_base,
                                 None,
                                 &live_drops,
+                                tool_schema_tokens,
                                 true,
                                 &[],
                                 None,
                             );
                             if comp_res.compacted
                                 && let Some(new_base) = self.persist_compaction_result(
-                                    &comp_res,
+                                    &mut comp_res,
                                     &live_drops,
                                     before_goal_comp,
+                                    false,
                                 )?
                             {
                                 any_compacted = true;
@@ -2113,6 +2507,7 @@ impl AgentLoop {
                                 anchored_prompt_tokens = None;
                                 last_context_tokens = comp_res.estimated_tokens;
                                 if let Some(ref mut wc) = working_ctx {
+                                    wc.clear_edited_pending();
                                     let _ = wc.save_snapshot(&new_base, false);
                                 }
                             }
@@ -2132,7 +2527,7 @@ impl AgentLoop {
                         let brief_section =
                             goal_brief.map(|b| format!("\n\n{b}")).unwrap_or_default();
                         let continuation_msg = format!(
-                            "<goal_round round=\"{rounds_used}\" max_rounds=\"{goal_max_rounds}\">\nGoal round {rounds_used}/{goal_max_rounds} is active. Do NOT pause, ask permission, shrink scope, or stop due to context length (compaction is automatic). Verify actual workspace state, execute the next concrete step toward the full objective, and call `goal(action=\"complete\", summary=...)` ONLY after direct evidence confirms every requirement is satisfied (or `goal(action=\"block\", reason=...)` if genuinely blocked).{brief_section}\n</goal_round>"
+                            "<goal_round round=\"{rounds_used}\">\nGoal round {rounds_used} is active. Do NOT pause, ask permission, shrink scope, or stop due to context length (compaction is automatic). Verify actual workspace state, execute the next concrete step toward the full objective, and call `goal(action=\"complete\", summary=...)` ONLY after direct evidence confirms every requirement is satisfied (or `goal(action=\"block\", reason=...)` if genuinely blocked).{brief_section}\n</goal_round>"
                         );
                         let mut s = self
                             .session
@@ -2621,31 +3016,66 @@ impl AgentLoop {
                 continue;
             }
 
-            if let Some(ref gs) = self.goal_store
-                && let Some(ui) = &self.stream_sink
-                && let Ok(g) = gs.read()
-                && let Some(rec) = g.current()
-                && matches!(rec.status, GoalStatus::Completed | GoalStatus::Blocked)
-            {
-                let summary = match rec.status {
-                    GoalStatus::Completed => rec
-                        .completion_summary
-                        .clone()
-                        .unwrap_or_else(|| "Goal completed.".to_string()),
-                    GoalStatus::Blocked => rec
-                        .blocker_reason
-                        .clone()
-                        .unwrap_or_else(|| "Goal blocked.".to_string()),
-                    _ => String::new(),
+            if let Some(ref gs) = self.goal_store {
+                let terminal_event: Option<(usize, usize, String, String)> = {
+                    if let Ok(mut g) = gs.write() {
+                        g.reload_from_disk();
+                        let cur_snap = g.current().map(|r| (r.id.clone(), r.status, r.updated_ms));
+                        if cur_snap != initial_goal_snapshot {
+                            goal_changed_this_turn = true;
+                        }
+                        if goal_was_active_at_start || goal_changed_this_turn {
+                            g.current()
+                                .filter(|rec| {
+                                    matches!(
+                                        rec.status,
+                                        GoalStatus::Completed | GoalStatus::Blocked
+                                    )
+                                })
+                                .map(|rec| {
+                                    let summary = match rec.status {
+                                        GoalStatus::Completed => rec
+                                            .completion_summary
+                                            .clone()
+                                            .unwrap_or_else(|| "Goal completed.".to_string()),
+                                        GoalStatus::Blocked => rec
+                                            .blocker_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "Goal blocked.".to_string()),
+                                        _ => String::new(),
+                                    };
+                                    (
+                                        rec.rounds_used,
+                                        rec.max_rounds,
+                                        rec.status.as_str().to_string(),
+                                        summary,
+                                    )
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 };
-                ui(StreamEvent::GoalProgress {
-                    round: rec.rounds_used,
-                    max_rounds: rec.max_rounds,
-                    status: rec.status.as_str().to_string(),
-                    summary,
-                });
+                if let (Some(ui), Some((round, max_rounds, status, summary))) =
+                    (&self.stream_sink, terminal_event)
+                {
+                    ui(StreamEvent::GoalProgress {
+                        round,
+                        max_rounds,
+                        status,
+                        summary,
+                    });
+                }
             }
 
+            let final_prompt_anchor =
+                anchored_prompt_tokens.map(|(prompt_tokens, history_len)| AnchoredTokenHint {
+                    prompt_tokens,
+                    history_len,
+                });
+            self.initial_prompt_anchor = final_prompt_anchor;
             return Ok(LoopTurnOutcome {
                 final_response: strip_auto_refine_ok_marker(&final_response),
                 turns_executed: turn,
@@ -2661,9 +3091,11 @@ impl AgentLoop {
                 auto_refine_events,
                 goal_rounds_executed,
                 goal_status: self.current_goal_status(),
+                final_prompt_anchor,
             });
         }
 
+        self.auto_pause_active_goal();
         let note = format!("[harness] stopped: reached max_turns limit ({max_turns})");
         if has_unresolved_auto_refine(auto_refine_passes, &auto_refine_events) {
             let has_verifier_cmds = self
@@ -2697,6 +3129,12 @@ impl AgentLoop {
         } else {
             format!("{cleaned}\n\n{note}")
         };
+        let final_prompt_anchor =
+            anchored_prompt_tokens.map(|(prompt_tokens, history_len)| AnchoredTokenHint {
+                prompt_tokens,
+                history_len,
+            });
+        self.initial_prompt_anchor = final_prompt_anchor;
         Ok(LoopTurnOutcome {
             final_response: out_response,
             turns_executed: max_turns,
@@ -2712,6 +3150,7 @@ impl AgentLoop {
             auto_refine_events,
             goal_rounds_executed,
             goal_status: self.current_goal_status(),
+            final_prompt_anchor,
         })
     }
 }

@@ -676,7 +676,10 @@ fn highlight_user_prompt_line(theme: &ResolvedTheme, line: &str) -> String {
 /// recursive inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[link](url)` OSC 8),
 /// task checkboxes, bullet & numbered lists, blockquotes, and rules.
 pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String {
-    let w = width.clamp(24, 120);
+    if width == 0 {
+        return String::new();
+    }
+    let w = width.clamp(1, 120);
     let raw_lines: Vec<&str> = md.lines().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -692,26 +695,28 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
             if !in_code {
                 in_code = true;
                 code_lang = sanitize_display_text(fence.trim()).to_ascii_lowercase();
-                let label = if code_lang.is_empty() {
+                let raw_label = if code_lang.is_empty() {
                     " code ".to_string()
                 } else {
                     format!(" {code_lang} ")
                 };
+                let label = truncate_to_width(&raw_label, w.saturating_sub(4));
                 let bar = "─".repeat(w.saturating_sub(display_width(&label) + 4).min(72));
-                out.push_str(&format!(
-                    "  {}{}{}\n",
+                let hdr = format!(
+                    "  {}{}{}",
                     theme.paint(&theme.border_sgr, "╭─"),
                     theme.paint(&theme.muted_sgr, &label),
                     theme.paint(&theme.border_sgr, &bar)
-                ));
+                );
+                out.push_str(&truncate_ansi_to_width(&hdr, w));
+                out.push('\n');
             } else {
                 in_code = false;
                 code_lang.clear();
                 let bar = "─".repeat(w.saturating_sub(4).min(76));
-                out.push_str(&format!(
-                    "  {}\n",
-                    theme.paint(&theme.border_sgr, &format!("╰{bar}"))
-                ));
+                let ftr = format!("  {}", theme.paint(&theme.border_sgr, &format!("╰{bar}")));
+                out.push_str(&truncate_ansi_to_width(&ftr, w));
+                out.push('\n');
             }
             i += 1;
             continue;
@@ -719,17 +724,19 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
 
         if in_code {
             let safe = sanitize_display_text(raw_line);
-            let inner_code_w = w.saturating_sub(6).clamp(16, 86);
+            let inner_code_w = w.saturating_sub(6).clamp(1, 86);
             if display_width(&safe) <= inner_code_w {
                 let colored = highlight_code_line(theme, &code_lang, &safe);
                 let pad = inner_code_w.saturating_sub(display_width(&safe));
-                out.push_str(&format!(
-                    "  {} {}{colored}{}{}\n",
+                let row = format!(
+                    "  {} {}{colored}{}{}",
                     theme.paint(&theme.border_sgr, "│"),
                     theme.code_bg_sgr,
                     " ".repeat(pad),
                     theme.reset_sgr
-                ));
+                );
+                out.push_str(&truncate_ansi_to_width(&row, w));
+                out.push('\n');
             } else {
                 // Strictly wrap long code lines inside the `│` gutter so borders never tear!
                 let mut cur = String::new();
@@ -739,13 +746,15 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
                     if cur_w + cw > inner_code_w && !cur.is_empty() {
                         let colored = highlight_code_line(theme, &code_lang, &cur);
                         let pad = inner_code_w.saturating_sub(cur_w);
-                        out.push_str(&format!(
-                            "  {} {}{colored}{}{}\n",
+                        let row = format!(
+                            "  {} {}{colored}{}{}",
                             theme.paint(&theme.border_sgr, "│"),
                             theme.code_bg_sgr,
                             " ".repeat(pad),
                             theme.reset_sgr
-                        ));
+                        );
+                        out.push_str(&truncate_ansi_to_width(&row, w));
+                        out.push('\n');
                         cur.clear();
                         cur_w = 0;
                     }
@@ -755,13 +764,15 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
                 if !cur.is_empty() {
                     let colored = highlight_code_line(theme, &code_lang, &cur);
                     let pad = inner_code_w.saturating_sub(cur_w);
-                    out.push_str(&format!(
-                        "  {} {}{colored}{}{}\n",
+                    let row = format!(
+                        "  {} {}{colored}{}{}",
                         theme.paint(&theme.border_sgr, "│"),
                         theme.code_bg_sgr,
                         " ".repeat(pad),
                         theme.reset_sgr
-                    ));
+                    );
+                    out.push_str(&truncate_ansi_to_width(&row, w));
+                    out.push('\n');
                 }
             }
             i += 1;
@@ -794,9 +805,11 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
             continue;
         }
 
-        // Headings (`#` .. `####`) with inline spans preserved
+        // Headings (`#` .. `######`) with inline spans preserved
         if let Some(h) = trimmed
-            .strip_prefix("#### ")
+            .strip_prefix("###### ")
+            .or_else(|| trimmed.strip_prefix("##### "))
+            .or_else(|| trimmed.strip_prefix("#### "))
             .or_else(|| trimmed.strip_prefix("### "))
         {
             let heading_sgr = format!("{}{}", theme.accent_sgr, theme.bold_sgr);
@@ -827,6 +840,8 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
         if let Some(h) = trimmed.strip_prefix("# ") {
             let clean = sanitize_display_text(h);
             let heading_sgr = format!("{}{}", theme.fg_sgr, theme.bold_sgr);
+            let rule_max = w.min(72);
+            let rule_min = 8.min(rule_max);
             out.push_str(&format!(
                 "\n{}\n{}\n",
                 style_wrapping_resets(
@@ -836,7 +851,7 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
                 ),
                 theme.paint(
                     &theme.border_sgr,
-                    &"─".repeat(display_width(&clean).clamp(8, w.min(72)))
+                    &"─".repeat(display_width(&clean).clamp(rule_min, rule_max))
                 )
             ));
             i += 1;
@@ -923,10 +938,9 @@ pub fn render_markdown(theme: &ResolvedTheme, md: &str, width: usize) -> String 
 
     if in_code {
         let bar = "─".repeat(w.saturating_sub(4).min(76));
-        out.push_str(&format!(
-            "  {}\n",
-            theme.paint(&theme.border_sgr, &format!("╰{bar}"))
-        ));
+        let ftr = format!("  {}", theme.paint(&theme.border_sgr, &format!("╰{bar}")));
+        out.push_str(&truncate_ansi_to_width(&ftr, w));
+        out.push('\n');
     }
     out
 }
@@ -1450,9 +1464,11 @@ fn render_inline_recursive(theme: &ResolvedTheme, text: &str, depth: usize) -> S
         {
             let inner: String = chars[i + 2..i + 2 + end_rel].iter().collect();
             let rendered_inner = render_inline_recursive(theme, &inner, depth + 1);
-            out.push_str(&format!(
-                "{}{}{rendered_inner}{}",
-                theme.bold_sgr, theme.fg_sgr, theme.reset_sgr
+            let bold_sgr = format!("{}{}", theme.bold_sgr, theme.fg_sgr);
+            out.push_str(&style_wrapping_resets(
+                &bold_sgr,
+                &rendered_inner,
+                &theme.reset_sgr,
             ));
             i += end_rel + 4;
             continue;
@@ -1493,9 +1509,10 @@ fn render_inline_recursive(theme: &ResolvedTheme, text: &str, depth: usize) -> S
                 if next_ok {
                     let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
                     let rendered_inner = render_inline_recursive(theme, &inner, depth + 1);
-                    out.push_str(&format!(
-                        "{}{rendered_inner}{}",
-                        theme.italic_sgr, theme.reset_sgr
+                    out.push_str(&style_wrapping_resets(
+                        &theme.italic_sgr,
+                        &rendered_inner,
+                        &theme.reset_sgr,
                     ));
                     i = after;
                     continue;
@@ -2117,4 +2134,84 @@ pub fn render_refinement_card(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::{ColorCapability, ResolvedTheme, visible_width};
+
+    use super::render_markdown;
+
+    #[test]
+    fn narrow_terminal_gfm_table_never_overflows_18_columns() {
+        let dark = ResolvedTheme::resolve("dark");
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+
+        // 2-column table (box mode at width 18: chrome = 2 + 2*3 + 1 = 9, 9 + 2 = 11 <= 18)
+        let two_col = "\
+| KeyName | LongValueColumn |
+| :--- | ---: |
+| **alpha** | `code_span_value` |
+| beta_row | 1234567890 |";
+
+        // 4-column table (ultra-narrow list fallback at width 18: chrome = 2 + 4*3 + 1 = 15, 15 + 4 = 19 > 18)
+        let four_col = "\
+| ColA | ColB | ColC | ColD |
+| --- | --- | --- | --- |
+| **val1** | val2 | `val3` | val4_long |";
+
+        for width in [18usize, 16, 12, 8] {
+            for (label, md) in [("2-col", two_col), ("4-col", four_col)] {
+                for theme in [&dark, &plain] {
+                    let rendered = render_markdown(theme, md, width);
+                    assert!(
+                        !rendered.trim().is_empty(),
+                        "{label} table at width {width} must render output"
+                    );
+                    for line in rendered.lines() {
+                        let vw = visible_width(line);
+                        assert!(
+                            vw <= width,
+                            "{label} table ({}) at width {width} overflowed with visible_width {vw}: {line:?}",
+                            theme.name
+                        );
+                    }
+                }
+            }
+        }
+
+        // Heading underline at width < 8 must never panic on clamp(min, max)
+        let tiny_h1 = render_markdown(&dark, "# Tiny", 6);
+        assert!(tiny_h1.contains("Tiny"));
+    }
+
+    #[test]
+    fn nested_inline_code_restores_outer_bold_and_italic_ansi_styling() {
+        let dark = ResolvedTheme::resolve("dark");
+        let plain = ResolvedTheme::resolve_for_capability("dark", ColorCapability::None);
+
+        let rendered_bold = render_markdown(&dark, "**before `code` after**", 80);
+        let bold_sgr = format!("{}{}", dark.bold_sgr, dark.fg_sgr);
+        let expected_restore = format!("{}{bold_sgr} after", dark.reset_sgr);
+        assert!(
+            rendered_bold.contains(&expected_restore),
+            "expected bold ANSI styling restored before ` after`, got: {rendered_bold:?}"
+        );
+        assert!(
+            rendered_bold.contains(&format!("{bold_sgr}before ")),
+            "expected bold ANSI styling on `before `, got: {rendered_bold:?}"
+        );
+
+        let rendered_italic = render_markdown(&dark, "*before `code` after*", 80);
+        let expected_italic_restore = format!("{}{} after", dark.reset_sgr, dark.italic_sgr);
+        assert!(
+            rendered_italic.contains(&expected_italic_restore),
+            "expected italic ANSI styling restored before ` after`, got: {rendered_italic:?}"
+        );
+
+        // Plain mode produces clean unstyled text with zero escape sequences
+        let plain_bold = render_markdown(&plain, "**before `code` after**", 80);
+        assert_eq!(plain_bold.trim(), "before code after");
+        assert!(!plain_bold.contains('\x1b'));
+    }
 }

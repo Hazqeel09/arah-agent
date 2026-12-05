@@ -142,10 +142,14 @@ impl ContextManager {
         text.len().div_ceil(4)
     }
 
-    /// Accurate per-message token estimate including `tool_calls` JSON args & `reasoning_content`.
-    pub fn estimate_message_tokens(m: &ChatMessage) -> usize {
+    /// Accurate per-message token estimate including `tool_calls` JSON args and optional
+    /// `reasoning_content`.
+    pub fn estimate_message_tokens_with_reasoning(
+        m: &ChatMessage,
+        include_reasoning: bool,
+    ) -> usize {
         let mut bytes = m.content.len();
-        if let Some(rc) = &m.reasoning_content {
+        if include_reasoning && let Some(rc) = &m.reasoning_content {
             bytes = bytes.saturating_add(rc.len());
         }
         for tc in &m.tool_calls {
@@ -155,6 +159,27 @@ impl ContextManager {
                 .saturating_add(24);
         }
         bytes.div_ceil(4).saturating_add(4)
+    }
+
+    /// Accurate per-message token estimate including `tool_calls` JSON args & `reasoning_content`.
+    pub fn estimate_message_tokens(m: &ChatMessage) -> usize {
+        Self::estimate_message_tokens_with_reasoning(m, true)
+    }
+
+    /// Estimates tokens over a message sequence, counting `reasoning_content` ONLY for messages
+    /// after the last non-ephemeral `user` message (matching `OpenAICompatibleProvider` wire stripping).
+    pub fn estimate_history_tokens(messages: &[ChatMessage]) -> usize {
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| m.role == "user" && !m.ephemeral);
+        messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let keep_reasoning = last_user_idx.is_none_or(|lu| idx > lu);
+                Self::estimate_message_tokens_with_reasoning(m, keep_reasoning)
+            })
+            .sum()
     }
 
     pub fn build_context(
@@ -190,23 +215,13 @@ impl ContextManager {
             .filter(|s| !s.trim().is_empty())
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
-        if tool_schema_tokens == 0 {
-            return self.build_context_with_anchor(
-                history,
-                harness_digest,
-                live_drop_uids,
-                force_compact,
-                &tail_notes,
-                None,
-            );
-        }
-        self.build_context_impl(
+        self.build_context_with_anchor(
             history,
             harness_digest,
             live_drop_uids,
             tool_schema_tokens,
-            &tail_notes,
             force_compact,
+            &tail_notes,
             None,
         )
     }
@@ -214,11 +229,13 @@ impl ContextManager {
     /// Usage-anchored prompt builder that combines the last real provider `prompt_tokens` reading
     /// with incremental heuristic deltas on newly appended messages so dense JSON/code transcripts
     /// trigger proactive compaction right on schedule instead of hitting a late cliff.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_context_with_anchor(
         &self,
         history: &[ChatMessage],
         continual_digest: Option<&str>,
         live_drop_uids: &BTreeSet<String>,
+        tool_schema_tokens: usize,
         force_compact: bool,
         tail_notes: &[String],
         anchor: Option<AnchoredTokenHint>,
@@ -227,11 +244,106 @@ impl ContextManager {
             history,
             continual_digest,
             live_drop_uids,
-            0,
+            tool_schema_tokens,
             tail_notes,
             force_compact,
             anchor,
         )
+    }
+
+    fn mask_bulky_tool_message(
+        m: &ChatMessage,
+        live_drop_uids: &BTreeSet<String>,
+    ) -> (ChatMessage, bool) {
+        if m.role != "tool" || m.content.starts_with("[Observation masked") {
+            return (m.clone(), false);
+        }
+        let total_chars = m.content.chars().count();
+        if total_chars <= 1200 {
+            return (m.clone(), false);
+        }
+        let matched_uids: Vec<&str> = live_drop_uids
+            .iter()
+            .filter(|u| m.content.contains(u.as_str()))
+            .map(String::as_str)
+            .collect();
+        let head: String = m.content.chars().take(360).collect();
+        let tail: String = m
+            .content
+            .chars()
+            .skip(total_chars.saturating_sub(180))
+            .collect();
+        let mut masked = m.clone();
+        let uid_banner = if matched_uids.is_empty() {
+            String::new()
+        } else {
+            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
+        };
+        masked.content = format!(
+            "[Observation masked ({} -> ~540 chars; saved {} chars)]{uid_banner}\n{head}\n[...]\n{tail}",
+            total_chars,
+            total_chars.saturating_sub(540)
+        );
+        (masked, true)
+    }
+
+    fn shrink_recent_slice(
+        slice: &[ChatMessage],
+        live_drop_uids: &BTreeSet<String>,
+        mask_tools: bool,
+        overflow_shrink: bool,
+        masked_observations: &mut usize,
+    ) -> Vec<ChatMessage> {
+        slice
+            .iter()
+            .map(|m| {
+                let cur = if mask_tools {
+                    let (masked, did_mask) = Self::mask_bulky_tool_message(m, live_drop_uids);
+                    if did_mask {
+                        *masked_observations += 1;
+                    }
+                    masked
+                } else {
+                    m.clone()
+                };
+                if overflow_shrink {
+                    let char_count = cur.content.chars().count();
+                    if char_count > 2400 {
+                        let matched_uids: Vec<&str> = live_drop_uids
+                            .iter()
+                            .filter(|u| cur.content.contains(u.as_str()))
+                            .map(String::as_str)
+                            .collect();
+                        let head: String = cur.content.chars().take(800).collect();
+                        let tail: String = cur
+                            .content
+                            .chars()
+                            .skip(char_count.saturating_sub(400))
+                            .collect();
+                        let uid_note = if matched_uids.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
+                        };
+                        let mut shrunk = cur;
+                        shrunk.content = format!(
+                            "[Overflow-compacted message ({} -> ~1200 chars)]{uid_note}\n{head}\n[...]\n{tail}",
+                            char_count
+                        );
+                        return shrunk;
+                    }
+                }
+                cur
+            })
+            .collect()
+    }
+
+    fn find_narrow_tail_start(msgs: &[ChatMessage]) -> usize {
+        let mut idx = msgs.len().saturating_sub(2);
+        while idx > 0 && msgs[idx].role == "tool" {
+            idx -= 1;
+        }
+        idx
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,23 +384,36 @@ impl ContextManager {
 
         let cap = self.effective_compact_cap();
         let trigger = ((cap as f64) * self.compaction_trigger_ratio) as usize;
-        let anchored_est = anchor.map_or(0, |a| {
-            let delta: usize = history[a.history_len.min(history.len())..]
+        // Ignore stale anchor whenever history shrank (branch switch or external compaction).
+        let valid_anchor = anchor.filter(|a| a.history_len <= history.len());
+        let hist_last_user_idx = history
+            .iter()
+            .rposition(|m| m.role == "user" && !m.ephemeral);
+        let anchored_est = valid_anchor.map_or(0, |a| {
+            let delta: usize = history[a.history_len..]
                 .iter()
-                .map(Self::estimate_message_tokens)
+                .enumerate()
+                .map(|(offset, m)| {
+                    let idx = a.history_len + offset;
+                    let keep_reasoning = hist_last_user_idx.is_none_or(|lu| idx > lu);
+                    Self::estimate_message_tokens_with_reasoning(m, keep_reasoning)
+                })
                 .sum();
             a.prompt_tokens.saturating_add(delta)
         });
-        let raw_tokens: usize = tool_schema_tokens
-            + prefix_msgs
-                .iter()
-                .chain(history.iter())
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>()
-            + tail_notes
-                .iter()
-                .map(|t| Self::estimate_tokens(t) + 4)
-                .sum::<usize>();
+        let prefix_tokens: usize = prefix_msgs
+            .iter()
+            .map(|m| Self::estimate_message_tokens_with_reasoning(m, false))
+            .sum();
+        let tail_note_tokens: usize = tail_notes
+            .iter()
+            .map(|t| Self::estimate_tokens(t) + 4)
+            .sum();
+        let raw_history_tokens = Self::estimate_history_tokens(history);
+        let raw_tokens = tool_schema_tokens
+            .saturating_add(prefix_tokens)
+            .saturating_add(raw_history_tokens)
+            .saturating_add(tail_note_tokens);
         let raw_effective_tokens = raw_tokens.max(anchored_est);
 
         // Phase 1: Observation Masking
@@ -308,42 +433,19 @@ impl ContextManager {
                 .iter()
                 .enumerate()
                 .map(|(idx, m)| {
-                    let matched_uids: Vec<&str> = live_drop_uids
-                        .iter()
-                        .filter(|u| m.content.contains(u.as_str()))
-                        .map(String::as_str)
-                        .collect();
-                    let touches_live_uid = !matched_uids.is_empty();
-                    let total_chars = m.content.chars().count();
+                    let touches_live_uid = live_drop_uids.iter().any(|u| m.content.contains(u));
                     let mask_eligible = if force_compact {
                         // Under HTTP 413 recovery (`force_compact`), mask bulky tool outputs even
                         // inside the recent window (and keep any live UIDs pinned in the header!).
-                        m.role == "tool" && total_chars > 1200
+                        m.role == "tool"
                     } else {
-                        idx < recent_start
-                            && m.role == "tool"
-                            && !touches_live_uid
-                            && total_chars > 1200
+                        idx < recent_start && m.role == "tool" && !touches_live_uid
                     };
                     if mask_eligible {
-                        masked_observations += 1;
-                        let head: String = m.content.chars().take(360).collect();
-                        let tail: String = m
-                            .content
-                            .chars()
-                            .skip(total_chars.saturating_sub(180))
-                            .collect();
-                        let mut masked = m.clone();
-                        let uid_banner = if touches_live_uid {
-                            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
-                        } else {
-                            String::new()
-                        };
-                        masked.content = format!(
-                            "[Observation masked ({} -> ~540 chars; saved {} chars)]{uid_banner}\n{head}\n[...]\n{tail}",
-                            total_chars,
-                            total_chars.saturating_sub(540)
-                        );
+                        let (masked, did_mask) = Self::mask_bulky_tool_message(m, live_drop_uids);
+                        if did_mask {
+                            masked_observations += 1;
+                        }
                         masked
                     } else {
                         m.clone()
@@ -354,17 +456,13 @@ impl ContextManager {
             history.to_vec()
         };
 
-        let total_tokens: usize = tool_schema_tokens
-            + prefix_msgs
-                .iter()
-                .chain(working_history.iter())
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>()
-            + tail_notes
-                .iter()
-                .map(|t| Self::estimate_tokens(t) + 4)
-                .sum::<usize>();
-        let effective_tokens = total_tokens.max(anchored_est);
+        let working_history_tokens = Self::estimate_history_tokens(&working_history);
+        let phase1_saved_tokens = raw_history_tokens.saturating_sub(working_history_tokens);
+        let total_tokens = tool_schema_tokens
+            .saturating_add(prefix_tokens)
+            .saturating_add(working_history_tokens)
+            .saturating_add(tail_note_tokens);
+        let effective_tokens = total_tokens.max(anchored_est.saturating_sub(phase1_saved_tokens));
 
         let allow_compact = force_compact || (self.auto_compact && effective_tokens > trigger);
         if !allow_compact || (!force_compact && working_history.len() <= 2) {
@@ -385,7 +483,8 @@ impl ContextManager {
         }
 
         // Phase 2: Non-Destructive Tape-safe compaction never splitting assistant(tool_calls)->tool.
-        // Narrow the kept tail when short histories still exceed threshold or hit HTTP 413.
+        // Narrow the kept tail and mask bulky recent tool bodies when recent_slice alone crowds
+        // the trigger window so compaction always achieves real token reduction without thrashing.
         let keep_window = if working_history.len() <= self.keep_recent_messages {
             working_history.len().min(2)
         } else {
@@ -395,15 +494,45 @@ impl ContextManager {
         while split_idx > 0 && working_history[split_idx].role == "tool" {
             split_idx -= 1;
         }
+
+        let mask_recent_threshold = (trigger.saturating_mul(75)) / 100;
+        let narrow_recent_threshold = (trigger.saturating_mul(80)) / 100;
+
+        let initial_recent_tokens = Self::estimate_history_tokens(&working_history[split_idx..]);
+        let need_recent_mask = force_compact || initial_recent_tokens > mask_recent_threshold;
+        let mut recent = Self::shrink_recent_slice(
+            &working_history[split_idx..],
+            live_drop_uids,
+            need_recent_mask,
+            force_compact,
+            &mut masked_observations,
+        );
+
+        let masked_recent_tokens = Self::estimate_history_tokens(&recent);
+        if masked_recent_tokens > narrow_recent_threshold {
+            let narrowed_idx = Self::find_narrow_tail_start(&working_history);
+            if narrowed_idx > split_idx {
+                split_idx = narrowed_idx;
+                recent = Self::shrink_recent_slice(
+                    &working_history[split_idx..],
+                    live_drop_uids,
+                    true,
+                    force_compact,
+                    &mut masked_observations,
+                );
+            }
+        }
+
         if !force_compact && split_idx == 0 {
             let mut messages = prefix_msgs;
-            messages.extend(working_history);
+            messages.extend(recent);
             if !tail_notes.is_empty() {
                 messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
             }
+            let est = tool_schema_tokens.saturating_add(Self::estimate_history_tokens(&messages));
             return ContextBuildResult {
                 messages,
-                estimated_tokens: effective_tokens,
+                estimated_tokens: est,
                 compacted: false,
                 masked_observations,
                 preserved_tape_uids: live_drop_uids.iter().cloned().collect(),
@@ -412,68 +541,63 @@ impl ContextManager {
             };
         }
 
+        // Clear stale `reasoning_content` / `thinking_signature` on compacted historical messages
+        // (preserving active mid-turn `assistant(tool_calls)` reasoning after the last user msg).
+        let recent_last_user = recent
+            .iter()
+            .rposition(|m| m.role == "user" && !m.ephemeral);
+        for (idx, m) in recent.iter_mut().enumerate() {
+            if recent_last_user.is_some_and(|lu| idx <= lu)
+                || (m.role == "assistant" && m.tool_calls.is_empty())
+            {
+                m.reasoning_content = None;
+                m.thinking_signature = None;
+            }
+        }
+
         let older = &working_history[..split_idx];
-        let recent_slice = &working_history[split_idx..];
 
-        let recent: Vec<ChatMessage> = if force_compact {
-            recent_slice
-                .iter()
-                .map(|m| {
-                    let char_count = m.content.chars().count();
-                    if char_count > 2400 {
-                        let matched_uids: Vec<&str> = live_drop_uids
-                            .iter()
-                            .filter(|u| m.content.contains(u.as_str()))
-                            .map(String::as_str)
-                            .collect();
-                        let head: String = m.content.chars().take(800).collect();
-                        let tail: String = m
-                            .content
-                            .chars()
-                            .skip(char_count.saturating_sub(400))
-                            .collect();
-                        let uid_note = if matched_uids.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n[Preserved tape UIDs: {}]", matched_uids.join(", "))
-                        };
-                        let mut shrunk = m.clone();
-                        shrunk.content = format!(
-                            "[Overflow-compacted message ({} -> ~1200 chars)]{uid_note}\n{head}\n[...]\n{tail}",
-                            char_count
-                        );
-                        shrunk
-                    } else {
-                        m.clone()
-                    }
-                })
-                .collect()
-        } else {
-            recent_slice.to_vec()
-        };
-
-        let mut preserved_uid_msgs = Vec::new();
         let mut uid_bullets = Vec::new();
         let mut regular_bullets = Vec::new();
 
+        // Condense ALL older messages (including Tape-UID-bearing ones) into structured bullets
+        // inside `summary_text` (NEVER copying raw unbounded `preserved_uid_msgs` into
+        // `compacted_tail`, preventing both unbounded JSONL growth and adjacent assistant/assistant
+        // HTTP 400 wire errors).
         for msg in older {
-            let matched_uid = live_drop_uids.iter().any(|u| msg.content.contains(u));
-            if matched_uid && msg.role != "tool" && msg.tool_calls.is_empty() {
-                preserved_uid_msgs.push(msg.clone());
+            let matched_uids: Vec<&str> = live_drop_uids
+                .iter()
+                .filter(|u| msg.content.contains(u.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !matched_uids.is_empty() {
+                let snippet: String = msg
+                    .content
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(240)
+                    .collect();
+                uid_bullets.push(format!(
+                    "- [{} | uids: {}] {}",
+                    msg.role,
+                    matched_uids.join(", "),
+                    snippet
+                ));
             } else {
                 let snippet: String = msg
                     .content
-                    .replace('\n', " ")
+                    .replace(['\r', '\n'], " ")
                     .chars()
-                    .take(if matched_uid { 240 } else { 120 })
+                    .take(120)
                     .collect();
-                let bullet = format!("- [{}] {}", msg.role, snippet);
-                if matched_uid {
-                    uid_bullets.push(bullet);
-                } else {
-                    regular_bullets.push(bullet);
-                }
+                regular_bullets.push(format!("- [{}] {}", msg.role, snippet));
             }
+        }
+
+        const MAX_UID_BULLETS: usize = 40;
+        if uid_bullets.len() > MAX_UID_BULLETS {
+            let drop_n = uid_bullets.len() - MAX_UID_BULLETS;
+            uid_bullets.drain(0..drop_n);
         }
 
         const MAX_REGULAR_BULLETS: usize = 60;
@@ -491,7 +615,7 @@ impl ContextManager {
         if !older.is_empty() {
             let mut summary_text = format!(
                 "[NON-DESTRUCTIVE COMPACTION SUMMARY - {} older messages condensed]",
-                older.len().saturating_sub(preserved_uid_msgs.len())
+                older.len()
             );
             if !live_drop_uids.is_empty() {
                 let uid_list: Vec<&str> = live_drop_uids.iter().map(String::as_str).collect();
@@ -515,8 +639,6 @@ impl ContextManager {
             }
             compacted_summary = Some(summary_text.clone());
             messages.push(ChatMessage::simple("user", summary_text));
-            compacted_tail.extend(preserved_uid_msgs.iter().cloned());
-            messages.extend(preserved_uid_msgs);
         } else if force_compact {
             let mut summary_text =
                 "[NON-DESTRUCTIVE COMPACTION SUMMARY - oversized recent messages condensed]"
@@ -538,11 +660,8 @@ impl ContextManager {
             messages.push(ChatMessage::ephemeral_user(tail_notes.join("\n")));
         }
 
-        let final_tokens = tool_schema_tokens
-            + messages
-                .iter()
-                .map(Self::estimate_message_tokens)
-                .sum::<usize>();
+        let final_tokens =
+            tool_schema_tokens.saturating_add(Self::estimate_history_tokens(&messages));
 
         ContextBuildResult {
             messages,
@@ -899,6 +1018,13 @@ impl WorkingContextBridge {
         self.edited_pending
     }
 
+    /// Clears pending unverified model-edit state after authoritative harness compaction replaces
+    /// the active history baseline.
+    pub fn clear_edited_pending(&mut self) {
+        self.edited_pending = false;
+        self.pre_edit_snapshot = None;
+    }
+
     /// Captures the current verified logical history as the rollback baseline before applying
     /// a newly detected unverified model edit. No-op while an unverified edit is already pending
     /// so consecutive unverified edits cannot clobber the verified baseline.
@@ -1143,5 +1269,85 @@ impl WorkingContextBridge {
         }
 
         (final_items, repinned, repaired_pairs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_mgr_phase1_savings_stale_anchor_uid_bullets_and_reasoning_estimation() {
+        let cm = ContextManager::new("Stable prefix.", 1000, 0.80);
+
+        // 1. Stale anchor (history_len > history.len()) is ignored cleanly
+        let short_hist = vec![ChatMessage::simple("user", "hello")];
+        let res_stale = cm.build_context_with_anchor(
+            &short_hist,
+            None,
+            &BTreeSet::new(),
+            0,
+            false,
+            &[],
+            Some(AnchoredTokenHint {
+                prompt_tokens: 99_999,
+                history_len: 10,
+            }),
+        );
+        assert!(!res_stale.compacted);
+        assert!(res_stale.estimated_tokens < 200);
+
+        // 2. Reasoning content is ONLY counted after the last non-ephemeral user message
+        let mut old_asst = ChatMessage::simple("assistant", "done");
+        old_asst.reasoning_content = Some("x".repeat(4000));
+        let mut latest_asst = ChatMessage::simple("assistant", "thinking");
+        latest_asst.reasoning_content = Some("y".repeat(400));
+        let hist_reason = vec![
+            ChatMessage::simple("user", "turn 1"),
+            old_asst,
+            ChatMessage::simple("user", "turn 2"),
+            latest_asst,
+        ];
+        let est = ContextManager::estimate_history_tokens(&hist_reason);
+        // Should include ~100 tokens for latest_asst reasoning, NOT ~1000 tokens for old_asst reasoning
+        assert!(
+            est < 300,
+            "old reasoning_content leaked into estimate: {est}"
+        );
+
+        // 3. Tape-UID-bearing older assistant messages condense into summary bullets (NEVER
+        //    raw assistant messages adjacent to recent assistant messages!).
+        let mut live_uids = BTreeSet::new();
+        live_uids.insert("tape:exp:42".to_string());
+        let mut long_hist = Vec::new();
+        for i in 0..8 {
+            long_hist.push(ChatMessage::simple(
+                "user",
+                format!("step {i} {}", "u".repeat(160)),
+            ));
+            let mut a = ChatMessage::simple(
+                "assistant",
+                format!("step {i} refs tape:exp:42 {}", "a".repeat(240)),
+            );
+            a.reasoning_content = Some("r".repeat(200));
+            long_hist.push(a);
+        }
+        let comp = cm.build_context_with_anchor(&long_hist, None, &live_uids, 0, false, &[], None);
+        assert!(comp.compacted);
+        let summary = comp.compacted_summary.as_deref().unwrap();
+        assert!(summary.contains("tape:exp:42"));
+        // Zero adjacent assistant/assistant messages!
+        for pair in comp.messages.windows(2) {
+            assert!(
+                !(pair[0].role == "assistant" && pair[1].role == "assistant"),
+                "adjacent assistant/assistant produced by compaction!"
+            );
+        }
+        // Compacted non-tool-call recent assistant messages have reasoning_content cleared
+        for m in &comp.compacted_tail {
+            if m.role == "assistant" && m.tool_calls.is_empty() {
+                assert!(m.reasoning_content.is_none());
+            }
+        }
     }
 }

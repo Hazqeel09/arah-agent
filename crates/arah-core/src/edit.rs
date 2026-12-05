@@ -199,14 +199,17 @@ impl HashlineEditor {
         enforce_max_file_size(&canon)?;
         let raw = fs::read_to_string(&canon)?;
         let (_, _, lf_text) = normalize_text(&raw);
-        let file_tag = compute_file_tag(&lf_text);
-        self.seen_file_tags.insert(canon.clone(), file_tag);
         let lines = split_logical_lines(&lf_text);
         let total = lines.len();
         let s = start_line.unwrap_or(1).max(1);
         let e = end_line.unwrap_or(total).min(total);
         if total == 0 || s > e {
             return Ok(String::new());
+        }
+        // Only mint a whole-file `file_tag` when the ENTIRE non-empty file was read.
+        if s == 1 && e == total {
+            let file_tag = compute_file_tag(&lf_text);
+            self.seen_file_tags.insert(canon.clone(), file_tag);
         }
 
         let seen = self.seen_lines.entry(canon).or_default();
@@ -252,11 +255,23 @@ impl HashlineEditor {
         let lines = split_logical_lines(&lf_text);
         let cur_file_tag = compute_file_tag(&lf_text);
 
-        let req_file_tag = file_tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let req_file_tag = match file_tag {
+            Some(raw_ft) if !raw_ft.trim().is_empty() => {
+                let norm = normalize_tag(raw_ft);
+                if norm.is_empty() {
+                    return Err(ArahError::Edit(format!(
+                        "malformed file_tag '{raw_ft}' for '{rel_path}': expected a 4-hex tag (e.g. 'a1b2' or '#a1b2')"
+                    )));
+                }
+                Some(norm)
+            }
+            _ => None,
+        };
         let seen_ft = self.seen_file_tags.get(&canon);
+        let whole_file_seen = seen_ft == Some(&cur_file_tag);
         let file_tag_verified = req_file_tag
             .as_ref()
-            .is_some_and(|ft| ft == &cur_file_tag && seen_ft == Some(ft));
+            .is_some_and(|ft| ft == &cur_file_tag && whole_file_seen);
 
         let mut spans: Vec<(usize, usize, &HashlineEditOp)> = Vec::with_capacity(edits.len());
         let mut relocated_anchors: Vec<String> = Vec::new();
@@ -302,12 +317,26 @@ impl HashlineEditor {
                 )));
             }
 
-            let norm_start = normalize_tag(&op.start_tag);
-            let norm_end = op
-                .end_tag
-                .as_deref()
-                .map(normalize_tag)
-                .filter(|t| !t.is_empty());
+            let raw_start_trimmed = op.start_tag.trim();
+            let norm_start = normalize_tag(raw_start_trimmed);
+            if !raw_start_trimmed.is_empty() && norm_start.is_empty() {
+                return Err(ArahError::Edit(format!(
+                    "malformed start_tag '{}' at '{rel_path}' line {orig_s}: expected a 4-hex tag (e.g. 'a1b2', '#a1b2', or '[{orig_s}#a1b2]')",
+                    op.start_tag
+                )));
+            }
+            let norm_end = match op.end_tag.as_deref() {
+                Some(raw_end) if !raw_end.trim().is_empty() => {
+                    let norm = normalize_tag(raw_end);
+                    if norm.is_empty() {
+                        return Err(ArahError::Edit(format!(
+                            "malformed end_tag '{raw_end}' at '{rel_path}' line {orig_e}: expected a 4-hex tag (e.g. 'a1b2', '#a1b2', or '[{orig_e}#a1b2]')"
+                        )));
+                    }
+                    Some(norm)
+                }
+                _ => None,
+            };
 
             let mut s = orig_s;
             let mut e = orig_e;
@@ -413,7 +442,7 @@ impl HashlineEditor {
                     continue;
                 }
             }
-            if enforce_seen && !file_tag_verified {
+            if enforce_seen && !whole_file_seen {
                 let seen_start = seen_map
                     .and_then(|m| m.get(&orig_s))
                     .map(|t| normalize_tag(t.as_str()));
@@ -436,6 +465,23 @@ impl HashlineEditor {
                         if first_seen_violation.is_none() {
                             first_seen_violation = Some(format!(
                                 "enforce_seen_lines violation: end line {orig_e} of '{rel_path}' was not read with matching tag before editing"
+                            ));
+                        }
+                        continue;
+                    }
+                    let missing_mid = ((orig_s + 1)..orig_e).find(|ln| {
+                        seen_map
+                            .and_then(|m| m.get(ln))
+                            .map(|t| normalize_tag(t.as_str()))
+                            .is_none_or(|t| {
+                                let shifted_ln = s + (*ln - orig_s);
+                                shifted_ln > all_tags.len() || t != all_tags[shifted_ln - 1]
+                            })
+                    });
+                    if let Some(mid_ln) = missing_mid {
+                        if first_seen_violation.is_none() {
+                            first_seen_violation = Some(format!(
+                                "enforce_seen_lines violation: line {mid_ln} of '{rel_path}' inside span {orig_s}..={orig_e} was not read with matching tag before editing"
                             ));
                         }
                         continue;
@@ -915,4 +961,85 @@ fn split_logical_lines(lf_text: &str) -> Vec<String> {
     }
     let stripped = lf_text.strip_suffix('\n').unwrap_or(lf_text);
     stripped.split('\n').map(ToString::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn partial_read_does_not_mint_file_tag_and_malformed_tags_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("sample.txt");
+        let content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+        fs::write(&file_path, content).unwrap();
+
+        let mut ed = HashlineEditor::new(tmp.path()).unwrap();
+        // Partial slice read MUST NOT mint a whole-file tag
+        let _ = ed.read_tagged("sample.txt", Some(1), Some(2)).unwrap();
+        assert!(ed.seen_file_tag("sample.txt").is_none());
+
+        // Attempting to edit unseen line 5 using a computed file_tag must fail closed
+        let actual_ft = compute_file_tag(content);
+        let bypass_err = ed
+            .apply_edits_with_file_tag(
+                "sample.txt",
+                &[HashlineEditOp {
+                    start_line: 5,
+                    start_tag: String::new(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["tampered".into()],
+                }],
+                Some(&actual_ft),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bypass_err.contains("missing start_tag"));
+
+        // Malformed non-empty start_tag / end_tag normalizing to "" must error explicitly
+        let bad_start = ed
+            .apply_edits_with_file_tag(
+                "sample.txt",
+                &[HashlineEditOp {
+                    start_line: 1,
+                    start_tag: "1#".into(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["x".into()],
+                }],
+                None,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_start.contains("malformed start_tag"));
+
+        let t1 = compute_line_tag("line 1");
+        let bad_end = ed
+            .apply_edits_with_file_tag(
+                "sample.txt",
+                &[HashlineEditOp {
+                    start_line: 1,
+                    start_tag: t1,
+                    end_line: Some(2),
+                    end_tag: Some("#".into()),
+                    new_lines: vec!["x".into()],
+                }],
+                None,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_end.contains("malformed end_tag"));
+
+        // Full read DOES mint whole-file tag
+        let _ = ed.read_tagged("sample.txt", None, None).unwrap();
+        assert_eq!(
+            ed.seen_file_tag("sample.txt").as_deref(),
+            Some(actual_ft.as_str())
+        );
+    }
 }

@@ -10,7 +10,8 @@
 //!   and automatic `arah-swarm/rescue/<swarm_id>/<worker_name>` rescue branch preservation
 //! - Symlink-aware and traversal-safe `canonicalize_within_root` path confinement
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,13 +26,21 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Maximum number of bytes retained in [`WorktreeDiffSummary::unified_diff`].
-/// `diff_sha256` is always computed over the complete, untruncated diff bytes.
+/// `diff_sha256` is always computed over the complete, untruncated binary-safe diff bytes
+/// (`git diff --binary --no-renames`).
 pub const MAX_UNIFIED_DIFF_BYTES: usize = 256 * 1024;
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SYMLINK_DEPTH: usize = 40;
 const SWARM_GIT_AUTHOR_NAME: &str = "arah-swarm";
 const SWARM_GIT_AUTHOR_EMAIL: &str = "arah-swarm@localhost";
+
+const ARAH_AGENT_EXCLUDE_PATHSPECS: &[&str] = &[
+    ":!.arah-agent",
+    ":!.arah-agent/**",
+    ":(exclude,glob)**/.arah-agent",
+    ":(exclude,glob)**/.arah-agent/**",
+];
 
 const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
     "GIT_DIR",
@@ -76,6 +85,45 @@ pub struct WorktreeHandle {
     pub root_dir: PathBuf,
     pub branch_name: Option<String>,
     pub base_sha: Option<String>,
+}
+
+impl WorktreeHandle {
+    /// Returns the git worktree checkout root directory for this handle.
+    ///
+    /// When the workspace is a subdirectory of a git repository, `root_dir` points to
+    /// `<worktree>/<subdir>` so worker file tools match the user's subdirectory workspace,
+    /// while git operations and worktree cleanup run at the enclosing `<worktree>` root.
+    pub fn git_root(&self) -> PathBuf {
+        if self.isolation != IsolationMode::GitWorktree {
+            return self.root_dir.clone();
+        }
+        // Match `<ws>/.arah-agent/swarm/<swarm_id>/worktrees/<worker>` structurally even if
+        // the worktree directory has already been deleted, so cleanup never escapes to `repo_root`.
+        for anc in self.root_dir.ancestors() {
+            if let Some(worktrees_dir) = anc.parent()
+                && worktrees_dir.file_name() == Some(OsStr::new("worktrees"))
+                && let Some(swarm_id_dir) = worktrees_dir.parent()
+                && swarm_id_dir.file_name() == Some(OsStr::new(self.swarm_id.as_str()))
+                && let Some(swarm_dir) = swarm_id_dir.parent()
+                && swarm_dir.file_name() == Some(OsStr::new("swarm"))
+                && let Some(arah_dir) = swarm_dir.parent()
+                && arah_dir.file_name() == Some(OsStr::new(".arah-agent"))
+            {
+                return anc.to_path_buf();
+            }
+        }
+        // Fallback for custom worktree locations: nearest ancestor with a worktree `.git` file,
+        // never crossing `.arah-agent`.
+        for anc in self.root_dir.ancestors() {
+            if anc.file_name() == Some(OsStr::new(".arah-agent")) {
+                break;
+            }
+            if anc.join(".git").is_file() {
+                return anc.to_path_buf();
+            }
+        }
+        self.root_dir.clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,21 +268,15 @@ fn capture_base_wip_snapshot_blocking(workspace: &Path) -> Result<Option<BaseSna
     }
     let head_sha = head.stdout_trimmed();
 
-    let status = run_git_blocking(
-        &repo_root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            ".",
-            ":!.arah-agent",
-            ":!.arah-agent/**",
-        ],
-        &[],
-        None,
-        DEFAULT_GIT_TIMEOUT,
-    )?;
+    let mut status_args = vec![
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--",
+        ".",
+    ];
+    status_args.extend_from_slice(ARAH_AGENT_EXCLUDE_PATHSPECS);
+    let status = run_git_blocking(&repo_root, &status_args, &[], None, DEFAULT_GIT_TIMEOUT)?;
     ensure_git_ok(&status, "git status")?;
 
     let status_stdout = status.stdout_str();
@@ -244,7 +286,7 @@ fn capture_base_wip_snapshot_blocking(workspace: &Path) -> Result<Option<BaseSna
             return false;
         }
         let path_part = line.get(3..).unwrap_or("").trim();
-        !path_part.starts_with(".arah-agent/") && path_part != ".arah-agent"
+        !is_arah_agent_path(path_part)
     });
 
     if !has_dirty {
@@ -275,13 +317,9 @@ fn capture_base_wip_snapshot_blocking(workspace: &Path) -> Result<Option<BaseSna
     )?;
     ensure_git_ok(&read_tree, "git read-tree HEAD (temp index)")?;
 
-    let add_all = run_git_blocking(
-        &repo_root,
-        &["add", "-A", "--", ".", ":!.arah-agent", ":!.arah-agent/**"],
-        &idx_env,
-        None,
-        DEFAULT_GIT_TIMEOUT,
-    )?;
+    let mut add_args = vec!["add", "-A", "--", "."];
+    add_args.extend_from_slice(ARAH_AGENT_EXCLUDE_PATHSPECS);
+    let add_all = run_git_blocking(&repo_root, &add_args, &idx_env, None, DEFAULT_GIT_TIMEOUT)?;
     ensure_git_ok(&add_all, "git add -A (temp index)")?;
 
     let write_tree = run_git_blocking(
@@ -342,6 +380,7 @@ fn capture_base_wip_snapshot_blocking(workspace: &Path) -> Result<Option<BaseSna
 pub struct SwarmWorktreeManager {
     workspace_root: PathBuf,
     shared_checkout_guard: Arc<Mutex<()>>,
+    worktree_locks: Arc<std::sync::Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 impl SwarmWorktreeManager {
@@ -349,6 +388,7 @@ impl SwarmWorktreeManager {
         Self {
             workspace_root: workspace_root.into(),
             shared_checkout_guard: Arc::new(Mutex::new(())),
+            worktree_locks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -358,6 +398,19 @@ impl SwarmWorktreeManager {
 
     pub fn shared_checkout_guard(&self) -> &Arc<Mutex<()>> {
         &self.shared_checkout_guard
+    }
+
+    fn worktree_lock_for_path(&self, path: &Path) -> (PathBuf, Arc<Mutex<()>>) {
+        let key = normalize_lock_key(path);
+        let mut map = self
+            .worktree_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = map
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        (key, lock)
     }
 
     pub async fn capture_base_wip_snapshot(&self) -> Result<Option<BaseSnapshot>> {
@@ -387,7 +440,16 @@ impl SwarmWorktreeManager {
         };
 
         let _guard = self.shared_checkout_guard.lock().await;
-        tokio::task::spawn_blocking(move || provision_worktree_blocking(&sid, &worker, &snap))
+        let ws = self.workspace_root.clone();
+        let wt_path = ws
+            .join(".arah-agent")
+            .join("swarm")
+            .join(&sid)
+            .join("worktrees")
+            .join(&worker);
+        let (_lock_key, wt_lock) = self.worktree_lock_for_path(&wt_path);
+        let _wt_guard = wt_lock.lock().await;
+        tokio::task::spawn_blocking(move || provision_worktree_blocking(&ws, &sid, &worker, &snap))
             .await
             .map_err(|e| ArahError::Runtime(format!("provision_worktree task join failed: {e}")))?
     }
@@ -403,6 +465,8 @@ impl SwarmWorktreeManager {
                 "compute_worktree_diff requires GitWorktree isolation mode".into(),
             ));
         }
+        let (_lock_key, wt_lock) = self.worktree_lock_for_path(&handle.git_root());
+        let _wt_guard = wt_lock.lock().await;
         let handle_cloned = handle.clone();
         tokio::task::spawn_blocking(move || compute_worktree_diff_blocking(&handle_cloned))
             .await
@@ -414,9 +478,9 @@ impl SwarmWorktreeManager {
     /// Serializes against `shared_checkout_guard` and applies a verified worker's worktree
     /// delta onto the main checkout without ever invoking `git stash`.
     ///
-    /// If the main repository is mid-merge/rebase/cherry-pick, if any changed file diverged
-    /// concurrently in main since `base_sha`, or if `git apply --check` fails, main is left
-    /// completely untouched and the worker's commit is preserved on
+    /// If the main repository is mid-merge/rebase/cherry-pick, if any changed file has staged
+    /// index changes or diverged concurrently in main since `base_sha`, or if `git apply --check`
+    /// fails, main is left completely untouched and the worker's commit is preserved on
     /// `arah-swarm/rescue/<swarm_id>/<worker_name>`.
     pub async fn merge_worker_into_main(&self, handle: &WorktreeHandle) -> Result<MergeOutcome> {
         if handle.isolation != IsolationMode::GitWorktree {
@@ -425,6 +489,8 @@ impl SwarmWorktreeManager {
             ));
         }
         let _guard = self.shared_checkout_guard.lock().await;
+        let (_lock_key, wt_lock) = self.worktree_lock_for_path(&handle.git_root());
+        let _wt_guard = wt_lock.lock().await;
         let ws = self.workspace_root.clone();
         let handle_cloned = handle.clone();
         tokio::task::spawn_blocking(move || merge_worker_into_main_blocking(&ws, &handle_cloned))
@@ -442,11 +508,25 @@ impl SwarmWorktreeManager {
             return Ok(());
         }
         let _guard = self.shared_checkout_guard.lock().await;
+        let (lock_key, wt_lock) = self.worktree_lock_for_path(&handle.git_root());
+        let _wt_guard = wt_lock.lock().await;
         let ws = self.workspace_root.clone();
         let handle_cloned = handle.clone();
-        tokio::task::spawn_blocking(move || cleanup_worktree_blocking(&ws, &handle_cloned))
-            .await
-            .map_err(|e| ArahError::Runtime(format!("cleanup_worktree task join failed: {e}")))?
+        let res =
+            tokio::task::spawn_blocking(move || cleanup_worktree_blocking(&ws, &handle_cloned))
+                .await
+                .map_err(|e| {
+                    ArahError::Runtime(format!("cleanup_worktree task join failed: {e}"))
+                })?;
+        drop(_wt_guard);
+        if let Ok(mut map) = self.worktree_locks.lock()
+            && map.get(&lock_key).is_some_and(|existing| {
+                Arc::ptr_eq(existing, &wt_lock) && Arc::strong_count(existing) == 2
+            })
+        {
+            map.remove(&lock_key);
+        }
+        res
     }
 
     /// Scans `.arah-agent/swarm/<swarm_id>/owners/*.json` and cleans up worktrees whose owning
@@ -464,12 +544,12 @@ impl SwarmWorktreeManager {
 }
 
 fn provision_worktree_blocking(
+    workspace_root: &Path,
     swarm_id: &str,
     worker_name: &str,
     snap: &BaseSnapshot,
 ) -> Result<WorktreeHandle> {
-    let swarm_dir = snap
-        .repo_root
+    let swarm_dir = workspace_root
         .join(".arah-agent")
         .join("swarm")
         .join(swarm_id);
@@ -538,11 +618,21 @@ fn provision_worktree_blocking(
         )));
     }
 
+    let root_dir = if let Some(rel_sub) = relative_subdir_in_repo(workspace_root, &snap.repo_root) {
+        let scoped = wt_path.join(rel_sub);
+        if !scoped.exists() {
+            std::fs::create_dir_all(&scoped)?;
+        }
+        scoped
+    } else {
+        wt_path
+    };
+
     Ok(WorktreeHandle {
         swarm_id: swarm_id.to_string(),
         worker_name: worker_name.to_string(),
         isolation: IsolationMode::GitWorktree,
-        root_dir: wt_path,
+        root_dir,
         branch_name: Some(branch_name),
         base_sha: Some(snap.wip_commit_sha.clone()),
     })
@@ -553,18 +643,15 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
         .base_sha
         .as_deref()
         .ok_or_else(|| ArahError::Orchestration("worktree handle is missing base_sha".into()))?;
+    let git_root = handle.git_root();
 
-    let add_out = run_git_blocking(
-        &handle.root_dir,
-        &["add", "-A", "--", ".", ":!.arah-agent", ":!.arah-agent/**"],
-        &[],
-        None,
-        DEFAULT_GIT_TIMEOUT,
-    )?;
+    let mut add_args = vec!["add", "-A", "--", "."];
+    add_args.extend_from_slice(ARAH_AGENT_EXCLUDE_PATHSPECS);
+    let add_out = run_git_blocking(&git_root, &add_args, &[], None, DEFAULT_GIT_TIMEOUT)?;
     ensure_git_ok(&add_out, "git add -A (worktree)")?;
 
     let cached_quiet = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["diff", "--cached", "--quiet"],
         &[],
         None,
@@ -574,7 +661,7 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
         let msg = format!("arah-swarm({}): checkpoint", handle.worker_name);
         let commit_env = deterministic_author_env();
         let commit_out = run_git_blocking(
-            &handle.root_dir,
+            &git_root,
             &["commit", "--no-verify", "-m", &msg],
             &commit_env,
             None,
@@ -584,7 +671,7 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
     }
 
     let rev = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["rev-parse", "HEAD"],
         &[],
         None,
@@ -609,7 +696,7 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
 
     // Use `-z --no-renames` so file paths with spaces/special chars are never C-quoted.
     let names_out = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["diff", "--name-only", "--no-renames", "-z", &range],
         &[],
         None,
@@ -624,7 +711,7 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
         .collect();
 
     let numstat_out = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["diff", "--numstat", "--no-renames", &range],
         &[],
         None,
@@ -641,15 +728,26 @@ fn compute_worktree_diff_blocking(handle: &WorktreeHandle) -> Result<WorktreeDif
         }
     }
 
+    // Compute tamper-evident `diff_sha256` over the full binary-safe patch so any 1-byte
+    // mutation in a binary file changes the digest, while keeping `unified_diff` readable text.
+    let binary_diff_out = run_git_blocking(
+        &git_root,
+        &["diff", "--binary", "--no-renames", &range],
+        &[],
+        None,
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+    ensure_git_ok(&binary_diff_out, "git diff --binary")?;
+    let diff_sha256 = sha256_hex(&binary_diff_out.stdout);
+
     let diff_out = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["diff", "--no-renames", &range],
         &[],
         None,
         DEFAULT_GIT_TIMEOUT,
     )?;
     ensure_git_ok(&diff_out, "git diff")?;
-    let diff_sha256 = sha256_hex(&diff_out.stdout);
     let unified_diff = truncate_utf8_bytes(&diff_out.stdout, MAX_UNIFIED_DIFF_BYTES);
 
     Ok(WorktreeDiffSummary {
@@ -672,6 +770,7 @@ fn merge_worker_into_main_blocking(
         return Ok(MergeOutcome::NoChanges);
     }
 
+    let git_root = handle.git_root();
     let repo_root = resolve_repo_root(workspace_root)?;
     let git_dir = resolve_git_dir(&repo_root)?;
     let rescue_branch = format!(
@@ -701,9 +800,48 @@ fn merge_worker_into_main_blocking(
         });
     }
 
-    // 2. Check whether ANY changed file diverged concurrently in main relative to `base_sha`.
-    // Comparing against `base_sha` preserves user dirty files that existed at snapshot time
-    // and were NOT subsequently modified in main, while catching concurrent edits on the same file.
+    // 2. Guard against silent staged-index desync: if any worker-modified file has staged
+    // changes in main's index (`git diff --cached`), applying to the working tree would leave
+    // the index stale relative to disk. Preserve the worker commit on the rescue branch instead.
+    let mut staged_conflicts = Vec::new();
+    for chunk in summary.files_changed.chunks(200) {
+        let mut cached_args: Vec<&str> = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--",
+        ];
+        for rel in chunk {
+            cached_args.push(rel.as_str());
+        }
+        let cached_out =
+            run_git_blocking(&repo_root, &cached_args, &[], None, DEFAULT_GIT_TIMEOUT)?;
+        ensure_git_ok(&cached_out, "git diff --cached --name-only")?;
+        for slice in cached_out.stdout.split(|&b| b == 0) {
+            if !slice.is_empty() {
+                staged_conflicts.push(String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+    }
+    if !staged_conflicts.is_empty() {
+        create_rescue_branch(&repo_root, &rescue_branch, &summary.worker_sha)?;
+        return Ok(MergeOutcome::Conflict {
+            conflicting_files: staged_conflicts.clone(),
+            rescue_branch,
+            message: format!(
+                "main repository has staged index changes that would desync from working tree for: {}",
+                staged_conflicts.join(", ")
+            ),
+        });
+    }
+
+    // 3. Check whether ANY changed file diverged concurrently in main relative to `base_sha`.
+    // Comparing via git's clean-filtered diff preserves user dirty files that existed at
+    // snapshot time and respects `core.autocrlf` / `.gitattributes` filters while catching
+    // concurrent edits on the same file.
     let mut conflicting_files = Vec::new();
     for rel in &summary.files_changed {
         if main_file_diverged_from_base(&repo_root, &summary.base_sha, rel)? {
@@ -722,10 +860,10 @@ fn merge_worker_into_main_blocking(
         });
     }
 
-    // 3. Generate binary-safe delta patch and preflight with `git apply --check` BEFORE touching main.
+    // 4. Generate binary-safe delta patch and preflight with `git apply --check` BEFORE touching main.
     let range = format!("{}..{}", summary.base_sha, summary.worker_sha);
     let patch_out = run_git_blocking(
-        &handle.root_dir,
+        &git_root,
         &["diff", "--binary", "--no-renames", &range],
         &[],
         None,
@@ -755,7 +893,7 @@ fn merge_worker_into_main_blocking(
         });
     }
 
-    // 4. Clean preflight passed: apply patch onto main checkout without ever using `git stash`.
+    // 5. Clean preflight passed: apply patch onto main checkout without ever using `git stash`.
     let apply_out = run_git_blocking(
         &repo_root,
         &["apply", "--whitespace=nowarn"],
@@ -804,25 +942,106 @@ fn main_file_diverged_from_base(repo_root: &Path, base_sha: &str, rel_path: &str
         return Ok(true);
     };
 
-    let base_blob = run_git_blocking(
+    // Determine whether `rel_path` is tracked in main's index.
+    let is_tracked = run_git_blocking(
         repo_root,
-        &["cat-file", "blob", &spec],
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            rel_path,
+        ],
+        &[],
+        None,
+        DEFAULT_GIT_TIMEOUT,
+    )?
+    .success;
+
+    if is_tracked {
+        // Use git's own clean-filtered working-tree diff (`git diff --quiet <base_sha> -- <rel>`)
+        // so `core.autocrlf=true` and `.gitattributes` smudge/clean filters never cause false conflicts.
+        let diff_out = run_git_blocking(
+            repo_root,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--quiet",
+                base_sha,
+                "--",
+                rel_path,
+            ],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )?;
+        return match diff_out.code {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => {
+                ensure_git_ok(&diff_out, "git diff --quiet (divergence check)")?;
+                Ok(true)
+            }
+        };
+    }
+
+    // Untracked file captured in `baseWip` (present in `base_sha`, absent from main's index):
+    // compare via git's own clean-filtered object hash (`git hash-object`, no `-w`) so CRLF
+    // and `.gitattributes` filters are handled identically to tracked files.
+    let ls_tree = run_git_blocking(
+        repo_root,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "--full-tree",
+            base_sha,
+            "--",
+            rel_path,
+        ],
         &[],
         None,
         DEFAULT_GIT_TIMEOUT,
     )?;
-    ensure_git_ok(&base_blob, "git cat-file blob (base snapshot)")?;
-
-    let main_bytes = if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&main_path)?;
-        target.to_string_lossy().as_bytes().to_vec()
-    } else if meta.is_file() {
-        std::fs::read(&main_path)?
-    } else {
+    ensure_git_ok(&ls_tree, "git ls-tree (base snapshot)")?;
+    let tree_line = ls_tree.stdout_trimmed();
+    let mut header_parts = tree_line.split_whitespace();
+    let base_mode = header_parts.next().unwrap_or("");
+    let _obj_type = header_parts.next().unwrap_or("");
+    let base_oid = header_parts.next().unwrap_or("");
+    if base_mode.is_empty() || base_oid.is_empty() {
         return Ok(true);
-    };
+    }
 
-    Ok(main_bytes != base_blob.stdout)
+    if meta.file_type().is_symlink() {
+        if base_mode != "120000" {
+            return Ok(true);
+        }
+        let base_blob = run_git_blocking(
+            repo_root,
+            &["cat-file", "blob", &spec],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )?;
+        ensure_git_ok(&base_blob, "git cat-file blob (base symlink)")?;
+        let target = std::fs::read_link(&main_path)?;
+        return Ok(target.to_string_lossy().as_bytes() != base_blob.stdout.as_slice());
+    }
+
+    if !meta.is_file() || base_mode == "120000" {
+        return Ok(true);
+    }
+
+    let disk_hash = run_git_blocking(
+        repo_root,
+        &["hash-object", "--", rel_path],
+        &[],
+        None,
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+    ensure_git_ok(&disk_hash, "git hash-object (divergence check)")?;
+    Ok(disk_hash.stdout_trimmed() != base_oid)
 }
 
 fn create_rescue_branch(repo_root: &Path, rescue_branch: &str, worker_sha: &str) -> Result<()> {
@@ -838,10 +1057,12 @@ fn create_rescue_branch(repo_root: &Path, rescue_branch: &str, worker_sha: &str)
 
 fn cleanup_worktree_blocking(workspace_root: &Path, handle: &WorktreeHandle) -> Result<()> {
     let repo_root = resolve_repo_root(workspace_root)?;
-    let swarm_root = repo_root.join(".arah-agent").join("swarm");
+    let ws_swarm_root = workspace_root.join(".arah-agent").join("swarm");
+    let repo_swarm_root = repo_root.join(".arah-agent").join("swarm");
+    let wt_root = handle.git_root();
 
-    if handle.root_dir.exists() {
-        let wt_str = path_to_str(&handle.root_dir)?;
+    if wt_root.exists() {
+        let wt_str = path_to_str(&wt_root)?;
         let remove_out = run_git_blocking(
             &repo_root,
             &["worktree", "remove", "--force", wt_str],
@@ -849,8 +1070,13 @@ fn cleanup_worktree_blocking(workspace_root: &Path, handle: &WorktreeHandle) -> 
             None,
             DEFAULT_GIT_TIMEOUT,
         )?;
-        if !remove_out.success && handle.root_dir.starts_with(&swarm_root) {
-            let _ = std::fs::remove_dir_all(&handle.root_dir);
+        if !remove_out.success {
+            let norm_wt = normalize_lock_key(&wt_root);
+            let norm_ws_swarm = normalize_lock_key(&ws_swarm_root);
+            let norm_repo_swarm = normalize_lock_key(&repo_swarm_root);
+            if norm_wt.starts_with(&norm_ws_swarm) || norm_wt.starts_with(&norm_repo_swarm) {
+                let _ = std::fs::remove_dir_all(&wt_root);
+            }
         }
     }
 
@@ -875,12 +1101,14 @@ fn cleanup_worktree_blocking(workspace_root: &Path, handle: &WorktreeHandle) -> 
         );
     }
 
-    let owner_path = swarm_root
-        .join(&handle.swarm_id)
-        .join("owners")
-        .join(format!("{}.json", handle.worker_name));
-    if owner_path.exists() {
-        let _ = std::fs::remove_file(&owner_path);
+    for swarm_root in [&ws_swarm_root, &repo_swarm_root] {
+        let owner_path = swarm_root
+            .join(&handle.swarm_id)
+            .join("owners")
+            .join(format!("{}.json", handle.worker_name));
+        if owner_path.exists() {
+            let _ = std::fs::remove_file(&owner_path);
+        }
     }
 
     Ok(())
@@ -891,53 +1119,106 @@ fn sweep_stale_worktrees_blocking(workspace_root: &Path, swarm_id: &str) -> Resu
         Ok(root) => root,
         Err(_) => return Ok(0),
     };
-    let swarm_dir = repo_root.join(".arah-agent").join("swarm").join(swarm_id);
-    let owners_dir = swarm_dir.join("owners");
-    if !owners_dir.exists() {
-        return Ok(0);
+    let mut swarm_dirs = vec![
+        workspace_root
+            .join(".arah-agent")
+            .join("swarm")
+            .join(swarm_id),
+    ];
+    let repo_swarm_dir = repo_root.join(".arah-agent").join("swarm").join(swarm_id);
+    if normalize_lock_key(&repo_swarm_dir) != normalize_lock_key(&swarm_dirs[0]) {
+        swarm_dirs.push(repo_swarm_dir);
     }
 
     let mut swept = 0usize;
-    for entry in std::fs::read_dir(&owners_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+    for swarm_dir in swarm_dirs {
+        let owners_dir = swarm_dir.join("owners");
+        if !owners_dir.exists() {
             continue;
         }
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let marker: WorktreeOwnerMarker = match serde_json::from_str(&raw) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if marker.swarm_id != swarm_id {
-            continue;
-        }
-        if sanitize_identifier("worker_name", &marker.worker_name).is_err() {
-            continue;
-        }
-        if is_owner_process_alive(&marker) {
-            continue;
-        }
+        for entry in std::fs::read_dir(&owners_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let marker: WorktreeOwnerMarker = match serde_json::from_str(&raw) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if marker.swarm_id != swarm_id {
+                continue;
+            }
+            if sanitize_identifier("worker_name", &marker.worker_name).is_err() {
+                continue;
+            }
+            if is_owner_process_alive(&marker) {
+                continue;
+            }
 
-        let handle = WorktreeHandle {
-            swarm_id: marker.swarm_id.clone(),
-            worker_name: marker.worker_name.clone(),
-            isolation: IsolationMode::GitWorktree,
-            root_dir: swarm_dir.join("worktrees").join(&marker.worker_name),
-            branch_name: Some(format!(
-                "arah-swarm/{}/{}",
-                marker.swarm_id, marker.worker_name
-            )),
-            base_sha: None,
-        };
-        cleanup_worktree_blocking(&repo_root, &handle)?;
-        swept += 1;
+            let handle = WorktreeHandle {
+                swarm_id: marker.swarm_id.clone(),
+                worker_name: marker.worker_name.clone(),
+                isolation: IsolationMode::GitWorktree,
+                root_dir: swarm_dir.join("worktrees").join(&marker.worker_name),
+                branch_name: Some(format!(
+                    "arah-swarm/{}/{}",
+                    marker.swarm_id, marker.worker_name
+                )),
+                base_sha: None,
+            };
+            cleanup_worktree_blocking(workspace_root, &handle)?;
+            swept += 1;
+        }
     }
 
     Ok(swept)
+}
+
+fn is_arah_agent_path(path: &str) -> bool {
+    let unquoted = path.trim().trim_matches('"');
+    unquoted
+        .split(['/', '\\'])
+        .any(|segment| segment == ".arah-agent")
+}
+
+fn relative_subdir_in_repo(workspace_root: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
+    let canon_repo = std::fs::canonicalize(repo_root).ok()?;
+    let rel = canon_ws.strip_prefix(&canon_repo).ok()?;
+    if rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(rel.to_path_buf())
+    }
+}
+
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) => {
+                cur = parent;
+                if let Ok(mut canon) = std::fs::canonicalize(cur) {
+                    for seg in tail.into_iter().rev() {
+                        canon.push(seg);
+                    }
+                    return canon;
+                }
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Resolves `candidate` within `root`, rejecting symlink escapes and `..` traversal outside `root`.
@@ -1781,5 +2062,358 @@ mod tests {
                 .any(|(k, v)| k.to_str() == Some("LC_ALL")
                     && v.and_then(|s| s.to_str()) == Some("C"))
         );
+    }
+
+    #[tokio::test]
+    async fn binary_file_one_byte_change_updates_diff_sha256_and_merges_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        let mgr = SwarmWorktreeManager::new(repo);
+        let snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        let handle = mgr
+            .provision_worktree("sw_bin", "bin_worker", Some(&snap))
+            .await
+            .unwrap();
+
+        // Write a binary file (contains NUL and non-UTF8 bytes), compute diff_sha256
+        let mut payload = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0xFF, 0x10, 0x20];
+        std::fs::write(handle.root_dir.join("weights.bin"), &payload).unwrap();
+        let diff1 = mgr.compute_worktree_diff(&handle).await.unwrap();
+        assert_eq!(diff1.files_changed, vec!["weights.bin"]);
+        assert_eq!(diff1.diff_sha256.len(), 64);
+        assert!(
+            !diff1.unified_diff.contains("GIT binary patch"),
+            "unified_diff should stay human-readable text without base85 binary patch payload"
+        );
+
+        // Flip exactly 1 byte in the binary file -> diff_sha256 MUST change!
+        payload[6] ^= 0x01;
+        std::fs::write(handle.root_dir.join("weights.bin"), &payload).unwrap();
+        let diff2 = mgr.compute_worktree_diff(&handle).await.unwrap();
+        assert_eq!(diff2.files_changed, vec!["weights.bin"]);
+        assert_ne!(
+            diff1.diff_sha256, diff2.diff_sha256,
+            "1-byte binary mutation must change diff_sha256"
+        );
+
+        // Merge binary update cleanly onto main and verify exact bytes
+        assert!(matches!(
+            mgr.merge_worker_into_main(&handle).await.unwrap(),
+            MergeOutcome::Merged { .. }
+        ));
+        assert_eq!(
+            std::fs::read(repo.join("weights.bin")).unwrap(),
+            payload,
+            "merged binary bytes on main must match exact worker payload"
+        );
+
+        mgr.cleanup_worktree(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_compute_worktree_diff_calls_do_not_collide_on_index_lock() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        let mgr = SwarmWorktreeManager::new(repo);
+        let snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        let handle = mgr
+            .provision_worktree("sw_conc", "worker_c", Some(&snap))
+            .await
+            .unwrap();
+
+        std::fs::write(handle.root_dir.join("shared.txt"), "concurrent change\n").unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..8usize {
+            let mgr_c = mgr.clone();
+            let h_c = handle.clone();
+            tasks.push(tokio::spawn(async move {
+                std::fs::write(
+                    h_c.root_dir.join(format!("note_{i}.txt")),
+                    format!("content {i}\n"),
+                )
+                .unwrap();
+                mgr_c.compute_worktree_diff(&h_c).await
+            }));
+        }
+
+        for task in tasks {
+            let diff = task.await.unwrap().expect(
+                "concurrent compute_worktree_diff on same worktree must never hit index.lock",
+            );
+            assert_eq!(diff.diff_sha256.len(), 64);
+        }
+
+        mgr.cleanup_worktree(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subdirectory_workspace_excludes_nested_arah_agent_scopes_root_dir_and_merges_cleanly()
+    {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("app.txt"), "v1\n").unwrap();
+        let add = run_git_blocking(repo, &["add", "-A"], &[], None, DEFAULT_GIT_TIMEOUT).unwrap();
+        assert!(add.success);
+        let commit = run_git_blocking(
+            repo,
+            &["commit", "-m", "add sub/app.txt"],
+            &deterministic_author_env(),
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(commit.success);
+
+        // Untracked SQLite WAL/manifests in `/repo/sub/.arah-agent/` MUST be excluded from baseWip!
+        let sub_arah = sub.join(".arah-agent/swarm");
+        std::fs::create_dir_all(&sub_arah).unwrap();
+        std::fs::write(sub_arah.join("state.db"), "sqlite-bytes").unwrap();
+        std::fs::write(sub_arah.join("state.db-wal"), "wal-bytes").unwrap();
+
+        let mgr = SwarmWorktreeManager::new(&sub);
+        let clean_snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        assert!(
+            !clean_snap.had_dirty_changes,
+            "sub/.arah-agent/** must NOT mark baseWip dirty"
+        );
+        assert_eq!(clean_snap.head_sha, clean_snap.wip_commit_sha);
+
+        // Even when `sub/app.txt` IS dirty, `sub/.arah-agent/**` must NOT enter the baseWip tree
+        std::fs::write(sub.join("app.txt"), "v1-dirty\n").unwrap();
+        let dirty_snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        assert!(dirty_snap.had_dirty_changes);
+        let tree_files = run_git_blocking(
+            repo,
+            &["ls-tree", "-r", "--name-only", &dirty_snap.wip_commit_sha],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(tree_files.success);
+        assert!(
+            !tree_files.stdout_str().contains(".arah-agent"),
+            "baseWip tree must exclude sub/.arah-agent/**: {}",
+            tree_files.stdout_str()
+        );
+
+        // Provision worktree: checked out under `sub/.arah-agent/swarm/.../worktrees/w1`,
+        // with `handle.root_dir` scoped to `<wt>/sub` and `handle.git_root()` == `<wt>`.
+        let handle = mgr
+            .provision_worktree("sw_sub", "w1", Some(&dirty_snap))
+            .await
+            .unwrap();
+        let expected_wt = sub.join(".arah-agent/swarm/sw_sub/worktrees/w1");
+        assert_eq!(handle.git_root(), expected_wt);
+        assert_eq!(handle.root_dir, expected_wt.join("sub"));
+        assert_eq!(
+            std::fs::read_to_string(handle.root_dir.join("app.txt")).unwrap(),
+            "v1-dirty\n"
+        );
+        assert!(!handle.root_dir.join(".arah-agent").exists());
+
+        // Worker edits relative to scoped `handle.root_dir` and creates a nested `.arah-agent` file
+        std::fs::write(handle.root_dir.join("app.txt"), "v2-from-worker\n").unwrap();
+        std::fs::write(handle.root_dir.join("added.rs"), "pub const X: i32 = 7;\n").unwrap();
+        std::fs::create_dir_all(handle.root_dir.join(".arah-agent")).unwrap();
+        std::fs::write(handle.root_dir.join(".arah-agent/scratch.wal"), "ignore me").unwrap();
+
+        let diff = mgr.compute_worktree_diff(&handle).await.unwrap();
+        assert_eq!(diff.files_changed, vec!["sub/added.rs", "sub/app.txt"]);
+        assert!(!diff.files_changed.iter().any(|p| p.contains(".arah-agent")));
+
+        // Merge into main cleanly
+        let outcome = mgr.merge_worker_into_main(&handle).await.unwrap();
+        assert!(
+            matches!(outcome, MergeOutcome::Merged { .. }),
+            "expected Merged outcome for subdir workspace, got {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("app.txt")).unwrap(),
+            "v2-from-worker\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("added.rs")).unwrap(),
+            "pub const X: i32 = 7;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub_arah.join("state.db-wal")).unwrap(),
+            "wal-bytes"
+        );
+
+        // Cleanup removes the ENTIRE `<wt>` git worktree checkout root, not just `<wt>/sub`
+        mgr.cleanup_worktree(&handle).await.unwrap();
+        assert!(!handle.root_dir.exists());
+        assert!(!expected_wt.exists());
+    }
+
+    #[tokio::test]
+    async fn crlf_autocrlf_repo_merges_without_false_divergence_conflict() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        let cfg = run_git_blocking(
+            repo,
+            &["config", "core.autocrlf", "true"],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(cfg.success);
+
+        std::fs::write(repo.join("crlf.txt"), b"line1\r\nline2\r\n").unwrap();
+        let add =
+            run_git_blocking(repo, &["add", "crlf.txt"], &[], None, DEFAULT_GIT_TIMEOUT).unwrap();
+        assert!(add.success);
+        let commit = run_git_blocking(
+            repo,
+            &["commit", "-m", "add crlf file"],
+            &deterministic_author_env(),
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(commit.success);
+
+        // Ensure working tree copy has CRLF while committed blob has LF
+        std::fs::write(repo.join("crlf.txt"), b"line1\r\nline2\r\n").unwrap();
+
+        let mgr = SwarmWorktreeManager::new(repo);
+        let snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        let handle = mgr
+            .provision_worktree("sw_crlf", "w_crlf", Some(&snap))
+            .await
+            .unwrap();
+
+        std::fs::write(
+            handle.root_dir.join("crlf.txt"),
+            b"line1\r\nline2\r\nline3\r\n",
+        )
+        .unwrap();
+
+        let outcome = mgr.merge_worker_into_main(&handle).await.unwrap();
+        assert!(
+            matches!(outcome, MergeOutcome::Merged { .. }),
+            "core.autocrlf=true must not trigger false divergence conflict, got {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(repo.join("crlf.txt")).unwrap(),
+            b"line1\r\nline2\r\nline3\r\n"
+        );
+
+        mgr.cleanup_worktree(&handle).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn staged_index_edit_on_same_file_conflicts_with_rescue_branch_and_preserves_index() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        init_test_repo(repo);
+
+        // User stages a change to `shared.txt` BEFORE snapshot (working tree == index == baseWip!)
+        std::fs::write(repo.join("shared.txt"), "alpha\nstaged_by_user\n").unwrap();
+        let stage =
+            run_git_blocking(repo, &["add", "shared.txt"], &[], None, DEFAULT_GIT_TIMEOUT).unwrap();
+        assert!(stage.success);
+        let index_before = std::fs::read(repo.join(".git/index")).unwrap();
+
+        let mgr = SwarmWorktreeManager::new(repo);
+        let snap = mgr.capture_base_wip_snapshot().await.unwrap().unwrap();
+        let handle = mgr
+            .provision_worktree("sw_staged", "w_staged", Some(&snap))
+            .await
+            .unwrap();
+
+        // Worker edits the SAME staged file `shared.txt`
+        std::fs::write(
+            handle.root_dir.join("shared.txt"),
+            "alpha\nstaged_by_user\nworker_addition\n",
+        )
+        .unwrap();
+
+        let outcome = mgr.merge_worker_into_main(&handle).await.unwrap();
+        let rescue_branch = match outcome {
+            MergeOutcome::Conflict {
+                conflicting_files,
+                rescue_branch,
+                message,
+            } => {
+                assert_eq!(conflicting_files, vec!["shared.txt"]);
+                assert_eq!(rescue_branch, "arah-swarm/rescue/sw_staged/w_staged");
+                assert!(
+                    message.contains("staged index"),
+                    "expected staged index desync message, got: {message}"
+                );
+                rescue_branch
+            }
+            other => panic!("expected Conflict for staged file, got {other:?}"),
+        };
+
+        // Main's staged index AND working tree MUST remain 100% untouched!
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "alpha\nstaged_by_user\n"
+        );
+        let staged_blob = run_git_blocking(
+            repo,
+            &["show", ":shared.txt"],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(staged_blob.stdout_str(), "alpha\nstaged_by_user\n");
+
+        // Rescue branch preserves worker's commit even after cleanup
+        mgr.cleanup_worktree(&handle).await.unwrap();
+        let rescue_check = run_git_blocking(
+            repo,
+            &["rev-parse", "--verify", &rescue_branch],
+            &[],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        assert!(rescue_check.success);
+
+        // Meanwhile, a worker touching an UNRELATED file (`tracked.txt`) MUST still merge cleanly
+        // even while `shared.txt` remains staged in main's index!
+        let unrelated = mgr
+            .provision_worktree("sw_staged", "w_other", Some(&snap))
+            .await
+            .unwrap();
+        std::fs::write(
+            unrelated.root_dir.join("tracked.txt"),
+            "line1\nfrom_other\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.merge_worker_into_main(&unrelated).await.unwrap(),
+            MergeOutcome::Merged { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "line1\nfrom_other\n"
+        );
+        assert_eq!(
+            std::fs::read(repo.join(".git/index")).unwrap(),
+            index_before
+        );
+        mgr.cleanup_worktree(&unrelated).await.unwrap();
     }
 }

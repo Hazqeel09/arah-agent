@@ -728,7 +728,12 @@ impl Plugin for CoreBuiltinsPlugin {
                                 .unwrap_or(path)
                                 .to_string_lossy()
                                 .replace('\\', "/");
-                            for (idx, line) in text.lines().enumerate() {
+                            for (idx, raw_line) in text.lines().enumerate() {
+                                let line = if idx == 0 {
+                                    raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+                                } else {
+                                    raw_line
+                                };
                                 if re.is_match(line) {
                                     let lineno = idx + 1;
                                     let tag = compute_line_tag(line);
@@ -1251,6 +1256,7 @@ impl Plugin for CoreBuiltinsPlugin {
         {
             let vfs = Arc::clone(&svc.vfs);
             let tape = Arc::clone(&svc.tape);
+            let swarm_opt = svc.swarm.clone();
             pipe.register_tool(
                 ToolSpec {
                     name: "context_manage".into(),
@@ -1276,6 +1282,7 @@ impl Plugin for CoreBuiltinsPlugin {
                 Arc::new(move |args| {
                     let vfs = Arc::clone(&vfs);
                     let tape = Arc::clone(&tape);
+                    let swarm_opt = swarm_opt.clone();
                     Box::pin(async move {
                         let action = args
                             .get("action")
@@ -1356,6 +1363,9 @@ impl Plugin for CoreBuiltinsPlugin {
                                     .and_then(Value::as_str)
                                     .map(str::trim)
                                     .filter(|v| !v.is_empty());
+                                let swarm_anchor = swarm_opt
+                                    .as_ref()
+                                    .and_then(|s| s.render_active_swarm_anchor());
                                 let build_payload = |before_len: usize,
                                                      before_tokens: usize,
                                                      uids: &[String]|
@@ -1374,6 +1384,12 @@ impl Plugin for CoreBuiltinsPlugin {
                                             "\nLive non-Markov tape UIDs: {}",
                                             uids.join(", ")
                                         ));
+                                    }
+                                    if let Some(ref anchor) = swarm_anchor
+                                        && !summary.contains(anchor.as_str())
+                                    {
+                                        summary.push('\n');
+                                        summary.push_str(anchor);
                                     }
                                     let after_tokens =
                                         arah_core::ContextManager::estimate_tokens(&summary) + 4;
@@ -1453,8 +1469,8 @@ impl Plugin for CoreBuiltinsPlugin {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["get", "set", "update_checklist", "complete", "block", "pause", "resume"],
-                                "description": "Goal state action to perform"
+                                "enum": ["get", "set", "update_checklist", "set_checklist", "complete", "block", "pause", "resume"],
+                                "description": "Goal state action to perform ('set_checklist' is an alias for 'update_checklist')"
                             },
                             "objective": {
                                 "type": "string",
@@ -1466,7 +1482,7 @@ impl Plugin for CoreBuiltinsPlugin {
                             },
                             "checklist": {
                                 "type": "array",
-                                "description": "Acceptance checklist items for action='update_checklist'",
+                                "description": "Acceptance checklist items for action='update_checklist' (alias: 'set_checklist')",
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -1540,7 +1556,7 @@ impl Plugin for CoreBuiltinsPlugin {
                                 let rec = store.set_objective(objective, max_rounds)?;
                                 wrap_record(&rec)
                             }
-                            "update_checklist" => {
+                            "update_checklist" | "set_checklist" => {
                                 let list_val = args.get("checklist").ok_or_else(|| {
                                     ArahError::Runtime(
                                         "goal action='update_checklist' requires 'checklist' array"
@@ -1611,7 +1627,7 @@ impl Plugin for CoreBuiltinsPlugin {
                                 }
                             }
                             other => Err(ArahError::Runtime(format!(
-                                "unknown goal action '{other}' (expected get|set|update_checklist|complete|block|pause|resume)"
+                                "unknown goal action '{other}' (expected get|set|update_checklist|set_checklist|complete|block|pause|resume)"
                             ))),
                         }
                     })
@@ -2222,6 +2238,7 @@ impl Plugin for CoreBuiltinsPlugin {
             let swarm_opt = svc.swarm.clone();
             let prov_cfg = config.provider.clone();
             let prov_factory = svc.provider_factory.clone();
+            let wt_kernels = Arc::clone(&worktree_kernels);
             pipe.register_tool(
                 ToolSpec {
                     name: "swarm".into(),
@@ -2349,6 +2366,7 @@ impl Plugin for CoreBuiltinsPlugin {
                     let swarm_opt = swarm_opt.clone();
                     let prov_cfg = prov_cfg.clone();
                     let prov_factory = prov_factory.clone();
+                    let wt_kernels = Arc::clone(&wt_kernels);
                     Box::pin(async move {
                         let Some(swarm) = swarm_opt.as_ref() else {
                             return Err(ArahError::Orchestration(
@@ -2480,6 +2498,12 @@ impl Plugin for CoreBuiltinsPlugin {
                                     .get("timeout_s")
                                     .and_then(Value::as_f64)
                                     .filter(|s| s.is_finite() && *s > 0.0);
+                                // `CoreServices::provider_factory` is a 0-arg factory without a
+                                // live mutable `ProviderConfig` handle, so explicit `model`
+                                // overrides clone the mounted `config.provider` and apply the
+                                // requested model name, while default spawns call
+                                // `provider_factory` to pick up live `/login`, `/model`, and
+                                // BYOS state.
                                 let provider = if let Some(ref model_name) = model_override {
                                     let mut override_cfg = prov_cfg.clone();
                                     override_cfg.model = model_name.clone();
@@ -2632,11 +2656,41 @@ impl Plugin for CoreBuiltinsPlugin {
                                 Ok(serde_json::to_value(diff)?)
                             }
                             "verify" => {
-                                // Security invariant: ALWAYS derive verifier_actor from task-local
-                                // actor context (never trust caller-supplied verifier identity).
-                                let verifier_actor = current_swarm_actor()
-                                    .map(|c| c.actor)
-                                    .unwrap_or_else(|| "coordinator".to_string());
+                                // Security invariant: ALWAYS derive verifier identity from
+                                // task-local actor context (never trust caller-supplied verifier
+                                // parameters) AND prevent Coordinator LLM self-rubber-stamping.
+                                // Only an independent read-only Verifier or Reviewer worker may
+                                // call `swarm(action="verify")` through the LLM tool (humans can
+                                // still verify explicitly via CLI/RPC `swarm.verify`).
+                                let worker_hint = args
+                                    .get("worker")
+                                    .or_else(|| args.get("worker_name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("<author>");
+                                let verifier_actor = match current_swarm_actor() {
+                                    Some(ctx)
+                                        if matches!(
+                                            ctx.role,
+                                            SwarmWorkerRole::Verifier | SwarmWorkerRole::Reviewer
+                                        ) =>
+                                    {
+                                        ctx.actor
+                                    }
+                                    Some(ctx) => {
+                                        return Err(ArahError::Security(format!(
+                                            "swarm action='verify' is restricted to independent verifier/reviewer workers (caller '{}' has role '{}'): spawn an independent read-only verifier worker with swarm(action=\"spawn\", role=\"verifier\", target_worker=\"{worker_hint}\", brief=...) to inspect the diff, run checks, and call swarm(action=\"verify\").",
+                                            ctx.actor,
+                                            ctx.role.as_str()
+                                        )));
+                                    }
+                                    None => {
+                                        return Err(ArahError::Security(format!(
+                                            "swarm action='verify' cannot be called directly by the coordinator LLM: spawn an independent read-only verifier worker (e.g. swarm(action=\"spawn\", role=\"verifier\", target_worker=\"{worker_hint}\", brief=...)) to inspect the diff, run checks, and call swarm(action=\"verify\")."
+                                        )));
+                                    }
+                                };
                                 let worker = args
                                     .get("worker")
                                     .or_else(|| args.get("worker_name"))
@@ -2698,6 +2752,27 @@ impl Plugin for CoreBuiltinsPlugin {
                                 let snap = swarm
                                     .stop_swarm(swarm_id, false, cleanup_worktrees)
                                     .await?;
+                                let stopped_prefix = format!("swarm:{}:", snap.manifest.swarm_id);
+                                let to_shutdown: Vec<Arc<WorkerKernel>> = {
+                                    let mut map = wt_kernels.lock().await;
+                                    let remove_keys: Vec<(PathBuf, String)> = map
+                                        .keys()
+                                        .filter(|(dir, scoped)| {
+                                            scoped.starts_with(&stopped_prefix) || !dir.is_dir()
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let mut removed = Vec::with_capacity(remove_keys.len());
+                                    for key in remove_keys {
+                                        if let Some(kernel) = map.remove(&key) {
+                                            removed.push(kernel);
+                                        }
+                                    }
+                                    removed
+                                };
+                                for kernel in to_shutdown {
+                                    let _ = kernel.shutdown().await;
+                                }
                                 Ok(status_snapshot_to_json(&snap))
                             }
                             other => Err(ArahError::Orchestration(format!(
@@ -3382,6 +3457,55 @@ mod tests {
                 .is_some_and(|e| e.contains("proof-carrying merge gate blocked"))
         );
 
+        // Coordinator LLM MUST NOT self-rubber-stamp `swarm(action="verify")` directly.
+        let coord_verify_denied = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "verify",
+                "worker": "author_one",
+                "passed": true,
+                "notes": "Coordinator self-approval attempt"
+            }),
+        )
+        .await;
+        assert!(!coord_verify_denied.ok);
+        assert!(
+            coord_verify_denied
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("spawn an independent read-only verifier worker")),
+            "unexpected coordinator verify error: {:?}",
+            coord_verify_denied.error
+        );
+
+        // An Author worker MUST ALSO be rejected from calling `swarm(action="verify")`.
+        let author_ctx = SwarmActorContext {
+            swarm_id: init_res.output["swarm_id"].as_str().unwrap().to_string(),
+            actor: "author_two".to_string(),
+            role: SwarmWorkerRole::Author,
+            read_only: false,
+            worktree_root: ws.clone(),
+            isolation: IsolationMode::SharedWorkspaceWithLeases,
+        };
+        let pipe_a = Arc::clone(&svc.pipeline);
+        let author_verify_denied =
+            scope_swarm_execution(Some(ws.clone()), Some(author_ctx), async move {
+                call_tool(
+                    &pipe_a,
+                    "swarm",
+                    json!({
+                        "action": "verify",
+                        "worker": "author_one",
+                        "passed": true,
+                        "notes": "Peer author approval attempt"
+                    }),
+                )
+                .await
+            })
+            .await;
+        assert!(!author_verify_denied.ok);
+
         // Verify from independent verifier context (ignoring spoofed verifier parameter).
         let verifier_ctx = SwarmActorContext {
             swarm_id: init_res.output["swarm_id"].as_str().unwrap().to_string(),
@@ -3522,5 +3646,129 @@ mod tests {
 
         ctx.dispose().await.unwrap();
         svc.workers.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn goal_set_checklist_alias_grep_bom_and_context_compact_swarm_anchor() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("builtins_ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("bom_file.rs"),
+            "\u{feff}pub fn bom_first_line() -> usize { 1 }\npub fn second_line() -> usize { 2 }\n",
+        )
+        .unwrap();
+
+        let (ctx, svc) = mount_core_builtins(&ws, true, None).await;
+
+        // 1. `goal(action="set_checklist")` works seamlessly as an alias for `update_checklist`.
+        let set_goal = call_tool(
+            &svc.pipeline,
+            "goal",
+            json!({ "action": "set", "objective": "Ship clean release" }),
+        )
+        .await;
+        assert!(set_goal.ok, "goal set failed: {:?}", set_goal.error);
+        let set_cl = call_tool(
+            &svc.pipeline,
+            "goal",
+            json!({
+                "action": "set_checklist",
+                "checklist": [
+                    { "id": "c1", "description": "Tests pass", "done": false }
+                ]
+            }),
+        )
+        .await;
+        assert!(set_cl.ok, "goal set_checklist failed: {:?}", set_cl.error);
+        assert_eq!(set_cl.output["checklist"][0]["id"], "c1");
+
+        // 2. `grep_search` strips UTF-8 BOM on line 1 so line-1 tag matches HashlineEditor.
+        let grep_res = call_tool(
+            &svc.pipeline,
+            "grep_search",
+            json!({ "pattern": "^pub fn bom_first_line" }),
+        )
+        .await;
+        assert!(grep_res.ok, "grep_search failed: {:?}", grep_res.error);
+        assert_eq!(grep_res.output["count"], 1);
+        let grep_tag = grep_res.output["matches"][0]["tag"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            grep_tag,
+            compute_line_tag("pub fn bom_first_line() -> usize { 1 }")
+        );
+
+        let edit_res = call_tool(
+            &svc.pipeline,
+            "hashline_edit",
+            json!({
+                "path": "bom_file.rs",
+                "edits": [{
+                    "start_line": 1,
+                    "start_tag": grep_tag,
+                    "new_lines": ["pub fn bom_first_line() -> usize { 42 }"]
+                }]
+            }),
+        )
+        .await;
+        assert!(
+            edit_res.ok,
+            "hashline_edit using grep_search BOM line-1 tag failed: {:?}",
+            edit_res.error
+        );
+
+        // 3. `context_manage(action="compact_now")` appends `<active_swarm>` anchor when swarm active.
+        let sess = Arc::new(RwLock::new(
+            arah_core::SessionStore::open_or_create(
+                ws.join(".arah-agent/sessions"),
+                Some("sess_compact_anchor"),
+                "Swarm compaction test",
+            )
+            .unwrap(),
+        ));
+        svc.vfs.attach_session(Arc::clone(&sess));
+
+        let init_swarm = call_tool(
+            &svc.pipeline,
+            "swarm",
+            json!({
+                "action": "init",
+                "goal": "Preserve swarm anchor across compaction",
+                "use_worktrees": false
+            }),
+        )
+        .await;
+        assert!(init_swarm.ok, "swarm init failed: {:?}", init_swarm.error);
+
+        let compact_res = call_tool(
+            &svc.pipeline,
+            "context_manage",
+            json!({
+                "action": "compact_now",
+                "summary": "Condensed prior work."
+            }),
+        )
+        .await;
+        assert!(
+            compact_res.ok,
+            "context_manage compact_now failed: {:?}",
+            compact_res.error
+        );
+        let persisted_summary = compact_res.output["summary"].as_str().unwrap_or_default();
+        assert!(
+            persisted_summary.contains("<active_swarm"),
+            "compaction summary must preserve <active_swarm> anchor, got: {persisted_summary}"
+        );
+        assert!(
+            persisted_summary.contains("Preserve swarm anchor across compaction"),
+            "compaction summary must include active swarm goal, got: {persisted_summary}"
+        );
+
+        let stop_res = call_tool(&svc.pipeline, "swarm", json!({ "action": "stop" })).await;
+        assert!(stop_res.ok);
+        ctx.dispose().await.unwrap();
     }
 }

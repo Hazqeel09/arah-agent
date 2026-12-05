@@ -71,11 +71,12 @@ fn matches_pricing_family(leaf: &str, family: &str) -> bool {
 /// or local/BYOS providers so resource meters never fabricate fake charges).
 pub fn lookup_model_pricing(provider_name: &str, model: &str) -> Option<ModelPricing> {
     let p = provider_name.trim().to_ascii_lowercase();
-    if p == "ollama"
-        || p == "mock"
-        || p.starts_with("sub:")
+    let base = p.split('/').next().unwrap_or(&p).trim();
+    if base == "ollama"
+        || base == "mock"
+        || base.starts_with("sub:")
         || matches!(
-            p.as_str(),
+            base,
             "antigravity"
                 | "agy"
                 | "codex"
@@ -2463,5 +2464,29 @@ impl LlmProvider for AnthropicProvider {
             },
             usage,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_qualified_byos_aliases_return_zero_pricing() {
+        assert!(
+            lookup_model_pricing("opencode/anthropic/claude-sonnet-4-5", "claude-sonnet-4-5")
+                .is_none()
+        );
+        assert!(lookup_model_pricing("opencode/default", "gpt-5").is_none());
+        assert!(lookup_model_pricing("codex/o3", "o3").is_none());
+        assert!(
+            lookup_model_pricing(
+                "sub:opencode/anthropic/claude-sonnet-4-5",
+                "claude-sonnet-4-5"
+            )
+            .is_none()
+        );
+        assert!(lookup_model_pricing("openrouter", "anthropic/claude-sonnet-4-5").is_some());
+        assert!(lookup_model_pricing("anthropic", "claude-sonnet-4-5").is_some());
     }
 }

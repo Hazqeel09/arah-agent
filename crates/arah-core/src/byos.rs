@@ -12,6 +12,7 @@
 //! - Strictly passive `probe_all_byos_clis()` (PATH + local file existence only; never launches CLIs).
 //! - Every child process uses `kill_on_drop(true)`, bounded stderr draining, and cooperative `AbortSignal`.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -437,15 +438,28 @@ pub fn probe_all_byos_clis() -> Vec<ByosProbeReport> {
         .collect()
 }
 
-/// Resolves the effective model override from `config.model` or an inline `sub:<kind>/<model>` target.
+/// Resolves the effective model override by prioritizing an inline `sub:<kind>/<model>` target
+/// FIRST, then falling back to `config.model` (ignoring `"default"` and the non-BYOS
+/// `ProviderConfig::default().model` value `"deepseek-chat"` when `config.name` is a BYOS target).
 fn resolve_effective_model(config: &ProviderConfig) -> Option<String> {
-    let cfg_model = config.model.trim();
-    if !cfg_model.is_empty() && cfg_model != "default" {
-        return Some(cfg_model.to_string());
+    let parsed = ByosKind::parse_target(&config.name);
+    if let Some((_, Some(inline))) = parsed.as_ref() {
+        let m = inline.trim();
+        if m.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        if !m.is_empty() {
+            return Some(m.to_string());
+        }
     }
-    ByosKind::parse_target(&config.name)
-        .and_then(|(_, model)| model)
-        .filter(|m| !m.is_empty() && m != "default")
+    let cfg_model = config.model.trim();
+    if cfg_model.is_empty() || cfg_model.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if parsed.is_some() && cfg_model.eq_ignore_ascii_case("deepseek-chat") {
+        return None;
+    }
+    Some(cfg_model.to_string())
 }
 
 /// Builds the official BYOS subscription `LlmProvider` for `kind` pinned to `workspace`
@@ -642,6 +656,53 @@ fn kill_child_gracefully(child: &mut Child) {
 }
 
 const MAX_BYOS_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+
+fn extract_acp_tool_update_content(val: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    match val {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                parts.push(s.clone());
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(t) = obj.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                parts.push(t.to_string());
+            } else if let Some(inner) = obj.get("content")
+                && let Some(t) = extract_acp_tool_update_content(inner)
+            {
+                parts.push(t);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(t) = item
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .or_else(|| item.as_str())
+                {
+                    if !t.trim().is_empty() {
+                        parts.push(t.to_string());
+                    }
+                } else if item.get("type").and_then(Value::as_str) == Some("diff")
+                    && let Some(path) = item.get("path").and_then(Value::as_str)
+                {
+                    parts.push(format!("diff: {path}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
 
 fn format_byos_tool_output(raw: Option<String>) -> (Option<String>, Option<String>, usize) {
     let Some(full) = raw.filter(|s| !s.is_empty()) else {
@@ -1078,6 +1139,32 @@ impl LlmProvider for AcpSubscriptionProvider {
                             continue;
                         }
                         if msg.get("id").and_then(Value::as_i64) == Some(cid) {
+                            if let Some(err) = msg.get("error") {
+                                let err_code = err.get("code").and_then(Value::as_i64);
+                                let err_msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let err_lc = err.to_string().to_ascii_lowercase();
+                                let is_method_unsupported = err_code == Some(-32601)
+                                    || err_lc.contains("method not found")
+                                    || err_lc.contains("unknown method");
+                                if cfg_id == "model" && !is_method_unsupported {
+                                    kill_child_gracefully(&mut child);
+                                    let detail = if !err_msg.is_empty() {
+                                        err_msg.to_string()
+                                    } else {
+                                        err.to_string()
+                                    };
+                                    return Err(ArahError::Runtime(format!(
+                                        "ACP session/set_config_option rejected model '{cfg_val}': {detail}. Supply a valid model ID for {} or omit the model override to use the CLI default.",
+                                        self.kind.display_name()
+                                    )));
+                                }
+                                eprintln!(
+                                    "[arah-agent] warning: ACP session/set_config_option({cfg_id}={cfg_val}) returned error: {err}"
+                                );
+                            }
                             break;
                         }
                     }
@@ -1113,6 +1200,7 @@ impl LlmProvider for AcpSubscriptionProvider {
         let mut thinking = String::new();
         let mut finish_reason = "stop".to_string();
         let mut completed = false;
+        let mut tool_call_names: HashMap<String, String> = HashMap::new();
 
         loop {
             let Some(n) = read_line_abortable(&mut reader, &mut line, &mut abort, timeout).await?
@@ -1182,14 +1270,16 @@ impl LlmProvider for AcpSubscriptionProvider {
                         }
                     }
                     "tool_call" => {
+                        let call_id = upd["toolCallId"].as_str().unwrap_or("acp_tool").to_string();
+                        let name = upd["title"]
+                            .as_str()
+                            .or_else(|| upd["name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tool")
+                            .to_string();
+                        tool_call_names.insert(call_id.clone(), name.clone());
                         if let Some(sink) = &on_event {
-                            let call_id =
-                                upd["toolCallId"].as_str().unwrap_or("acp_tool").to_string();
-                            let name = upd["title"]
-                                .as_str()
-                                .or_else(|| upd["name"].as_str())
-                                .unwrap_or("tool")
-                                .to_string();
                             let raw_in = &upd["rawInput"];
                             let args_preview = if let Some(s) = raw_in.as_str() {
                                 s.chars().take(160).collect()
@@ -1210,39 +1300,43 @@ impl LlmProvider for AcpSubscriptionProvider {
                         }
                     }
                     "tool_call_update" => {
+                        let call_id = upd["toolCallId"].as_str().unwrap_or("acp_tool").to_string();
+                        let upd_name = upd["title"]
+                            .as_str()
+                            .or_else(|| upd["name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(n) = upd_name {
+                            tool_call_names.insert(call_id.clone(), n.to_string());
+                        }
                         let status = upd["status"].as_str().unwrap_or_default();
-                        if matches!(status, "completed" | "failed")
-                            && let Some(sink) = &on_event
-                        {
-                            let call_id =
-                                upd["toolCallId"].as_str().unwrap_or("acp_tool").to_string();
-                            let name = upd["title"]
-                                .as_str()
-                                .or_else(|| upd["name"].as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            let raw_out = &upd["rawOutput"];
-                            let raw_text = if !raw_out.is_null() {
-                                let formatted =
-                                    format_tool_output_for_display(&name, raw_out, None);
-                                (!formatted.is_empty()).then_some(formatted)
-                            } else {
-                                None
-                            };
-                            let (output_preview, output_full, output_lines) =
-                                format_byos_tool_output(raw_text);
-                            sink(StreamEvent::ToolEnd {
-                                call_id,
-                                name,
-                                ok: status == "completed",
-                                blocked_by: None,
-                                elapsed_ms: 0,
-                                summary: status.to_string(),
-                                diff: None,
-                                output_preview,
-                                output_full,
-                                output_lines,
-                            });
+                        if matches!(status, "completed" | "failed") {
+                            let stored = tool_call_names.remove(&call_id);
+                            let name = upd_name
+                                .map(ToString::to_string)
+                                .or(stored)
+                                .unwrap_or_else(|| "tool".to_string());
+                            if let Some(sink) = &on_event {
+                                let raw_out = &upd["rawOutput"];
+                                let raw_text = (!raw_out.is_null())
+                                    .then(|| format_tool_output_for_display(&name, raw_out, None))
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| extract_acp_tool_update_content(&upd["content"]));
+                                let (output_preview, output_full, output_lines) =
+                                    format_byos_tool_output(raw_text);
+                                sink(StreamEvent::ToolEnd {
+                                    call_id,
+                                    name,
+                                    ok: status == "completed",
+                                    blocked_by: None,
+                                    elapsed_ms: 0,
+                                    summary: status.to_string(),
+                                    diff: None,
+                                    output_preview,
+                                    output_full,
+                                    output_lines,
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -2352,5 +2446,58 @@ mod tests {
             .expect("reply for edit tool");
         assert_eq!(edit_reply["result"]["outcome"]["outcome"], "selected");
         assert_eq!(edit_reply["result"]["outcome"]["optionId"], "reject");
+    }
+
+    #[test]
+    fn resolve_effective_model_prioritizes_inline_and_skips_stale_deepseek_default() {
+        // Inline target model wins over stale config.model (even non-default)
+        let cfg_inline = ProviderConfig {
+            name: "sub:opencode/anthropic/claude-sonnet-4-5".to_string(),
+            model: "deepseek-chat".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            resolve_effective_model(&cfg_inline).as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+
+        let cfg_inline_override = ProviderConfig {
+            name: "opencode/openai/gpt-5".to_string(),
+            model: "stale-other-model".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            resolve_effective_model(&cfg_inline_override).as_deref(),
+            Some("openai/gpt-5")
+        );
+
+        // Stale non-BYOS ProviderConfig::default().model ("deepseek-chat") is NOT forwarded to BYOS
+        let cfg_default_stale = ProviderConfig {
+            name: "sub:opencode".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(cfg_default_stale.model, "deepseek-chat");
+        assert_eq!(resolve_effective_model(&cfg_default_stale), None);
+
+        // Explicit real model in config.model IS forwarded when no inline model is given
+        let cfg_explicit = ProviderConfig {
+            name: "sub:opencode".to_string(),
+            model: "anthropic/claude-opus-4-6".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            resolve_effective_model(&cfg_explicit).as_deref(),
+            Some("anthropic/claude-opus-4-6")
+        );
+
+        // Content array extraction for ACP tool_call_update
+        let acp_content = json!([
+            {"type": "content", "content": {"type": "text", "text": "line 1 output"}},
+            {"type": "content", "content": {"type": "text", "text": "line 2 output"}}
+        ]);
+        assert_eq!(
+            extract_acp_tool_update_content(&acp_content).as_deref(),
+            Some("line 1 output\nline 2 output")
+        );
     }
 }
