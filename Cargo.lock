@@ -117,7 +117,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arah-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "arah-config",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "arah-config"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "arah-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arah-config",
  "arah-kernel",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "arah-kernel"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arah-config",
  "arah-types",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "arah-plugins"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arah-config",
  "arah-core",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "arah-remote"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes-gcm",
  "arah-config",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "arah-runtime"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arah-config",
  "arah-tape",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "arah-tape"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "arah-types",
  "async-trait",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "arah-tui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "crossterm",
  "serde",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "arah-types"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde",
  "serde_json",
