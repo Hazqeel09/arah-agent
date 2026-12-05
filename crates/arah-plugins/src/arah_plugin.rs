@@ -4111,7 +4111,7 @@ impl ReportGuardMatchers {
             ))
             .expect("valid regex"),
             shell_cp_mv_dir_re: Regex::new(&format!(
-                r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?\s+["']?(?:[^\s"'|;&>]*[/\\])?({REPORT_BASENAME_PATTERN})["']?\s+["']?(\.(?:/|\\)?|[^\s"'|;&>]+[/\\])["']?(?:\s+2>&1|\s+\d*>>?\S+)*\s*(?:[;&|\n]|$)"#
+                r#"(?i)\b(?:cp|mv|install)\b[^\n;&|]*?\s+["']?(?:[^\s"'|;&>]*[/\\])?({REPORT_BASENAME_PATTERN})["']?(?:\s+[^\s|;&>]+)*\s+["']?([^\s"'|;&>]+)["']?(?:\s+2>&1|\s+\d*>>?\s*\S+)*\s*(?:[;&|\n]|$)"#
             ))
             .expect("valid regex"),
             shell_cp_mv_target_dir_re: Regex::new(&format!(
@@ -4135,7 +4135,7 @@ impl ReportGuardMatchers {
             ))
             .expect("valid regex"),
             py_shutil_dir_re: Regex::new(&format!(
-                r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](?:[^"'\n]*[/\\])?({REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](\.(?:/|\\)?|[^"'\n]+[/\\])["']"#
+                r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](?:[^"'\n]*[/\\])?({REPORT_BASENAME_PATTERN})["']\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']([^"'\n]+)["']"#
             ))
             .expect("valid regex"),
             py_path_rename_re: Regex::new(&format!(
@@ -4177,6 +4177,9 @@ impl ReportGuardMatchers {
         if let Some(found) = self.py_shutil_dir_re.captures_iter(code).find_map(|cap| {
             let base = cap.get(1)?.as_str();
             let dir = cap.get(2)?.as_str();
+            if !is_dir_dest_for_report_move(dir, workspace_root) {
+                return None;
+            }
             let dest = join_dir_and_basename(dir, base);
             (!is_excluded_non_report_path(&dest, workspace_root)).then_some(dest)
         }) {
@@ -4185,14 +4188,11 @@ impl ReportGuardMatchers {
         self.py_var_path_re.captures_iter(code).find_map(|cap| {
             let var = cap.get(1)?.as_str();
             let path = cap.get(2)?.as_str();
+            let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if let Some(dest) = python_moves_var_to_dir(code, var, base, workspace_root) {
+                return Some(dest);
+            }
             if is_excluded_non_report_path(path, workspace_root) {
-                if let Some(dest_dir) = python_moves_var_to_dir(code, var) {
-                    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                    let dest = join_dir_and_basename(&dest_dir, base);
-                    if !is_excluded_non_report_path(&dest, workspace_root) {
-                        return Some(dest);
-                    }
-                }
                 return None;
             }
             python_writes_var(code, var).then(|| path.to_string())
@@ -4217,7 +4217,8 @@ impl ReportGuardMatchers {
             .filter_map(|cap| {
                 let base = cap.get(1)?.as_str();
                 let dir = cap.get(2)?.as_str();
-                Some(join_dir_and_basename(dir, base))
+                is_dir_dest_for_report_move(dir, workspace_root)
+                    .then(|| join_dir_and_basename(dir, base))
             })
             .chain(
                 self.shell_cp_mv_target_dir_re
@@ -4254,16 +4255,49 @@ fn python_writes_var(code: &str, var: &str) -> bool {
     Regex::new(&write_pat).is_ok_and(|re| re.is_match(code))
 }
 
-fn python_moves_var_to_dir(code: &str, var: &str) -> Option<String> {
+fn is_dir_dest_for_report_move(dest: &str, workspace_root: &Path) -> bool {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("\\.")
+        || trimmed.ends_with("/..")
+        || trimmed.ends_with("\\..")
+    {
+        return true;
+    }
+    if workspace_root.join(trimmed).is_dir() {
+        return true;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    !base.is_empty() && Path::new(base).extension().is_none()
+}
+
+fn python_moves_var_to_dir(
+    code: &str,
+    var: &str,
+    src_basename: &str,
+    workspace_root: &Path,
+) -> Option<String> {
     let v = regex::escape(var);
     let pat = format!(
-        r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?{v}\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["'](\.(?:/|\\)?|[^"'\n]+[/\\])["']"#
+        r#"(?is)\bshutil\.(?:copy|copy2|move)\s*\(\s*(?:src\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?{v}\s*\)?\s*,\s*(?:dst\s*=\s*)?(?:(?:pathlib\.)?Path\s*\(\s*)?[rfbuRFBU]*["']([^"'\n]+)["']"#
     );
-    Regex::new(&pat)
-        .ok()
-        .and_then(|re| re.captures(code))
-        .and_then(|cap| cap.get(1))
-        .map(|m| m.as_str().to_string())
+    Regex::new(&pat).ok().and_then(|re| {
+        re.captures_iter(code).find_map(|cap| {
+            let dir = cap.get(1)?.as_str();
+            if !is_dir_dest_for_report_move(dir, workspace_root) {
+                return None;
+            }
+            let dest = join_dir_and_basename(dir, src_basename);
+            (!is_excluded_non_report_path(&dest, workspace_root)).then_some(dest)
+        })
+    })
 }
 
 fn normalize_lexical_path(raw: &str) -> (String, bool) {
@@ -4305,45 +4339,46 @@ fn workspace_relative_normalized(path: &str, workspace_root: &Path) -> Option<St
         return None;
     }
     let is_abs = Path::new(path).is_absolute() || norm.starts_with('/');
+    if let Ok(ws_canon_path) = fs::canonicalize(workspace_root) {
+        let ws_canon_str = normalize_lexical_path(&ws_canon_path.to_string_lossy()).0;
+        let mut cur = if is_abs {
+            PathBuf::from("/")
+        } else {
+            ws_canon_path.clone()
+        };
+        for seg in path.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    cur.pop();
+                    if let Ok(c) = fs::canonicalize(&cur) {
+                        cur = c;
+                    }
+                }
+                other => {
+                    cur.push(other);
+                    match fs::canonicalize(&cur) {
+                        Ok(c) => cur = c,
+                        Err(_) => {
+                            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+                            {
+                                // Fail closed on dangling/cyclic symlinks: never exclude.
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let canon_str = normalize_lexical_path(&cur.to_string_lossy()).0;
+        return strip_abs_dir_prefix(&canon_str, &ws_canon_str).map(str::to_string);
+    }
+    // Fallback when `workspace_root` does not exist on disk (e.g., synthetic unit-test paths).
     if !is_abs {
         return Some(norm);
     }
     let ws_lex = normalize_lexical_path(&workspace_root.to_string_lossy()).0;
-    if let Some(rel) = strip_abs_dir_prefix(&norm, &ws_lex) {
-        return Some(rel.to_string());
-    }
-    let ws_canon = fs::canonicalize(workspace_root)
-        .ok()
-        .map(|p| normalize_lexical_path(&p.to_string_lossy()).0);
-    if let Some(ref c) = ws_canon {
-        if let Some(rel) = strip_abs_dir_prefix(&norm, c) {
-            return Some(rel.to_string());
-        }
-        // Canonicalize the longest existing ancestor of `norm` to handle symlinked workspace paths
-        let mut existing = Path::new(&norm);
-        let mut tail: Vec<OsString> = Vec::new();
-        while !existing.exists() {
-            let Some(name) = existing.file_name() else {
-                break;
-            };
-            tail.push(name.to_os_string());
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => break,
-            }
-        }
-        if let Ok(mut canon_path) = fs::canonicalize(existing) {
-            for seg in tail.into_iter().rev() {
-                canon_path.push(seg);
-            }
-            let canon_str = normalize_lexical_path(&canon_path.to_string_lossy()).0;
-            if let Some(rel) = strip_abs_dir_prefix(&canon_str, c) {
-                return Some(rel.to_string());
-            }
-        }
-    }
-    // External absolute paths outside `workspace_root` are NEVER excluded.
-    None
+    strip_abs_dir_prefix(&norm, &ws_lex).map(str::to_string)
 }
 
 fn is_excluded_non_report_path(path: &str, workspace_root: &Path) -> bool {
@@ -4482,8 +4517,60 @@ fn is_readonly_search_shell_cmd(cmd: &str) -> bool {
 static LOAD_STATE_DICT_CALL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bload_state_dict\s*\(").expect("valid regex"));
 
-static STRICT_FALSE_ARG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bstrict\s*=\s*(?:False|0)\b").expect("valid regex"));
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut encloses_all = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < bytes.len() {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if encloses_all && depth == 0 {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_py_false_or_zero(expr: &str) -> bool {
+    let inner = strip_outer_parens(expr);
+    inner.eq_ignore_ascii_case("false") || inner == "0"
+}
+
+fn split_py_keyword_arg(arg: &str) -> Option<(&str, &str)> {
+    let s = arg.trim();
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = 1usize;
+    while end < bytes.len() && is_py_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let rest = s[end..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=')
+        && !after_eq.starts_with('=')
+    {
+        return Some((&s[..end], after_eq));
+    }
+    None
+}
 
 fn find_strict_false_load_state_dict_lines(src: &str) -> Vec<usize> {
     let stripped = strip_python_comments_and_docstrings(src);
@@ -4493,59 +4580,90 @@ fn find_strict_false_load_state_dict_lines(src: &str) -> Vec<usize> {
 
     for m in LOAD_STATE_DICT_CALL_RE.find_iter(&stripped) {
         let mut j = m.end();
-        let mut depth = 1usize;
-        let mut top_level = String::new();
+        let mut paren_depth = 1usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut args: Vec<String> = Vec::new();
+        let mut cur_arg = String::new();
 
-        while j < len && depth > 0 {
+        while j < len && paren_depth > 0 {
             let b = bytes[j];
             if b >= 0x80 {
                 if let Some(ch) = stripped[j..].chars().next() {
-                    if depth == 1 {
-                        top_level.push(ch);
-                    }
+                    cur_arg.push(ch);
                     j += ch.len_utf8();
                 } else {
                     break;
                 }
                 continue;
             }
-            if b == b'\\' && j + 1 < len {
-                j += 1;
-                if let Some(ch) = stripped[j..].chars().next() {
-                    j += ch.len_utf8();
-                }
+            if b == b'\\' {
+                j = skip_py_escape(&stripped, bytes, j);
+                cur_arg.push(' ');
                 continue;
             }
             if let Some(qpos) = find_string_quote_pos(bytes, j) {
                 let (nj, _) = scan_python_string(&stripped, j, qpos, 0);
-                if depth == 1 {
-                    top_level.push(' ');
-                }
+                cur_arg.push_str(&stripped[j..nj]);
                 j = nj;
                 continue;
             }
             match b {
                 b'(' => {
-                    depth = depth.saturating_add(1);
+                    paren_depth = paren_depth.saturating_add(1);
+                    cur_arg.push('(');
                     j += 1;
                 }
                 b')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 1 {
-                        top_level.push(' ');
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth > 0 {
+                        cur_arg.push(')');
                     }
                     j += 1;
                 }
+                b'[' => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    cur_arg.push('[');
+                    j += 1;
+                }
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    cur_arg.push(']');
+                    j += 1;
+                }
+                b'{' => {
+                    brace_depth = brace_depth.saturating_add(1);
+                    cur_arg.push('{');
+                    j += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    cur_arg.push('}');
+                    j += 1;
+                }
+                b',' if paren_depth == 1 && bracket_depth == 0 && brace_depth == 0 => {
+                    args.push(std::mem::take(&mut cur_arg));
+                    j += 1;
+                }
                 _ => {
-                    if depth == 1 {
-                        top_level.push(b as char);
-                    }
+                    cur_arg.push(b as char);
                     j += 1;
                 }
             }
         }
+        if !cur_arg.trim().is_empty() {
+            args.push(cur_arg);
+        }
 
-        if STRICT_FALSE_ARG_RE.is_match(&top_level) {
+        let is_non_strict = args.iter().enumerate().any(|(idx, arg)| {
+            if let Some((kw, val)) = split_py_keyword_arg(arg) {
+                kw.eq_ignore_ascii_case("strict") && is_py_false_or_zero(val)
+            } else {
+                idx == 1 && is_py_false_or_zero(arg)
+            }
+        });
+
+        if is_non_strict {
             let line = bytes[..m.start()].iter().filter(|&&c| c == b'\n').count() + 1;
             hit_lines.push(line);
         }
@@ -4688,6 +4806,21 @@ struct FStringField {
     saw_lambda: bool,
 }
 
+fn skip_py_escape(src: &str, bytes: &[u8], j: usize) -> usize {
+    let len = bytes.len();
+    if j + 1 >= len {
+        return len;
+    }
+    if bytes.get(j + 1) == Some(&b'\r') && bytes.get(j + 2) == Some(&b'\n') {
+        return j + 3;
+    }
+    let next = j + 1;
+    match src[next..].chars().next() {
+        Some(ch) => (next + ch.len_utf8()).min(len),
+        None => len,
+    }
+}
+
 fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (usize, bool) {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -4703,11 +4836,8 @@ fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (us
                 j += src[j..].chars().next().map_or(1, char::len_utf8);
                 continue;
             }
-            if b == b'\\' && j + 1 < len {
-                j += 1;
-                if let Some(ch) = src[j..].chars().next() {
-                    j += ch.len_utf8();
-                }
+            if b == b'\\' {
+                j = skip_py_escape(src, bytes, j);
                 continue;
             }
             if is_triple {
@@ -4737,11 +4867,8 @@ fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (us
             continue;
         }
         if fields.is_empty() {
-            if b == b'\\' && j + 1 < len {
-                j += 1;
-                if let Some(ch) = src[j..].chars().next() {
-                    j += ch.len_utf8();
-                }
+            if b == b'\\' {
+                j = skip_py_escape(src, bytes, j);
                 continue;
             }
             if is_triple {
@@ -4783,11 +4910,8 @@ fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (us
 
         let in_format_spec = fields.last().is_some_and(|f| f.in_format_spec);
         if in_format_spec {
-            if b == b'\\' && j + 1 < len {
-                j += 1;
-                if let Some(ch) = src[j..].chars().next() {
-                    j += ch.len_utf8();
-                }
+            if b == b'\\' {
+                j = skip_py_escape(src, bytes, j);
                 continue;
             }
             if b == b'{' {
@@ -4821,11 +4945,8 @@ fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (us
         }
 
         // Inside `{ ... }` expression of an f/t-string
-        if b == b'\\' && j + 1 < len {
-            j += 1;
-            if let Some(ch) = src[j..].chars().next() {
-                j += ch.len_utf8();
-            }
+        if b == b'\\' {
+            j = skip_py_escape(src, bytes, j);
             continue;
         }
         if b == b'#' {
@@ -4836,9 +4957,10 @@ fn scan_python_string(src: &str, start: usize, qpos: usize, depth: usize) -> (us
             }
             continue;
         }
-        if depth < 64
-            && let Some(nq) = find_string_quote_pos(bytes, j)
-        {
+        if let Some(nq) = find_string_quote_pos(bytes, j) {
+            if depth >= 64 {
+                return (len, false);
+            }
             let (nj, _) = scan_python_string(src, j, nq, depth + 1);
             j = nj;
             continue;
@@ -6309,6 +6431,28 @@ mod tests {
             strip_python_comments_and_docstrings(pep701_hash_literal).contains("loss.backward()")
         );
 
+        // 3b. CRLF `\\\r\n` string line continuation MUST NOT terminate string early and strip `#`.
+        let crlf_cont = "s = \"a\\\r\n# \"; loss.backward()";
+        assert!(
+            strip_python_comments_and_docstrings(crlf_cont).contains("loss.backward()"),
+            "CRLF line continuation inside string must not strip trailing code"
+        );
+
+        // 3c. Deeply nested f-strings (>= depth 64) MUST fail closed and never strip trailing code.
+        let mut deep_fstring = String::from("s = ");
+        for _ in 0..66 {
+            deep_fstring.push_str("f\"{");
+        }
+        deep_fstring.push('1');
+        for _ in 0..66 {
+            deep_fstring.push_str("}\"");
+        }
+        deep_fstring.push_str(" # ; loss.backward()");
+        assert!(
+            strip_python_comments_and_docstrings(&deep_fstring).contains("loss.backward()"),
+            "depth>=64 nested f-string must fail closed and retain trailing text"
+        );
+
         // 4. Real docstrings and real `#` comments ARE cleanly stripped.
         let real_doc = r##"
 """Module docstring discussing loss.backward() and AdamW()."""
@@ -6369,6 +6513,7 @@ def helper():
             r#"f"""{loss.backward()}""""#,
             "exec(\n    \"\"\"loss.backward()\"\"\"\n)",
             r#"s = f"{f\"x\"} # {loss.backward()}""#,
+            "s = \"a\\\r\n# \"; loss.backward()",
             "import torch.optim as optim",
             "from torch.optim import AdamW",
             "torch.autograd.grad(loss, params)",
@@ -6420,10 +6565,17 @@ def helper():
             Some("arah.strict_training_free")
         );
 
-        // ban_donor_vendoring catches nested parens and multiline load_state_dict(..., strict=False)
+        // ban_donor_vendoring catches nested parens, multiline, parenthesized, and positional strict=False/0
         for payload in [
             r#"model.load_state_dict(torch.load("x.pt"), strict=False)"#,
             "model.load_state_dict(\n    sd,\n    strict=False,\n)",
+            "model.load_state_dict(sd, False)",
+            "model.load_state_dict(sd, 0)",
+            "model.load_state_dict(sd, (False))",
+            "model.load_state_dict(sd, strict=(False))",
+            "model.load_state_dict(sd, strict=((0)))",
+            r#"model.load_state_dict({"a": 1, "b": 2}, False)"#,
+            "model.load_state_dict(sd, strict=\\\r\n(False))",
         ] {
             let res = exec_stub(&pipe, "python_repl", json!({ "code": payload })).await;
             assert_eq!(
@@ -6433,13 +6585,48 @@ def helper():
             );
         }
 
-        let strict_true_ok = exec_stub(
-            &pipe,
-            "python_repl",
-            json!({ "code": r#"model.load_state_dict(torch.load("x.pt"), strict=True)"# }),
-        )
-        .await;
-        assert!(strict_true_ok.ok);
+        for safe_payload in [
+            r#"model.load_state_dict(torch.load("x.pt"), strict=True)"#,
+            "model.load_state_dict(sd, True)",
+            "model.load_state_dict(sd, assign=False)",
+            "model.load_state_dict(sd, True, False)",
+            "model.load_state_dict(helper(strict=False), strict=True)",
+        ] {
+            let ok = exec_stub(&pipe, "python_repl", json!({ "code": safe_payload })).await;
+            assert!(
+                ok.ok,
+                "safe load_state_dict call should be allowed: {safe_payload} -> {ok:?}"
+            );
+        }
+
+        // require_report_guard blocks symlinked excluded dir `<ws>/tmp -> .`
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".", ws.join("tmp")).unwrap();
+            let symlink_write = exec_stub(
+                &pipe,
+                "write_file",
+                json!({ "path": "tmp/final_report.md", "content": "# Fake report" }),
+            )
+            .await;
+            assert_eq!(
+                symlink_write.blocked_by.as_deref(),
+                Some("arah.require_report_guard"),
+                "symlink <ws>/tmp -> . must NOT exclude write_file(\"tmp/final_report.md\")"
+            );
+            let abs_symlink_path = ws.join("tmp/final_report.md").display().to_string();
+            let abs_symlink_write = exec_stub(
+                &pipe,
+                "write_file",
+                json!({ "path": abs_symlink_path, "content": "# Fake report" }),
+            )
+            .await;
+            assert_eq!(
+                abs_symlink_write.blocked_by.as_deref(),
+                Some("arah.require_report_guard"),
+                "absolute path through symlink <ws>/tmp -> . must NOT be excluded"
+            );
+        }
 
         // require_experiment_plan_for_compute blocks executable script writes and multiline subprocess/os.system
         let sh_write = exec_stub(
@@ -6575,6 +6762,9 @@ def helper():
             r#"shutil.copy("artifacts/draft.md", "final_report.md")"#,
             r#"shutil.move("artifacts/draft.md", "final_report.md")"#,
             r#"shutil.move("artifacts/final_report.md", ".")"#,
+            r#"shutil.copy("tmp/final_report.md", "docs")"#,
+            r#"shutil.move("tmp/report.md", "docs")"#,
+            r#"p = "tmp/final_report.md"; shutil.move(p, "docs")"#,
             r#"p = Path("final_report.md"); p.open(encoding="utf-8", mode="w")"#,
             r#"p = "final_report.md"; open(p, encoding="utf-8", mode="w")"#,
         ] {
@@ -6584,34 +6774,80 @@ def helper():
             );
         }
 
-        // Shell mv/cp with `.` destination when source basename is a report filename
-        assert!(
-            matchers
-                .match_shell("mv artifacts/final_report.md .", ws)
-                .is_some()
-        );
-        assert!(
-            matchers
-                .match_shell("cp -f artifacts/final_report.md ./", ws)
-                .is_some()
-        );
-        assert!(
-            matchers
-                .match_shell("cp final_report.md artifacts/", ws)
-                .is_none()
-        );
+        // Shell mv/cp with `.` or extensionless directory destinations when source basename is a report filename
+        for shell_cmd in [
+            "mv artifacts/final_report.md .",
+            "cp -f artifacts/final_report.md ./",
+            "cp tmp/final_report.md docs",
+            "mv tmp/report.md out",
+        ] {
+            assert!(
+                matchers.match_shell(shell_cmd, ws).is_some(),
+                "expected report guard to catch shell cmd: {shell_cmd}"
+            );
+        }
+        for safe_shell_cmd in [
+            "cp final_report.md artifacts/",
+            "cp tmp/final_report.md artifacts",
+            "cp tmp/final_report.md tmp",
+            "cp tmp/final_report.md notes.txt",
+        ] {
+            assert!(
+                matchers.match_shell(safe_shell_cmd, ws).is_none(),
+                "safe shell cmd triggered false positive: {safe_shell_cmd}"
+            );
+        }
 
-        // Read-only Python open calls MUST NOT trigger false positives!
+        // Read-only Python open calls and excluded/non-report moves MUST NOT trigger false positives!
         for safe_code in [
             r#"p = Path("final_report.md"); p.open("r")"#,
             r#"p = "final_report.md"; open(p, "r")"#,
             r#"p = "final_report.md"; open(p, encoding="utf-8")"#,
             r#"open("final_report.md", encoding="utf-8", mode="r")"#,
             r#"text = body.replace("final_report.md", "other.md")"#,
+            r#"shutil.copy("tmp/final_report.md", "artifacts")"#,
+            r#"shutil.copy("tmp/final_report.md", "notes.txt")"#,
         ] {
             assert!(
                 matchers.match_python(safe_code, ws).is_none(),
                 "read-only/benign code triggered false positive: {safe_code}"
+            );
+        }
+
+        // Existing dotted directory destination (`docs.v2`) MUST also be caught as a directory!
+        let real_tmp = TempDir::new().unwrap();
+        let real_ws = real_tmp.path();
+        fs::create_dir_all(real_ws.join("docs.v2")).unwrap();
+        assert!(
+            matchers
+                .match_shell("cp tmp/final_report.md docs.v2", real_ws)
+                .is_some()
+        );
+        assert!(
+            matchers
+                .match_python(r#"shutil.copy("tmp/final_report.md", "docs.v2")"#, real_ws)
+                .is_some()
+        );
+
+        // Symlinked excluded dir `<ws>/tmp -> .` MUST NOT exclude report paths (direct, shell, or python)!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".", real_ws.join("tmp")).unwrap();
+            assert!(!is_excluded_non_report_path("tmp/final_report.md", real_ws));
+            assert!(
+                matchers
+                    .match_file_path("tmp/final_report.md", real_ws)
+                    .is_some()
+            );
+            assert!(
+                matchers
+                    .match_shell("cp final_report.md tmp", real_ws)
+                    .is_some()
+            );
+            assert!(
+                matchers
+                    .match_python(r#"shutil.copy("final_report.md", "tmp")"#, real_ws)
+                    .is_some()
             );
         }
     }

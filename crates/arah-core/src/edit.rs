@@ -538,6 +538,11 @@ impl HashlineEditor {
             prepared.push((s, e, clean_lines));
         }
 
+        let applied_spans: Vec<(usize, usize, usize)> = prepared
+            .iter()
+            .map(|(s, e, clean_lines)| (*s, *e, clean_lines.len()))
+            .collect();
+
         let mut updated = lines.clone();
         for (s, e, clean_lines) in prepared.into_iter().rev() {
             updated.splice((s - 1)..e, clean_lines);
@@ -574,15 +579,69 @@ impl HashlineEditor {
             return Err(e.into());
         }
 
-        // Refresh seen lines & file tag for the updated file
-        let new_file_tag = compute_file_tag(&after_lf);
+        // Refresh seen lines & file tag for the updated file.
+        // Only mint/retain a whole-file `file_tag` and mark all lines seen when the ENTIRE file
+        // was already seen before this edit; partial-read edits preserve `enforce_seen_lines`
+        // protection on unread lines by shifting previously-seen indices and adding only newly
+        // written lines.
         let new_tags: Vec<String> = updated.iter().map(|l| compute_line_tag(l)).collect();
-        let mut new_seen = HashMap::new();
-        for (idx, tag) in new_tags.iter().enumerate() {
-            new_seen.insert(idx + 1, tag.clone());
-        }
-        self.seen_lines.insert(canon.clone(), new_seen);
-        self.seen_file_tags.insert(canon, new_file_tag.clone());
+        let outcome_file_tag = if whole_file_seen {
+            let new_file_tag = compute_file_tag(&after_lf);
+            let mut new_seen = HashMap::new();
+            for (idx, tag) in new_tags.iter().enumerate() {
+                new_seen.insert(idx + 1, tag.clone());
+            }
+            self.seen_lines.insert(canon.clone(), new_seen);
+            self.seen_file_tags.insert(canon, new_file_tag.clone());
+            new_file_tag
+        } else {
+            self.seen_file_tags.remove(&canon);
+            let mut new_seen = HashMap::new();
+            if let Some(prev_seen) = self.seen_lines.get(&canon) {
+                for (&old_ln, old_tag) in prev_seen {
+                    if old_ln < 1 || old_ln > lines.len() {
+                        continue;
+                    }
+                    let mut inside_edit = false;
+                    let mut delta: isize = 0;
+                    for &(s, e, new_len) in &applied_spans {
+                        if old_ln >= s && old_ln <= e {
+                            inside_edit = true;
+                            break;
+                        }
+                        if e < old_ln {
+                            let old_len = e - s + 1;
+                            delta += (new_len as isize) - (old_len as isize);
+                        } else {
+                            break;
+                        }
+                    }
+                    if !inside_edit
+                        && let Ok(new_ln) = usize::try_from((old_ln as isize) + delta)
+                        && new_ln >= 1
+                        && new_ln <= new_tags.len()
+                    {
+                        new_seen.insert(new_ln, old_tag.clone());
+                    }
+                }
+            }
+            let mut offset: isize = 0;
+            for &(s, e, new_len) in &applied_spans {
+                if new_len > 0
+                    && let Ok(new_start) = usize::try_from((s as isize) + offset)
+                {
+                    for ln in new_start..(new_start + new_len) {
+                        if ln >= 1 && ln <= new_tags.len() {
+                            new_seen.insert(ln, new_tags[ln - 1].clone());
+                        }
+                    }
+                }
+                let old_len = e - s + 1;
+                offset += (new_len as isize) - (old_len as isize);
+            }
+            self.seen_lines.insert(canon, new_seen);
+            String::new()
+        };
 
         let updated_anchors = format_updated_anchors(&updated, &new_tags, &edited_ranges, 40);
 
@@ -593,7 +652,7 @@ impl HashlineEditor {
             diff,
             relocated_anchors,
             normalized_prefixes,
-            file_tag: new_file_tag,
+            file_tag: outcome_file_tag,
             is_new_file: false,
             updated_anchors,
         })
@@ -1041,5 +1100,125 @@ mod tests {
             ed.seen_file_tag("sample.txt").as_deref(),
             Some(actual_ft.as_str())
         );
+    }
+
+    #[test]
+    fn partial_read_edit_does_not_mint_file_tag_or_expose_unread_lines() {
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("partial.txt");
+        fs::write(&file_path, "line 1\nline 2\nline 3\nline 4\nline 5\n").unwrap();
+
+        let mut ed = HashlineEditor::new(tmp.path()).unwrap();
+        // Read ONLY lines 1..=2; lines 3..=5 remain unread.
+        let _ = ed.read_tagged("partial.txt", Some(1), Some(2)).unwrap();
+        assert!(ed.seen_file_tag("partial.txt").is_none());
+
+        // Expand line 1 into 3 lines (+2 delta), shifting previously-seen line 2 -> line 4.
+        let t1 = compute_line_tag("line 1");
+        let out = ed
+            .apply_edits_with_file_tag(
+                "partial.txt",
+                &[HashlineEditOp {
+                    start_line: 1,
+                    start_tag: t1,
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["a".into(), "b".into(), "c".into()],
+                }],
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(
+            out.file_tag.is_empty(),
+            "partial-read edit must not mint a whole-file file_tag"
+        );
+        assert!(
+            ed.seen_file_tag("partial.txt").is_none(),
+            "partial-read edit must keep seen_file_tags empty"
+        );
+
+        // Unread line 5 (originally line 3) MUST STILL fail enforce_seen_lines even with its real tag!
+        let t_unread = compute_line_tag("line 3");
+        let unread_err = ed
+            .apply_edits_with_file_tag(
+                "partial.txt",
+                &[HashlineEditOp {
+                    start_line: 5,
+                    start_tag: t_unread,
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["hijacked".into()],
+                }],
+                None,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(unread_err.contains("enforce_seen_lines violation"));
+
+        // Unread line 5 MUST ALSO fail even if caller computes disk file_tag externally!
+        let disk_ft = compute_file_tag(&fs::read_to_string(&file_path).unwrap());
+        let ft_err = ed
+            .apply_edits_with_file_tag(
+                "partial.txt",
+                &[HashlineEditOp {
+                    start_line: 5,
+                    start_tag: String::new(),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["hijacked".into()],
+                }],
+                Some(&disk_ft),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(ft_err.contains("missing start_tag"));
+
+        // Shifted previously-seen line 4 (`line 2`) and newly written line 2 (`b`) ARE still editable!
+        let t_b = compute_line_tag("b");
+        let t_l2 = compute_line_tag("line 2");
+        let out2 = ed
+            .apply_edits_with_file_tag(
+                "partial.txt",
+                &[
+                    HashlineEditOp {
+                        start_line: 2,
+                        start_tag: t_b,
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec!["b_edited".into()],
+                    },
+                    HashlineEditOp {
+                        start_line: 4,
+                        start_tag: t_l2,
+                        end_line: None,
+                        end_tag: None,
+                        new_lines: vec![],
+                    },
+                ],
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(out2.file_tag.is_empty());
+        // Deleting shifted line 4 (`line 2`) moved unread `line 3` into line 4; it MUST remain unseen!
+        let del_unread_err = ed
+            .apply_edits_with_file_tag(
+                "partial.txt",
+                &[HashlineEditOp {
+                    start_line: 4,
+                    start_tag: compute_line_tag("line 3"),
+                    end_line: None,
+                    end_tag: None,
+                    new_lines: vec!["still blocked".into()],
+                }],
+                None,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(del_unread_err.contains("enforce_seen_lines violation"));
     }
 }

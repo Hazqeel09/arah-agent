@@ -24,7 +24,7 @@ use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -404,6 +404,25 @@ type ObserverDoneMap = BTreeMap<(String, String), watch::Receiver<bool>>;
 type ObserverHandleMap = BTreeMap<(String, String), tokio::task::JoinHandle<()>>;
 type WatchdogTaskMap = BTreeMap<String, tokio::task::AbortHandle>;
 
+/// RAII registry of background watchdog task abort handles.
+/// Dropping the last `Arc<WatchdogRegistry>` immediately aborts every spawned watchdog task.
+struct WatchdogRegistry(Mutex<WatchdogTaskMap>);
+
+impl WatchdogRegistry {
+    fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+}
+
+impl Drop for WatchdogRegistry {
+    fn drop(&mut self) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, handle) in std::mem::take(&mut *map) {
+            handle.abort();
+        }
+    }
+}
+
 /// Stigmergic proof-carrying swarm coordinator managing crash-safe boards, git worktrees,
 /// SQLite leases, adversarial verification receipts, and stashless verified merges.
 #[derive(Clone)]
@@ -419,7 +438,7 @@ pub struct SwarmCoordinator {
     rate_limits: Arc<Mutex<RateLimitMap>>,
     observer_done: Arc<Mutex<ObserverDoneMap>>,
     observer_handles: Arc<Mutex<ObserverHandleMap>>,
-    watchdog_tasks: Arc<Mutex<WatchdogTaskMap>>,
+    watchdog_tasks: Arc<WatchdogRegistry>,
 }
 
 impl SwarmCoordinator {
@@ -444,7 +463,7 @@ impl SwarmCoordinator {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             observer_done: Arc::new(Mutex::new(BTreeMap::new())),
             observer_handles: Arc::new(Mutex::new(BTreeMap::new())),
-            watchdog_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            watchdog_tasks: Arc::new(WatchdogRegistry::new()),
         }
     }
 
@@ -1483,12 +1502,24 @@ impl SwarmCoordinator {
 
     /// Returns the complete live status snapshot for the specified or active swarm.
     pub async fn status(&self, swarm_id: Option<&str>) -> Result<Option<SwarmStatusSnapshot>> {
-        let sid = match swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => s.to_string(),
-            None => match self.active_swarm_id() {
-                Some(s) => s,
-                None => return Ok(None),
-            },
+        let sid = if let Some(ctx) = current_swarm_actor() {
+            if let Some(s) = swarm_id.map(str::trim).filter(|s| !s.is_empty())
+                && s != ctx.swarm_id
+            {
+                return Err(ArahError::Security(format!(
+                    "swarm worker '{}' cannot target different swarm_id '{}' (pinned to '{}')",
+                    ctx.actor, s, ctx.swarm_id
+                )));
+            }
+            ctx.swarm_id
+        } else {
+            match swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => s.to_string(),
+                None => match self.active_swarm_id() {
+                    Some(s) => s,
+                    None => return Ok(None),
+                },
+            }
         };
 
         let (manifest, recent_board) = {
@@ -1685,13 +1716,19 @@ impl SwarmCoordinator {
                 "self-verification denied: worker '{target_trimmed}' cannot verify its own artifact"
             )));
         }
-        if let Some(ctx) = current_swarm_actor()
-            && ctx.actor.eq_ignore_ascii_case(target_trimmed)
-        {
-            return Err(ArahError::Security(format!(
-                "self-verification denied: active swarm actor '{}' cannot verify its own artifact",
-                ctx.actor
-            )));
+        if let Some(ctx) = current_swarm_actor() {
+            if ctx.swarm_id != sid {
+                return Err(ArahError::Security(format!(
+                    "cross-swarm verification denied: active swarm actor '{}' (swarm '{}') cannot verify worker in swarm '{sid}'",
+                    ctx.actor, ctx.swarm_id
+                )));
+            }
+            if ctx.actor.eq_ignore_ascii_case(target_trimmed) {
+                return Err(ArahError::Security(format!(
+                    "self-verification denied: active swarm actor '{}' cannot verify its own artifact",
+                    ctx.actor
+                )));
+            }
         }
 
         let _op_guard = self.op_lock.lock().await;
@@ -1897,29 +1934,37 @@ impl SwarmCoordinator {
 
         let outcome = if worker.isolation == IsolationMode::GitWorktree {
             let handle = worker.worktree_handle(&sid);
-            if !allow_unverified_override
-                && let Some(receipt) = worker.receipt.as_ref()
-                && (receipt.diff_sha256.is_some() || receipt.worker_sha.is_some())
-            {
-                let live_diff = self.worktrees.compute_worktree_diff(&handle).await?;
-                if let Some(expected_diff_sha) = receipt.diff_sha256.as_deref()
-                    && live_diff.diff_sha256 != expected_diff_sha
+            if worker.merged && !handle.root_dir.exists() {
+                MergeOutcome::NoChanges
+            } else {
+                if !allow_unverified_override
+                    && let Some(receipt) = worker.receipt.as_ref()
+                    && (receipt.diff_sha256.is_some() || receipt.worker_sha.is_some())
                 {
-                    return Err(ArahError::Security(format!(
-                        "proof-carrying merge gate blocked '{worker_name}': worktree diff_sha256 drifted since verification (verified={expected_diff_sha}, current={}); re-verification is required.",
-                        live_diff.diff_sha256
-                    )));
+                    let live_diff = self.worktrees.compute_worktree_diff(&handle).await?;
+                    if let Some(expected_diff_sha) = receipt.diff_sha256.as_deref()
+                        && live_diff.diff_sha256 != expected_diff_sha
+                    {
+                        return Err(ArahError::Security(format!(
+                            "proof-carrying merge gate blocked '{worker_name}': worktree diff_sha256 drifted since verification (verified={expected_diff_sha}, current={}); re-verification is required.",
+                            live_diff.diff_sha256
+                        )));
+                    }
+                    if let Some(expected_worker_sha) = receipt.worker_sha.as_deref()
+                        && live_diff.worker_sha != expected_worker_sha
+                    {
+                        return Err(ArahError::Security(format!(
+                            "proof-carrying merge gate blocked '{worker_name}': worktree worker_sha drifted since verification (verified={expected_worker_sha}, current={}); re-verification is required.",
+                            live_diff.worker_sha
+                        )));
+                    }
                 }
-                if let Some(expected_worker_sha) = receipt.worker_sha.as_deref()
-                    && live_diff.worker_sha != expected_worker_sha
-                {
-                    return Err(ArahError::Security(format!(
-                        "proof-carrying merge gate blocked '{worker_name}': worktree worker_sha drifted since verification (verified={expected_worker_sha}, current={}); re-verification is required.",
-                        live_diff.worker_sha
-                    )));
+                if worker.merged {
+                    MergeOutcome::NoChanges
+                } else {
+                    self.worktrees.merge_worker_into_main(&handle).await?
                 }
             }
-            self.worktrees.merge_worker_into_main(&handle).await?
         } else {
             MergeOutcome::NoChanges
         };
@@ -1941,7 +1986,15 @@ impl SwarmCoordinator {
                 ),
             ),
             MergeOutcome::NoChanges => {
-                if worker.isolation == IsolationMode::SharedWorkspaceWithLeases {
+                if worker.merged {
+                    (
+                        SwarmEntryKind::Decision,
+                        "already_merged",
+                        format!(
+                            "Worker @{worker_name} was already merged; skipping duplicate merge cleanly."
+                        ),
+                    )
+                } else if worker.isolation == IsolationMode::SharedWorkspaceWithLeases {
                     (
                         SwarmEntryKind::Decision,
                         "merged_in_place",
@@ -2215,63 +2268,30 @@ impl SwarmCoordinator {
         now_ms: i64,
         stale_after_ms: i64,
     ) -> Result<Vec<String>> {
-        let threshold = stale_after_ms.max(1);
-        let mut escalated = Vec::new();
-        {
-            let _io = self.lock_io()?;
-            let mpath = self.manifest_path(swarm_id);
-            let mut manifest = load_manifest(&mpath)?;
-            for worker in manifest.workers.values_mut() {
-                if worker.status != TaskStatus::Running {
-                    worker.consecutive_stale_scans = 0;
-                    continue;
-                }
-                let idle_ms = now_ms.saturating_sub(worker.last_activity_ms);
-                if idle_ms >= threshold {
-                    worker.consecutive_stale_scans =
-                        worker.consecutive_stale_scans.saturating_add(1);
-                    if worker.consecutive_stale_scans >= 2 {
-                        escalated.push(worker.name.clone());
-                    }
-                } else {
-                    worker.consecutive_stale_scans = 0;
-                }
-            }
-            manifest.updated_at_ms = now_ms;
-            save_manifest_atomic(&mpath, &manifest)?;
-
-            for name in &escalated {
-                let body = format!(
-                    "Watchdog escalation: worker @{name} exceeded staleness threshold ({threshold}ms) across 2 consecutive scans."
-                );
-                append_board_entry_locked(
-                    &self.board_path(swarm_id),
-                    swarm_id,
-                    "coordinator",
-                    SwarmEntryKind::Escalation,
-                    vec![name.clone()],
-                    &body,
-                    None,
-                    None,
-                    now_ms,
-                )?;
-            }
-        }
-
-        for name in &escalated {
-            self.emit_update(
-                swarm_id,
-                "watchdog_escalation",
-                name,
-                format!("Worker '{name}' flagged stale after 2 consecutive watchdog scans"),
-            );
-        }
-
-        Ok(escalated)
+        run_watchdog_scan_at_parts(
+            &self.workspace,
+            &self.io_lock,
+            &self.stream_sink,
+            swarm_id,
+            now_ms,
+            stale_after_ms,
+        )
     }
 
     fn resolve_swarm_id(&self, swarm_id: Option<&str>) -> Result<String> {
-        if let Some(s) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit = swarm_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ctx) = current_swarm_actor() {
+            if let Some(s) = explicit
+                && s != ctx.swarm_id
+            {
+                return Err(ArahError::Security(format!(
+                    "swarm worker '{}' cannot target different swarm_id '{}' (pinned to '{}')",
+                    ctx.actor, s, ctx.swarm_id
+                )));
+            }
+            return Ok(ctx.swarm_id);
+        }
+        if let Some(s) = explicit {
             return Ok(s.to_string());
         }
         self.active_swarm_id().ok_or_else(|| {
@@ -2334,7 +2354,10 @@ impl SwarmCoordinator {
     }
 
     fn start_watchdog_loop(&self, swarm_id: &str) {
-        let coord = self.clone();
+        let workspace = self.workspace.clone();
+        let io_lock = Arc::clone(&self.io_lock);
+        let stream_sink = Arc::clone(&self.stream_sink);
+        let registry_weak: Weak<WatchdogRegistry> = Arc::downgrade(&self.watchdog_tasks);
         let sid = swarm_id.to_string();
         let handle = tokio::spawn(async move {
             const SCAN_INTERVAL_SECS: u64 = 30;
@@ -2344,13 +2367,21 @@ impl SwarmCoordinator {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate tick so first scan fires after 30s.
             interval.tick().await;
+            let manifest_path = workspace
+                .join(".arah-agent")
+                .join("swarm")
+                .join(&sid)
+                .join("manifest.json");
             loop {
                 interval.tick().await;
+                if registry_weak.strong_count() == 0 {
+                    break;
+                }
                 let (is_active, has_running, had_any_workers) = {
-                    let Ok(_io) = coord.lock_io() else {
+                    let Ok(_io) = io_lock.lock() else {
                         break;
                     };
-                    let Ok(manifest) = load_manifest(&coord.manifest_path(&sid)) else {
+                    let Ok(manifest) = load_manifest(&manifest_path) else {
                         break;
                     };
                     let active = manifest.status == "active";
@@ -2370,13 +2401,22 @@ impl SwarmCoordinator {
                     }
                     continue;
                 }
-                let _ = coord.run_watchdog_scan(&sid, STALE_AFTER_MS).await;
+                let _ = run_watchdog_scan_at_parts(
+                    &workspace,
+                    &io_lock,
+                    &stream_sink,
+                    &sid,
+                    current_epoch_ms(),
+                    STALE_AFTER_MS,
+                );
             }
-            if let Ok(mut map) = coord.watchdog_tasks.lock() {
+            if let Some(reg) = registry_weak.upgrade()
+                && let Ok(mut map) = reg.0.lock()
+            {
                 map.remove(&sid);
             }
         });
-        if let Ok(mut map) = self.watchdog_tasks.lock()
+        if let Ok(mut map) = self.watchdog_tasks.0.lock()
             && let Some(prev) = map.insert(swarm_id.to_string(), handle.abort_handle())
         {
             prev.abort();
@@ -2386,16 +2426,17 @@ impl SwarmCoordinator {
     fn ensure_watchdog_loop(&self, swarm_id: &str) {
         let already_armed = self
             .watchdog_tasks
+            .0
             .lock()
             .ok()
-            .is_some_and(|m| m.contains_key(swarm_id));
+            .is_some_and(|m| m.get(swarm_id).is_some_and(|h| !h.is_finished()));
         if !already_armed {
             self.start_watchdog_loop(swarm_id);
         }
     }
 
     fn stop_watchdog_loop(&self, swarm_id: &str) {
-        if let Ok(mut map) = self.watchdog_tasks.lock()
+        if let Ok(mut map) = self.watchdog_tasks.0.lock()
             && let Some(h) = map.remove(swarm_id)
         {
             h.abort();
@@ -2403,16 +2444,93 @@ impl SwarmCoordinator {
     }
 
     fn emit_update(&self, swarm_id: &str, kind: &str, actor: &str, summary: String) {
-        let sink = self.stream_sink.read().ok().and_then(|g| g.clone());
-        if let Some(ui) = sink {
-            ui(StreamEvent::SwarmUpdate {
-                swarm_id: swarm_id.to_string(),
-                kind: kind.to_string(),
-                actor: actor.to_string(),
-                summary,
-            });
+        emit_update_with_sink(&self.stream_sink, swarm_id, kind, actor, summary);
+    }
+}
+
+fn emit_update_with_sink(
+    stream_sink: &RwLock<Option<StreamSink>>,
+    swarm_id: &str,
+    kind: &str,
+    actor: &str,
+    summary: String,
+) {
+    let sink = stream_sink.read().ok().and_then(|g| g.clone());
+    if let Some(ui) = sink {
+        ui(StreamEvent::SwarmUpdate {
+            swarm_id: swarm_id.to_string(),
+            kind: kind.to_string(),
+            actor: actor.to_string(),
+            summary,
+        });
+    }
+}
+
+fn run_watchdog_scan_at_parts(
+    workspace: &Path,
+    io_lock: &Mutex<()>,
+    stream_sink: &RwLock<Option<StreamSink>>,
+    swarm_id: &str,
+    now_ms: i64,
+    stale_after_ms: i64,
+) -> Result<Vec<String>> {
+    let threshold = stale_after_ms.max(1);
+    let mut escalated = Vec::new();
+    let swarm_dir = workspace.join(".arah-agent").join("swarm").join(swarm_id);
+    let mpath = swarm_dir.join("manifest.json");
+    let bpath = swarm_dir.join("board.jsonl");
+    {
+        let _io = io_lock
+            .lock()
+            .map_err(|_| ArahError::Orchestration("swarm io lock poisoned".into()))?;
+        let mut manifest = load_manifest(&mpath)?;
+        for worker in manifest.workers.values_mut() {
+            if worker.status != TaskStatus::Running {
+                worker.consecutive_stale_scans = 0;
+                continue;
+            }
+            let idle_ms = now_ms.saturating_sub(worker.last_activity_ms);
+            if idle_ms >= threshold {
+                worker.consecutive_stale_scans = worker.consecutive_stale_scans.saturating_add(1);
+                if worker.consecutive_stale_scans >= 2 {
+                    escalated.push(worker.name.clone());
+                }
+            } else {
+                worker.consecutive_stale_scans = 0;
+            }
+        }
+        manifest.updated_at_ms = now_ms;
+        save_manifest_atomic(&mpath, &manifest)?;
+
+        for name in &escalated {
+            let body = format!(
+                "Watchdog escalation: worker @{name} exceeded staleness threshold ({threshold}ms) across 2 consecutive scans."
+            );
+            append_board_entry_locked(
+                &bpath,
+                swarm_id,
+                "coordinator",
+                SwarmEntryKind::Escalation,
+                vec![name.clone()],
+                &body,
+                None,
+                None,
+                now_ms,
+            )?;
         }
     }
+
+    for name in &escalated {
+        emit_update_with_sink(
+            stream_sink,
+            swarm_id,
+            "watchdog_escalation",
+            name,
+            format!("Worker '{name}' flagged stale after 2 consecutive watchdog scans"),
+        );
+    }
+
+    Ok(escalated)
 }
 
 /// Constructs the append-only monotonic `swarm.protocol_guard` enforcing:
@@ -2453,6 +2571,19 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
 
     // 1. Role & Privilege Isolation on `swarm` tool.
     if req.name == "swarm" {
+        if let Some(target_sid) = req
+            .arguments
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && target_sid != ctx.swarm_id
+        {
+            return GuardVerdict::Block(format!(
+                "swarm worker '{}' cannot target a different swarm_id '{}' (pinned to '{}')",
+                ctx.actor, target_sid, ctx.swarm_id
+            ));
+        }
         let action = req
             .arguments
             .get("action")
@@ -2610,6 +2741,493 @@ fn evaluate_swarm_protocol_guard(dag: &OrchestrationDAG, req: &ToolCallRequest) 
     GuardVerdict::Allow
 }
 
+#[derive(Debug, Clone)]
+struct ShellWord {
+    raw: String,
+    dequoted: String,
+    has_var_expansion: bool,
+    is_redirect_target: bool,
+    is_redirect_fd: bool,
+}
+
+fn is_shell_var_start(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '{' | '(' | '@' | '*' | '?' | '!' | '#' | '-' | '$')
+}
+
+/// Quote-aware POSIX-like tokenizer splitting `input` into command segments (`;`, `|`, `&&`, `||`,
+/// `&`, `(`, `)`, newlines) and shell words while tracking raw text, de-quoted text,
+/// unquoted/double-quoted `$` variable or ANSI-C expansion, and `<` input redirection targets/fds.
+/// Fails closed (`Err`) on unterminated quotes or dangling trailing backslashes.
+fn parse_shell_segments(
+    input: &str,
+    split_on_lt: bool,
+) -> std::result::Result<Vec<Vec<ShellWord>>, ()> {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut segments: Vec<Vec<ShellWord>> = Vec::new();
+    let mut cur_seg: Vec<ShellWord> = Vec::new();
+    let mut cur_raw = String::new();
+    let mut cur_deq = String::new();
+    let mut cur_has_var = false;
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut next_is_redirect_target = false;
+
+    let flush_word = |in_word: &mut bool,
+                      cur_raw: &mut String,
+                      cur_deq: &mut String,
+                      cur_has_var: &mut bool,
+                      next_is_redirect_target: &mut bool,
+                      is_redirect_fd: bool,
+                      cur_seg: &mut Vec<ShellWord>| {
+        if *in_word {
+            cur_seg.push(ShellWord {
+                raw: std::mem::take(cur_raw),
+                dequoted: std::mem::take(cur_deq),
+                has_var_expansion: *cur_has_var,
+                is_redirect_target: *next_is_redirect_target && !is_redirect_fd,
+                is_redirect_fd,
+            });
+            *cur_has_var = false;
+            *in_word = false;
+            if !is_redirect_fd {
+                *next_is_redirect_target = false;
+            }
+        }
+    };
+
+    let flush_seg = |cur_seg: &mut Vec<ShellWord>,
+                     segments: &mut Vec<Vec<ShellWord>>,
+                     next_is_redirect_target: &mut bool| {
+        *next_is_redirect_target = false;
+        if !cur_seg.is_empty() {
+            segments.push(std::mem::take(cur_seg));
+        }
+    };
+
+    let mut i = 0;
+    while i < len {
+        let c = chars[i];
+        if in_single {
+            cur_raw.push(c);
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur_deq.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            cur_raw.push(c);
+            if c == '"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                if i + 1 < len {
+                    let next = chars[i + 1];
+                    cur_raw.push(next);
+                    cur_deq.push(next);
+                    i += 2;
+                    continue;
+                }
+                return Err(());
+            }
+            if c == '$' && chars.get(i + 1).is_some_and(|&nx| is_shell_var_start(nx)) {
+                cur_has_var = true;
+            }
+            cur_deq.push(c);
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context
+        if c == '\n' || c == '\r' {
+            flush_word(
+                &mut in_word,
+                &mut cur_raw,
+                &mut cur_deq,
+                &mut cur_has_var,
+                &mut next_is_redirect_target,
+                false,
+                &mut cur_seg,
+            );
+            flush_seg(&mut cur_seg, &mut segments, &mut next_is_redirect_target);
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            flush_word(
+                &mut in_word,
+                &mut cur_raw,
+                &mut cur_deq,
+                &mut cur_has_var,
+                &mut next_is_redirect_target,
+                false,
+                &mut cur_seg,
+            );
+            i += 1;
+            continue;
+        }
+        if matches!(c, ';' | '|' | '&' | '(' | ')') {
+            flush_word(
+                &mut in_word,
+                &mut cur_raw,
+                &mut cur_deq,
+                &mut cur_has_var,
+                &mut next_is_redirect_target,
+                false,
+                &mut cur_seg,
+            );
+            flush_seg(&mut cur_seg, &mut segments, &mut next_is_redirect_target);
+            if (c == '|' || c == '&') && chars.get(i + 1) == Some(&c) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if split_on_lt && c == '<' {
+            let is_fd =
+                in_word && !cur_raw.is_empty() && cur_raw.chars().all(|ch| ch.is_ascii_digit());
+            flush_word(
+                &mut in_word,
+                &mut cur_raw,
+                &mut cur_deq,
+                &mut cur_has_var,
+                &mut next_is_redirect_target,
+                is_fd,
+                &mut cur_seg,
+            );
+            while i < len && chars[i] == '<' {
+                i += 1;
+            }
+            next_is_redirect_target = true;
+            continue;
+        }
+        if c == '\'' {
+            in_word = true;
+            in_single = true;
+            cur_raw.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_word = true;
+            in_double = true;
+            cur_raw.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            in_word = true;
+            cur_raw.push(c);
+            if i + 1 < len {
+                let next = chars[i + 1];
+                cur_raw.push(next);
+                cur_deq.push(next);
+                i += 2;
+                continue;
+            }
+            return Err(());
+        }
+        if c == '$' {
+            in_word = true;
+            if chars
+                .get(i + 1)
+                .is_some_and(|&nx| is_shell_var_start(nx) || nx == '\'' || nx == '"')
+            {
+                cur_has_var = true;
+            }
+            cur_raw.push(c);
+            cur_deq.push(c);
+            i += 1;
+            continue;
+        }
+
+        in_word = true;
+        cur_raw.push(c);
+        cur_deq.push(c);
+        i += 1;
+    }
+
+    if in_single || in_double {
+        return Err(());
+    }
+    flush_word(
+        &mut in_word,
+        &mut cur_raw,
+        &mut cur_deq,
+        &mut cur_has_var,
+        &mut next_is_redirect_target,
+        false,
+        &mut cur_seg,
+    );
+    flush_seg(&mut cur_seg, &mut segments, &mut next_is_redirect_target);
+    Ok(segments)
+}
+
+fn is_shell_env_assignment(raw: &str) -> bool {
+    let Some((lhs, _)) = raw.split_once('=') else {
+        return false;
+    };
+    let mut chars = lhs.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Fail-closed check for shell command/wrapper token obfuscation (`\rm`, `r\m`, `r""m`, `s''h`,
+/// `p\ython3`, `'r'm`, `""rm`, `$CMD`).
+fn has_obfuscated_command_token(raw: &str) -> bool {
+    if raw.contains('\\') || raw.contains('$') {
+        return true;
+    }
+    if raw.contains('\'') || raw.contains('"') {
+        let bytes = raw.as_bytes();
+        let single_outer_pair = bytes.len() >= 2
+            && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+                || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+            && !raw[1..raw.len() - 1].contains(['\'', '"']);
+        if !single_outer_pair {
+            return true;
+        }
+    }
+    false
+}
+
+fn skip_until_unescaped(chars: &[char], i: &mut usize, delim: char) -> bool {
+    while *i < chars.len() {
+        let c = chars[*i];
+        if c == '\\' {
+            *i += 2;
+            continue;
+        }
+        if c == delim {
+            *i += 1;
+            return true;
+        }
+        *i += 1;
+    }
+    false
+}
+
+fn skip_sed_address(chars: &[char], i: &mut usize) -> bool {
+    let len = chars.len();
+    if *i >= len {
+        return true;
+    }
+    match chars[*i] {
+        '0'..='9' => {
+            while *i < len && chars[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            if *i < len && chars[*i] == '~' {
+                *i += 1;
+                if *i >= len || !chars[*i].is_ascii_digit() {
+                    return false;
+                }
+                while *i < len && chars[*i].is_ascii_digit() {
+                    *i += 1;
+                }
+            }
+            true
+        }
+        '$' => {
+            *i += 1;
+            true
+        }
+        '+' => {
+            *i += 1;
+            if *i >= len || !chars[*i].is_ascii_digit() {
+                return false;
+            }
+            while *i < len && chars[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            true
+        }
+        '/' => {
+            *i += 1;
+            if !skip_until_unescaped(chars, i, '/') {
+                return false;
+            }
+            while *i < len && matches!(chars[*i], 'I' | 'M') {
+                *i += 1;
+            }
+            true
+        }
+        '\\' => false,
+        _ => true,
+    }
+}
+
+/// Validates that a `sed` script contains ONLY simple read-only `p` or `s` commands without
+/// `e`/`w`/`W` or any other executing/file-writing commands or flags.
+fn is_unsafe_sed_script(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut saw_any_cmd = false;
+
+    while i < len {
+        while i < len && (chars[i].is_whitespace() || chars[i] == ';' || chars[i] == '\n') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        saw_any_cmd = true;
+
+        if !skip_sed_address(&chars, &mut i) {
+            return true;
+        }
+        while i < len && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i < len && chars[i] == ',' {
+            i += 1;
+            while i < len && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            if !skip_sed_address(&chars, &mut i) {
+                return true;
+            }
+            while i < len && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+        }
+        if i < len && chars[i] == '!' {
+            i += 1;
+            while i < len && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+        }
+        if i >= len {
+            return true;
+        }
+
+        match chars[i] {
+            'p' => {
+                i += 1;
+                while i < len && (chars[i] == ' ' || chars[i] == '\t') {
+                    i += 1;
+                }
+                if i < len && chars[i] != ';' && chars[i] != '\n' {
+                    return true;
+                }
+            }
+            's' => {
+                i += 1;
+                if i >= len || chars[i] == '\n' || chars[i] == '\\' {
+                    return true;
+                }
+                let delim = chars[i];
+                i += 1;
+                if !skip_until_unescaped(&chars, &mut i, delim) {
+                    return true;
+                }
+                if !skip_until_unescaped(&chars, &mut i, delim) {
+                    return true;
+                }
+                while i < len && chars[i] != ';' && chars[i] != '\n' {
+                    let fl = chars[i];
+                    if fl == ' ' || fl == '\t' {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(fl, 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9') {
+                        i += 1;
+                    } else {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+
+    !saw_any_cmd
+}
+
+/// Fail-closed validator for `sed` invocations: permits only simple read-only `-n`/`-E`/`-r`
+/// (and validated `-e`/`--expression`) with `p`/`s` scripts free of `e`/`w`/`W` execution or
+/// file-writing scripts/flags.
+fn is_unsafe_sed_invocation(rest: &[ShellWord]) -> bool {
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut saw_explicit_expr = false;
+    let mut after_double_dash = false;
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i].is_redirect_target || rest[i].is_redirect_fd {
+            i += 1;
+            continue;
+        }
+        let a = rest[i].dequoted.as_str();
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') && a.len() > 1 {
+            if a == "-e" || a == "--expression" {
+                saw_explicit_expr = true;
+                let Some(next) = rest.get(i + 1) else {
+                    return true;
+                };
+                scripts.push(next.dequoted.as_str());
+                i += 2;
+                continue;
+            }
+            if let Some(expr) = a.strip_prefix("--expression=") {
+                saw_explicit_expr = true;
+                scripts.push(expr);
+                i += 1;
+                continue;
+            }
+            if !a.starts_with("--")
+                && let Some(expr) = a.strip_prefix("-e")
+            {
+                saw_explicit_expr = true;
+                scripts.push(expr);
+                i += 1;
+                continue;
+            }
+            if matches!(a, "--quiet" | "--silent" | "--regexp-extended") {
+                i += 1;
+                continue;
+            }
+            if !a.starts_with("--") && a[1..].chars().all(|c| matches!(c, 'n' | 'E' | 'r')) {
+                i += 1;
+                continue;
+            }
+            return true;
+        }
+        positional.push(a);
+        i += 1;
+    }
+
+    if !saw_explicit_expr {
+        let Some(&first) = positional.first() else {
+            return true;
+        };
+        scripts.push(first);
+    }
+
+    if scripts.is_empty() {
+        return true;
+    }
+    scripts.into_iter().any(is_unsafe_sed_script)
+}
+
 /// Detects mutating, redirecting, or arbitrary-interpreter shell commands for read-only swarm workers.
 pub fn is_mutating_shell_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
@@ -2636,54 +3254,63 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
         return true;
     }
 
-    // Inspect each shell command segment separated by `;`, `|`, `&&`, `||`, or newlines.
-    let normalized = stripped_fd
-        .replace("&&", "\n")
-        .replace("||", "\n")
-        .replace([';', '|', '\r'], "\n");
+    // Inspect each shell command segment separated by unquoted `;`, `|`, `&&`, `||`, `&`, `(`, `)`, or newlines.
+    let Ok(segments) = parse_shell_segments(&stripped_fd, true) else {
+        return true;
+    };
 
-    for segment in normalized.lines() {
-        let trimmed_seg = segment.trim();
-        if trimmed_seg.is_empty() {
-            continue;
-        }
-
-        let tokens: Vec<String> = trimmed_seg
-            .split_whitespace()
-            .map(|t| {
-                t.trim_matches(|c: char| matches!(c, '(' | ')' | '{' | '}' | '"' | '\'' | '`'))
-                    .to_string()
-            })
-            .filter(|t| !t.is_empty())
-            .collect();
+    for tokens in segments {
         if tokens.is_empty() {
             continue;
         }
 
-        // Peel leading env assignments (`FOO=bar cmd ...`) and wrapper binaries + their flags
-        // (`env`, `sudo`, `xargs`, `timeout`, `nice`, `time`, `stdbuf`, `setsid`, `ionice`,
-        // `nohup`, `command`, `exec`).
+        // Peel leading input redirections (`</dev/null rm ...`, `0<file python3`), env assignments
+        // (`FOO=bar cmd ...`), and wrapper binaries + their flags (`env`, `sudo`, `xargs`,
+        // `timeout`, `nice`, `time`, `stdbuf`, `setsid`, `ionice`, `nohup`, `command`, `exec`,
+        // `builtin`).
         let mut idx = 0;
         while idx < tokens.len() {
-            let raw_tok = tokens[idx].as_str();
-            if raw_tok.contains('=') && !raw_tok.starts_with('-') {
+            if tokens[idx].is_redirect_target || tokens[idx].is_redirect_fd {
                 idx += 1;
                 continue;
             }
-            let tok = raw_tok.rsplit('/').next().unwrap_or(raw_tok);
+            let raw_tok = tokens[idx].raw.as_str();
+            let deq_tok = tokens[idx].dequoted.as_str();
+            if deq_tok == "{" || deq_tok == "}" || deq_tok == "!" {
+                idx += 1;
+                continue;
+            }
+            if is_shell_env_assignment(raw_tok) {
+                idx += 1;
+                continue;
+            }
+            if has_obfuscated_command_token(raw_tok) {
+                return true;
+            }
+            let tok = deq_tok.rsplit('/').next().unwrap_or(deq_tok);
             match tok {
                 "env" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
                         }
-                        if matches!(
-                            a,
-                            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
-                        ) {
+                        // Unconditionally block `env -S` / `--split-string` anywhere in `env` args!
+                        if a == "-S"
+                            || a == "--split-string"
+                            || a.starts_with("--split-string=")
+                            || a.starts_with("-S")
+                            || (a.starts_with('-')
+                                && !a.starts_with("--")
+                                && !a.starts_with("-u")
+                                && !a.starts_with("-C")
+                                && a[1..].contains('S'))
+                        {
+                            return true;
+                        }
+                        if matches!(a, "-u" | "-C" | "--unset" | "--chdir") {
                             idx += 2;
                             continue;
                         }
@@ -2697,7 +3324,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "sudo" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2716,7 +3343,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "xargs" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2738,7 +3365,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "timeout" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2761,7 +3388,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "nice" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2780,7 +3407,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "time" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2806,7 +3433,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "stdbuf" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2825,7 +3452,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "setsid" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2840,7 +3467,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 "ionice" => {
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2859,11 +3486,11 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                         break;
                     }
                 }
-                "nohup" | "command" | "exec" => {
+                "nohup" | "command" | "exec" | "builtin" => {
                     let is_exec = tok == "exec";
                     idx += 1;
                     while idx < tokens.len() {
-                        let a = tokens[idx].as_str();
+                        let a = tokens[idx].dequoted.as_str();
                         if a == "--" {
                             idx += 1;
                             break;
@@ -2886,7 +3513,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
             continue;
         }
 
-        let bin_raw = tokens[idx].as_str();
+        let bin_raw = tokens[idx].dequoted.as_str();
         let bin = bin_raw.rsplit('/').next().unwrap_or(bin_raw);
         let rest = &tokens[idx + 1..];
 
@@ -2909,6 +3536,9 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 | "unlink"
                 | "shred"
                 | "patch"
+                | "eval"
+                | "source"
+                | "."
                 | "python"
                 | "python3"
                 | "ruby"
@@ -2922,6 +3552,13 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 | "sh"
                 | "zsh"
                 | "dash"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "fish"
+                | "ash"
+                | "ed"
+                | "ex"
                 | "wget"
                 | "tar"
                 | "unzip"
@@ -2936,9 +3573,10 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
         }
 
         if bin == "curl"
-            && rest.iter().any(|a| {
+            && rest.iter().any(|w| {
+                let a = w.dequoted.as_str();
                 matches!(
-                    a.as_str(),
+                    a,
                     "-o" | "-O"
                         | "-X"
                         | "-d"
@@ -2963,38 +3601,68 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
         }
 
         if matches!(bin, "awk" | "gawk" | "mawk" | "nawk")
-            && rest
-                .iter()
-                .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--include"))
+            && rest.iter().any(|w| {
+                let a = w.dequoted.as_str();
+                a == "-i"
+                    || a.starts_with("-i")
+                    || a.starts_with("--include")
+                    || a == "-l"
+                    || a.starts_with("-l")
+                    || a.starts_with("--load")
+                    || a == "-f"
+                    || a.starts_with("-f")
+                    || a.starts_with("--file")
+                    || a.contains("system")
+                    || a.contains("getline")
+                    || a.contains('|')
+                    || a.contains('>')
+            })
         {
             return true;
         }
 
         if bin == "find"
-            && rest.iter().any(|a| {
+            && rest.iter().any(|w| {
                 matches!(
-                    a.as_str(),
-                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+                    w.dequoted.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-fls"
                 )
             })
         {
             return true;
         }
 
-        if bin == "sed"
-            && rest
-                .iter()
-                .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("--in-place"))
-        {
+        if bin == "sed" && is_unsafe_sed_invocation(rest) {
             return true;
         }
 
         if bin == "git" {
-            // Skip global git options like `-C <dir>`, `-c k=v`, `--git-dir=...`.
+            // Unconditionally block `git -c` / `--config-env` / `--exec-path` anywhere in `git` args
+            // (prevents arbitrary command execution via `core.pager`, `diff.external`, `core.fsmonitor`, etc.).
+            if rest.iter().any(|w| {
+                let a = w.dequoted.as_str();
+                a == "-c"
+                    || (a.starts_with("-c") && !a.starts_with("--"))
+                    || a == "--config-env"
+                    || a.starts_with("--config-env=")
+                    || a == "--exec-path"
+                    || a.starts_with("--exec-path=")
+            }) {
+                return true;
+            }
+            // Skip global git options like `-C <dir>`, `--git-dir=...`.
             let mut g = 0;
             while g < rest.len() {
-                let a = rest[g].as_str();
-                if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                let a = rest[g].dequoted.as_str();
+                if matches!(a, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
                     g += 2;
                     continue;
                 }
@@ -3004,7 +3672,7 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
                 }
                 break;
             }
-            if let Some(sub) = rest.get(g).map(String::as_str)
+            if let Some(sub) = rest.get(g).map(|w| w.dequoted.as_str())
                 && matches!(
                     sub,
                     "config"
@@ -3040,42 +3708,99 @@ pub fn is_mutating_shell_command(cmd: &str) -> bool {
     false
 }
 
-/// Rejects `..` path traversal tokens or absolute paths outside `worktree_root` inside
-/// read-only worker `shell_run` commands.
+/// Rejects `..` path traversal tokens, tilde (`~`) expansions, `$` env-var path expansions,
+/// bare `cd`/`pushd` escapes, `<` input redirections to outside paths, and absolute paths
+/// outside `worktree_root` inside read-only worker `shell_run` commands.
 fn find_shell_path_escape(cmd: &str, worktree_root: &Path) -> Option<String> {
-    let normalized = cmd
-        .replace("&&", " ")
-        .replace("||", " ")
-        .replace([';', '|', '\r', '\n'], " ");
-    for raw in normalized.split_whitespace() {
-        let stripped = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '{' | '}'));
-        if stripped.is_empty() {
-            continue;
-        }
-        // Check both the full token and the RHS of `--flag=/abs/path` or `VAR=../secret`
-        let candidates: [&str; 2] = match stripped.split_once('=') {
-            Some((_, rhs)) => [stripped, rhs],
-            None => [stripped, ""],
-        };
-        for cand in candidates {
-            let c = cand.trim_matches(|ch: char| matches!(ch, '"' | '\''));
-            if c.is_empty() {
+    let Ok(segments) = parse_shell_segments(cmd, true) else {
+        return Some("<unterminated-quote>".to_string());
+    };
+
+    for seg in segments {
+        // Check for bare `cd` / `pushd` (jumps to $HOME / $OLDPWD / dir stack) or escaping target.
+        let mut cmd_idx = 0;
+        while cmd_idx < seg.len() {
+            if seg[cmd_idx].is_redirect_target || seg[cmd_idx].is_redirect_fd {
+                cmd_idx += 1;
                 continue;
             }
-            if c == ".."
-                || c.starts_with("../")
-                || c.ends_with("/..")
-                || c.contains("/../")
-                || c == "~"
-                || c.starts_with("~/")
+            let deq = seg[cmd_idx].dequoted.as_str();
+            if matches!(deq, "{" | "}" | "!" | "builtin" | "command")
+                || is_shell_env_assignment(&seg[cmd_idx].raw)
             {
-                return Some(c.to_string());
+                cmd_idx += 1;
+                continue;
             }
-            if c.starts_with('/')
-                && c != "/dev/null"
-                && canonicalize_within_root(worktree_root, Path::new(c)).is_err()
-            {
-                return Some(c.to_string());
+            break;
+        }
+        if let Some(cmd_word) = seg.get(cmd_idx) {
+            let cmd_bin = cmd_word
+                .dequoted
+                .rsplit('/')
+                .next()
+                .unwrap_or(cmd_word.dequoted.as_str());
+            if matches!(cmd_bin, "cd" | "pushd") {
+                let mut arg_idx = cmd_idx + 1;
+                while arg_idx < seg.len() {
+                    let a = seg[arg_idx].dequoted.as_str();
+                    if a == "--" {
+                        arg_idx += 1;
+                        break;
+                    }
+                    if matches!(a, "-L" | "-P" | "-e" | "-@" | "-n") {
+                        arg_idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let Some(target_word) = seg.get(arg_idx) else {
+                    return Some(cmd_bin.to_string());
+                };
+                let target = target_word.dequoted.as_str();
+                if target.is_empty()
+                    || target == "-"
+                    || target.starts_with('+')
+                    || target.starts_with('-')
+                {
+                    return Some(format!("{cmd_bin} {target}"));
+                }
+                if target_word.has_var_expansion
+                    || target.starts_with('~')
+                    || target.split('/').any(|s| s == "..")
+                    || canonicalize_within_root(worktree_root, Path::new(target)).is_err()
+                {
+                    return Some(target.to_string());
+                }
+            }
+        }
+
+        for word in &seg {
+            if word.has_var_expansion {
+                return Some(word.raw.clone());
+            }
+            let full = word.dequoted.as_str();
+            if full.is_empty() {
+                continue;
+            }
+            // Check both the full de-quoted token and the RHS of `--flag=/abs/path` or `VAR=../secret`
+            let candidates: [&str; 2] = match full.split_once('=') {
+                Some((_, rhs)) => [full, rhs],
+                None => [full, ""],
+            };
+            for cand in candidates {
+                let c = cand.trim_start_matches('<');
+                if c.is_empty() {
+                    continue;
+                }
+                if c.starts_with('~') || c.split('/').any(|seg_part| seg_part == "..") {
+                    return Some(c.to_string());
+                }
+                if c.starts_with('/')
+                    && c != "/dev/null"
+                    && canonicalize_within_root(worktree_root, Path::new(c)).is_err()
+                {
+                    return Some(c.to_string());
+                }
             }
         }
     }
@@ -4753,5 +5478,320 @@ mod tests {
         assert!(!cwd_esc.ok);
 
         let _ = dag;
+    }
+
+    #[tokio::test]
+    async fn swarm_iter3_shell_obfuscation_path_escape_swarm_pin_watchdog_drop_and_double_merge() {
+        let repo = init_dirty_git_repo();
+        let TestSwarmHarness { coord, pipe, .. } = make_harness(repo.path());
+        let snap = pipe.snapshot();
+
+        let wt = repo.path().join("wt_ro");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join("ok.rs"), "fn ok() {}\n").unwrap();
+
+        let ro_ctx = SwarmActorContext {
+            swarm_id: "sw_pin_a".into(),
+            actor: "verifier-1".into(),
+            role: SwarmWorkerRole::Verifier,
+            read_only: true,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::GitWorktree,
+        };
+
+        // P1-2: Obfuscated command/wrapper tokens, eval/source/., env -S/--split-string,
+        // awk system/getline/|/>, sed e/w scripts & flags, git -c/--config-env, and path escapes!
+        for bad in [
+            r"\rm ok.rs",
+            r"r\m ok.rs",
+            r#"r""m ok.rs"#,
+            "s''h -c id",
+            r"p\ython3 -c 'print(1)'",
+            r"e\nv rm ok.rs",
+            "eval 'rm ok.rs'",
+            "source evil.sh",
+            ". evil.sh",
+            "env -S 'rm ok.rs'",
+            "env -i --split-string='rm ok.rs'",
+            "env FOO=1 -iS 'rm ok.rs'",
+            "awk 'BEGIN { system(\"id\") }'",
+            "gawk 'BEGIN { \"id\" | getline x; print x }'",
+            "mawk 'BEGIN { print 1 | \"cat\" }'",
+            "nawk 'BEGIN { print 1 > \"out\" }'",
+            "sed 's/a/b/e' ok.rs",
+            "sed '1e touch pwned' ok.rs",
+            "sed 'w out.txt' ok.rs",
+            "sed 's/a/b/w out.txt' ok.rs",
+            "sed -e '1e id' ok.rs",
+            "sed -f evil.sed ok.rs",
+            "git -c core.pager='touch pwned' diff",
+            "git --config-env=core.pager=PAGER log",
+            "git --config-env core.pager=PAGER log",
+            "cat </etc/passwd",
+            "cat</etc/passwd",
+            "cat ~root/.bashrc",
+            "ls ~",
+            "cat ~/secret",
+            "cat .''./secret",
+            r"cat ..\//secret",
+            "cat $HOME/.bashrc",
+            r#"cat "$HOME/.bashrc""#,
+            "cat ${HOME}/.bashrc",
+            "cd",
+            "cd && ls",
+            "cd -",
+            "pushd",
+            "pushd && ls",
+            "python3<ok.rs",
+            "bash<<<id",
+            "</dev/null rm ok.rs",
+            "0</dev/null rm ok.rs",
+        ] {
+            let r = scope_swarm_execution(
+                Some(wt.clone()),
+                Some(ro_ctx.clone()),
+                pipe.execute_one(
+                    &snap,
+                    ToolCallRequest {
+                        call_id: "c_iter3_bad".into(),
+                        name: "shell_run".into(),
+                        arguments: json!({"command": bad}),
+                    },
+                ),
+            )
+            .await;
+            assert!(!r.ok, "expected P1-2 blocked shell cmd: {bad}");
+            assert_eq!(r.blocked_by.as_deref(), Some("swarm.protocol_guard"));
+        }
+
+        // Legitimate read-only commands still pass!
+        for ok_cmd in [
+            "cargo test --lib 2>&1",
+            "git diff HEAD~1..HEAD",
+            "awk '{print $1}' ok.rs",
+            "sed -n '1,20p' ok.rs",
+            "sed -E 's/foo/bar/gp' ok.rs",
+            "sed -n '1,$p' ok.rs",
+        ] {
+            let r = scope_swarm_execution(
+                Some(wt.clone()),
+                Some(ro_ctx.clone()),
+                pipe.execute_one(
+                    &snap,
+                    ToolCallRequest {
+                        call_id: "c_iter3_ok".into(),
+                        name: "shell_run".into(),
+                        arguments: json!({"command": ok_cmd}),
+                    },
+                ),
+            )
+            .await;
+            assert!(
+                r.ok,
+                "expected read-only shell cmd to pass: {ok_cmd} -> {r:?}"
+            );
+        }
+
+        // P1-3: Cross-swarm `swarm_id` pinning in protocol guard, resolve_swarm_id, status, and record_verification!
+        let cross_guard = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(ro_ctx.clone()),
+            pipe.execute_one(
+                &snap,
+                ToolCallRequest {
+                    call_id: "c_cross_sid".into(),
+                    name: "swarm".into(),
+                    arguments: json!({"action": "post", "swarm_id": "sw_pin_b", "body": "hijack"}),
+                },
+            ),
+        )
+        .await;
+        assert!(!cross_guard.ok);
+        assert_eq!(
+            cross_guard.blocked_by.as_deref(),
+            Some("swarm.protocol_guard")
+        );
+
+        let m_a = coord
+            .init_swarm("Swarm A", true, Some(4), None, None)
+            .await
+            .unwrap();
+        let m_b = coord
+            .init_swarm("Swarm B", true, Some(4), None, None)
+            .await
+            .unwrap();
+        // `active.txt` now points to Swarm B!
+        assert_eq!(
+            coord.active_swarm_id().as_deref(),
+            Some(m_b.swarm_id.as_str())
+        );
+
+        let worker_a_ctx = SwarmActorContext {
+            swarm_id: m_a.swarm_id.clone(),
+            actor: "verifier-a".into(),
+            role: SwarmWorkerRole::Verifier,
+            read_only: true,
+            worktree_root: wt.clone(),
+            isolation: IsolationMode::GitWorktree,
+        };
+        // Explicit cross-swarm target fails closed in resolve_swarm_id & record_verification.
+        let cross_post = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(worker_a_ctx.clone()),
+            coord.post_message(
+                Some(&m_b.swarm_id),
+                "verifier-a",
+                SwarmEntryKind::Post,
+                "cross swarm",
+                vec![],
+                None,
+            ),
+        )
+        .await;
+        assert!(cross_post.is_err());
+
+        let cross_verify = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(worker_a_ctx.clone()),
+            coord.record_verification(
+                Some(&m_b.swarm_id),
+                "author-b",
+                "verifier-a",
+                true,
+                "cross verify",
+            ),
+        )
+        .await;
+        assert!(cross_verify.is_err());
+
+        // Implicit `swarm_id: None` MUST default to `ctx.swarm_id` (Swarm A), NOT `active.txt` (Swarm B)!
+        let pinned_post = scope_swarm_execution(
+            Some(wt.clone()),
+            Some(worker_a_ctx.clone()),
+            coord.post_message(
+                None,
+                "verifier-a",
+                SwarmEntryKind::Post,
+                "pinned",
+                vec![],
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pinned_post.swarm_id, m_a.swarm_id);
+
+        let pinned_status =
+            scope_swarm_execution(Some(wt.clone()), Some(worker_a_ctx), coord.status(None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(pinned_status.manifest.swarm_id, m_a.swarm_id);
+
+        // P2-9: Double-merge idempotency returns `Ok(MergeOutcome::NoChanges)` without rescue branch!
+        let author_provider = Arc::new(MockProvider::new(vec![
+            ModelResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "call_dm".into(),
+                    name: "write_file".into(),
+                    arguments: json!({
+                        "path": "double_merge.rs",
+                        "content": "pub fn dm() -> i32 { 7 }\n"
+                    }),
+                }],
+                finish_reason: "tool_calls".into(),
+                reasoning_content: None,
+                thinking_signature: None,
+                usage: TokenUsage::default(),
+            },
+            ModelResponse::text_only("Done."),
+        ]));
+        let _w = coord
+            .spawn_worker(
+                Some(&m_b.swarm_id),
+                "author-dm",
+                SwarmWorkerRole::Author,
+                "Add double_merge.rs",
+                vec!["double_merge.rs".into()],
+                author_provider,
+                Some(4),
+                Some(30.0),
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = coord
+            .wait_workers(
+                Some(&m_b.swarm_id),
+                Some(vec!["author-dm".into()]),
+                30.0,
+                false,
+            )
+            .await
+            .unwrap();
+        coord
+            .record_verification(
+                Some(&m_b.swarm_id),
+                "author-dm",
+                "verifier-dm",
+                true,
+                "verified",
+            )
+            .await
+            .unwrap();
+        let first_merge = coord
+            .merge_worker(Some(&m_b.swarm_id), "author-dm", false, Some("dm_1"))
+            .await
+            .unwrap();
+        assert!(matches!(first_merge, MergeOutcome::Merged { .. }));
+        // Second merge with a DIFFERENT request_id (and None) must return NoChanges cleanly!
+        let second_merge = coord
+            .merge_worker(Some(&m_b.swarm_id), "author-dm", false, Some("dm_2"))
+            .await
+            .unwrap();
+        assert_eq!(second_merge, MergeOutcome::NoChanges);
+        let third_merge = coord
+            .merge_worker(Some(&m_b.swarm_id), "author-dm", false, None)
+            .await
+            .unwrap();
+        assert_eq!(third_merge, MergeOutcome::NoChanges);
+
+        let _ = coord.stop_swarm(Some(&m_b.swarm_id), false, true).await;
+        let _ = coord.stop_swarm(Some(&m_a.swarm_id), false, true).await;
+
+        // P1-5: Dropping the last `SwarmCoordinator` immediately aborts active watchdog tasks via WatchdogRegistry::drop!
+        let tmp_wd = TempDir::new().unwrap();
+        let wd_handle = {
+            let TestSwarmHarness {
+                coord: wd_coord, ..
+            } = make_harness(tmp_wd.path());
+            let m_wd = wd_coord
+                .init_swarm("Watchdog drop test", false, Some(2), None, None)
+                .await
+                .unwrap();
+            let h = wd_coord
+                .watchdog_tasks
+                .0
+                .lock()
+                .unwrap()
+                .get(&m_wd.swarm_id)
+                .cloned()
+                .expect("watchdog task should be registered");
+            assert!(!h.is_finished(), "watchdog should be running before drop");
+            h
+            // `wd_coord` drops here; `WatchdogRegistry::drop` MUST abort the task immediately!
+        };
+        for _ in 0..20 {
+            if wd_handle.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            wd_handle.is_finished(),
+            "watchdog task must be aborted immediately when SwarmCoordinator drops"
+        );
     }
 }

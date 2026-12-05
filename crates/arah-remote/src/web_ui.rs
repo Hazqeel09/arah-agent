@@ -2604,7 +2604,7 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
 
   function isSyntheticSwarmEntryId(id) {
     const s = String(id || '');
-    return !s || s.startsWith('msg_') || s.startsWith('seq_');
+    return !s || /^msg_\d+_\d+$/.test(s) || s.startsWith('seq_');
   }
 
   function mergeSwarmBoardEntry(prev, next) {
@@ -4607,14 +4607,21 @@ pub const WEB_CONSOLE_JS: &str = r###"(function () {
         scheduleSwarmSync();
       }
     } else if (topic === 'swarm.message') {
-      swarmMsgSeq += 1;
       const activeSwarm = store.getSnapshot().swarmStatus;
-      const activeSwarmId = (activeSwarm && activeSwarm.swarm_id) ? String(activeSwarm.swarm_id) : '';
+      const activeSwarmId = (activeSwarm && activeSwarm.swarm_id) ? String(activeSwarm.swarm_id).trim() : '';
       const entry = normalizeSwarmBoardEntry(
         { swarm_id: activeSwarmId, ...p, timestamp_ms: evTs },
-        swarmMsgSeq,
+        swarmMsgSeq + 1,
       );
+      if (activeSwarmId && entry.swarm_id && entry.swarm_id !== activeSwarmId) {
+        return;
+      }
+      swarmMsgSeq += 1;
       store.update((cur) => {
+        const curSwarmId = (cur.swarmStatus && cur.swarmStatus.swarm_id) ? String(cur.swarmStatus.swarm_id).trim() : '';
+        if (curSwarmId && entry.swarm_id && entry.swarm_id !== curSwarmId) {
+          return cur;
+        }
         const nextBoard = appendSwarmBoardEntries(cur.swarmBoard, [entry]);
         const nextPatch = { ...cur, swarmBoard: nextBoard };
         if (entry.kind === 'escalation') {

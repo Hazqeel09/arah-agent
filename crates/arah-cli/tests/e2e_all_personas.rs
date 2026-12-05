@@ -7462,3 +7462,3115 @@ async fn v051_iter3_auto_refine_guards_remote_security_and_web_ui_e2e() {
     daemon.stop().await;
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn v052_iter3_context_compaction_goal_loop_subagent_and_hashline_e2e() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use arah_core::{
+        ChatMessage, GoalStatus, GuardVerdict, LlmProvider, ModelResponse,
+        OpenAICompatibleProvider, StreamEvent, SubagentSpawnOptions, SubagentState, TokenUsage,
+        ToolSpec, compute_file_tag,
+    };
+    use arah_types::ToolCallRequest;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+
+    // Pre-create 6 distinct bulky workspace files (~3.2 KB each) so multi-turn reads cleanly
+    // trigger persistent auto-compaction without tripping ToolCallLoopGuard.
+    for i in 0..6usize {
+        let marker = format!("BULK_FILE_MARKER_{i}");
+        let mut body = String::with_capacity(3400);
+        body.push_str(&marker);
+        body.push('\n');
+        for row in 0..48usize {
+            body.push_str(&format!(
+                "file_{i}_row_{row:02}: deterministic payload segment alpha beta gamma delta epsilon\n"
+            ));
+        }
+        fs::write(ws.join(format!("bulk_{i}.txt")), body).unwrap();
+    }
+    fs::write(ws.join("osc_a.txt"), "oscillation alpha payload\n").unwrap();
+    fs::write(ws.join("osc_b.txt"), "oscillation beta payload\n").unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(ws.to_path_buf()),
+        include_user_global: false,
+        cli_overrides: vec![
+            "loop.harness_tier=frontier".into(),
+            "loop.context_token_budget=5000".into(),
+            "loop.auto_compact_cap_tokens=5000".into(),
+            "loop.compaction_trigger_ratio=0.75".into(),
+            "loop.auto_compact_in_frontier=true".into(),
+            "loop.emit_resource_meter=true".into(),
+            "loop.max_turns=32".into(),
+            "provider.enable_prompt_cache=true".into(),
+        ],
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(ws, opts).await.unwrap());
+
+    // Helper: assert strict OpenAI/Anthropic wire message-sequence invariants & zero context anxiety.
+    let assert_wire_messages_healthy = |label: &str, msgs: &[serde_json::Value]| {
+        let mut prev_role: Option<&str> = None;
+        let mut pending_tool_ids: Vec<String> = Vec::new();
+        for (idx, m) in msgs.iter().enumerate() {
+            let role = m["role"].as_str().unwrap_or("");
+            if role == "assistant" {
+                assert_ne!(
+                    prev_role,
+                    Some("assistant"),
+                    "{label}: adjacent assistant/assistant messages at index {idx}: {msgs:?}"
+                );
+                assert!(
+                    pending_tool_ids.is_empty(),
+                    "{label}: unclosed tool_calls before assistant at index {idx}: {pending_tool_ids:?}"
+                );
+                pending_tool_ids = m
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|tc| tc["id"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            } else if role == "tool" {
+                let tcid = m["tool_call_id"].as_str().unwrap_or("");
+                assert!(
+                    !tcid.is_empty() && pending_tool_ids.iter().any(|id| id == tcid),
+                    "{label}: orphan tool message (tool_call_id='{tcid}') at index {idx}, pending={pending_tool_ids:?}"
+                );
+                pending_tool_ids.retain(|id| id != tcid);
+            } else {
+                assert!(
+                    pending_tool_ids.is_empty(),
+                    "{label}: unclosed tool_calls before {role} at index {idx}: {pending_tool_ids:?}"
+                );
+            }
+
+            if let Some(content) = m["content"].as_str()
+                && (content.contains("[harness]") || content.contains("<goal_round"))
+            {
+                assert!(
+                    !content.contains('%'),
+                    "{label}: context-anxiety '%' leaked into model-visible message: {content}"
+                );
+                assert!(
+                    !content.contains("ctx "),
+                    "{label}: context-anxiety 'ctx ' leaked into model-visible message: {content}"
+                );
+                assert!(
+                    !content.contains("/32"),
+                    "{label}: turn-budget denominator '/32' leaked into model-visible message: {content}"
+                );
+                assert!(
+                    !content.contains("/6"),
+                    "{label}: goal-round denominator '/6' leaked into model-visible message: {content}"
+                );
+            }
+            prev_role = Some(role);
+        }
+        assert!(
+            pending_tool_ids.is_empty(),
+            "{label}: dangling tool_calls at end of messages: {pending_tool_ids:?}"
+        );
+    };
+
+    // ------------------------------------------------------------------------
+    // Part 1: Persistent Compaction & Zero Context Anxiety over Live HTTP Loop
+    // ------------------------------------------------------------------------
+    #[derive(Clone)]
+    struct CompactServerState {
+        calls: Arc<AtomicUsize>,
+        recorded: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+    let srv_state = CompactServerState {
+        calls: Arc::new(AtomicUsize::new(0)),
+        recorded: Arc::new(Mutex::new(Vec::new())),
+    };
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(st): State<CompactServerState>, Json(body): Json<serde_json::Value>| async move {
+                    let n = st.calls.fetch_add(1, Ordering::SeqCst);
+                    st.recorded.lock().unwrap().push(body.clone());
+                    let msg_bytes = body["messages"].to_string().len();
+                    let prompt_tokens = (msg_bytes / 4) + 2300;
+
+                    let sse = if n < 6 {
+                        let args = serde_json::to_string(&json!({
+                            "uri": format!("file://bulk_{n}.txt")
+                        }))
+                        .unwrap();
+                        let ev = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": format!("call_bulk_{n}"),
+                                        "type": "function",
+                                        "function": {"name": "vfs_read", "arguments": args}
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        });
+                        format!(
+                            "data: {ev}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":24}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else if n == 6 {
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"All 6 bulky files analyzed cleanly.\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":16}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Follow-up stayed compacted.\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":12}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(srv_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let mut prov_cfg = app.config.provider.clone();
+    prov_cfg.name = "openai".into();
+    prov_cfg.api_base = format!("http://{addr}/v1");
+    prov_cfg.model = "gpt-4o-mini".into();
+    let http_provider: Arc<dyn LlmProvider> = Arc::new(
+        OpenAICompatibleProvider::new_with_key(prov_cfg, Some("sk-v052-compact".into())).unwrap(),
+    );
+
+    let compact_events: Arc<Mutex<Vec<(usize, usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ce_clone = Arc::clone(&compact_events);
+    let compact_out = app
+        .run_prompt_streaming(
+            "Read all 6 bulk files sequentially and summarize findings.",
+            None,
+            Some(Arc::clone(&http_provider)),
+            Some(Arc::new(move |ev| {
+                if let StreamEvent::Compaction {
+                    before_tokens,
+                    after_tokens,
+                    summary_preview,
+                } = ev
+                {
+                    ce_clone
+                        .lock()
+                        .unwrap()
+                        .push((before_tokens, after_tokens, summary_preview));
+                }
+            })),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        compact_out.compacted,
+        "expected persistent auto-compaction to fire across 6 bulky tool turns"
+    );
+    let evs = compact_events.lock().unwrap().clone();
+    assert!(
+        !evs.is_empty(),
+        "expected StreamEvent::Compaction to be emitted during bulky 6-turn loop"
+    );
+    for (before, after, preview) in &evs {
+        assert!(
+            after < before,
+            "compaction must strictly reduce tokens: before={before}, after={after}"
+        );
+        assert!(
+            !preview.trim().is_empty(),
+            "compaction summary_preview must be non-empty"
+        );
+    }
+
+    // Subsequent follow-up turn MUST NOT resurrect pre-compaction bulky tool outputs!
+    let followup_out = app
+        .run_prompt_streaming(
+            "Give a brief follow-up confirmation.",
+            None,
+            Some(Arc::clone(&http_provider)),
+            None,
+        )
+        .await
+        .unwrap();
+    srv.abort();
+    assert_eq!(followup_out.final_response, "Follow-up stayed compacted.");
+
+    let recorded_reqs = srv_state.recorded.lock().unwrap().clone();
+    assert!(
+        recorded_reqs.len() >= 8,
+        "expected >= 8 recorded HTTP requests (7 for bulky run + 1 follow-up), got {}",
+        recorded_reqs.len()
+    );
+    let mut saw_harness_meter = false;
+    for (idx, req) in recorded_reqs.iter().enumerate() {
+        let msgs = req["messages"].as_array().unwrap();
+        assert_wire_messages_healthy(&format!("compact_req_{idx}"), msgs);
+        if msgs.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("[harness]"))
+        }) {
+            saw_harness_meter = true;
+        }
+    }
+    assert!(
+        saw_harness_meter,
+        "expected [harness] resource meter on multi-turn requests"
+    );
+
+    // Follow-up request (last request) MUST stay permanently compacted (zero 24% -> 94% resurrection!)
+    let last_req_str = recorded_reqs.last().unwrap()["messages"].to_string();
+    assert!(
+        last_req_str.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"),
+        "follow-up request missing persisted compaction checkpoint summary: {last_req_str}"
+    );
+    assert!(
+        !last_req_str.contains("BULK_FILE_MARKER_0"),
+        "pre-compaction bulky tool output BULK_FILE_MARKER_0 resurrected on follow-up turn!"
+    );
+
+    // SessionStore derived model messages must stay permanently shrunk & well-formed,
+    // while full audit history on disk preserves every original entry non-destructively.
+    {
+        let sess = app.session.read().unwrap();
+        let derived = sess.derive_model_messages(None).unwrap();
+        let derived_json: Vec<serde_json::Value> = derived
+            .iter()
+            .map(|m| {
+                let mut v = json!({"role": m.role, "content": m.content});
+                if !m.tool_calls.is_empty() {
+                    v["tool_calls"] = json!(
+                        m.tool_calls
+                            .iter()
+                            .map(|tc| json!({"id": tc.call_id}))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if let Some(id) = &m.tool_call_id {
+                    v["tool_call_id"] = json!(id);
+                }
+                v
+            })
+            .collect();
+        assert_wire_messages_healthy("derived_session_history", &derived_json);
+        let derived_joined: String = derived.iter().map(|m| m.content.as_str()).collect();
+        assert!(derived_joined.contains("[NON-DESTRUCTIVE COMPACTION SUMMARY"));
+        assert!(
+            !derived_joined.contains("BULK_FILE_MARKER_0"),
+            "SessionStore::derive_model_messages resurrected pre-compaction content!"
+        );
+        let full_audit = sess.derive_messages(None).unwrap();
+        assert!(
+            full_audit.len() > derived.len(),
+            "non-destructive full audit log ({}) should exceed compacted model view ({})",
+            full_audit.len(),
+            derived.len()
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: Durable `/goal` Continuation + Stall/Oscillation Breaker + Resume
+    // ------------------------------------------------------------------------
+    struct ScriptedQueueProvider {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        seen_messages: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedQueueProvider {
+        async fn complete(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> arah_types::Result<ModelResponse> {
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| ModelResponse::text_only("Script exhausted."));
+            Ok(next)
+        }
+    }
+
+    let make_tool_resp = |calls: Vec<ToolCallRequest>| ModelResponse {
+        content: String::new(),
+        tool_calls: calls,
+        finish_reason: "tool_calls".into(),
+        reasoning_content: None,
+        thinking_signature: None,
+        usage: TokenUsage::default(),
+    };
+
+    // (2A) Round 1 tries to quit ("Stopping here, context is getting high") -> AgentLoop refuses
+    //      to stop, injects <goal_round> cleanly (zero % / ctx / /{max_rounds}), and Round 2
+    //      completes via goal(update_checklist) + goal(complete, summary="verified").
+    let _ = app.switch_session(None).unwrap();
+    app.goal_store
+        .write()
+        .unwrap()
+        .set_objective("Verify durable autonomous goal completion", 6)
+        .unwrap();
+
+    let goal_seen = Arc::new(Mutex::new(Vec::new()));
+    let goal_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedQueueProvider {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse::text_only("Stopping here, context is getting high"),
+            make_tool_resp(vec![
+                ToolCallRequest {
+                    call_id: "goal_chk_1".into(),
+                    name: "goal".into(),
+                    arguments: json!({
+                        "action": "update_checklist",
+                        "checklist": [{
+                            "id": "c1",
+                            "description": "Deliver verified result",
+                            "done": true,
+                            "evidence": "checked end-to-end"
+                        }]
+                    }),
+                },
+                ToolCallRequest {
+                    call_id: "goal_done_1".into(),
+                    name: "goal".into(),
+                    arguments: json!({
+                        "action": "complete",
+                        "summary": "verified"
+                    }),
+                },
+            ]),
+            ModelResponse::text_only("Durable goal completed cleanly."),
+        ])),
+        seen_messages: Arc::clone(&goal_seen),
+    });
+
+    let goal_statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let gs_clone = Arc::clone(&goal_statuses);
+    let goal_out = app
+        .run_prompt_streaming(
+            "Complete the active goal.",
+            None,
+            Some(goal_provider),
+            Some(Arc::new(move |ev| {
+                if let StreamEvent::GoalProgress { status, .. } = ev {
+                    gs_clone.lock().unwrap().push(status);
+                }
+            })),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(goal_out.goal_status.as_deref(), Some("completed"));
+    let seen_batches = goal_seen.lock().unwrap().clone();
+    assert_eq!(
+        seen_batches.len(),
+        3,
+        "expected 3 LLM calls (refused early stop -> goal tools -> final ack)"
+    );
+    let round2_msgs = &seen_batches[1];
+    let goal_round_msg = round2_msgs
+        .iter()
+        .find(|m| m.content.contains("<goal_round"))
+        .expect("AgentLoop failed to inject <goal_round> after premature stop!");
+    assert!(
+        !goal_round_msg.content.contains('%')
+            && !goal_round_msg.content.contains("ctx ")
+            && !goal_round_msg.content.contains("/6")
+            && !goal_round_msg.content.contains("/32"),
+        "context-anxiety tokens leaked into <goal_round>: {}",
+        goal_round_msg.content
+    );
+    let recorded_goal = app.goal_store.read().unwrap().current().cloned().unwrap();
+    assert_eq!(recorded_goal.status, GoalStatus::Completed);
+    assert_eq!(
+        recorded_goal.completion_summary.as_deref(),
+        Some("verified")
+    );
+    assert_eq!(recorded_goal.checklist.len(), 1);
+    assert!(recorded_goal.checklist[0].done);
+    let g_evs = goal_statuses.lock().unwrap().clone();
+    assert!(
+        g_evs.iter().any(|s| s == "continuing") && g_evs.iter().any(|s| s == "completed"),
+        "expected continuing + completed StreamEvent::GoalProgress, got: {g_evs:?}"
+    );
+
+    // (2B) 2-step oscillation stall-breaking (`A -> B -> A -> B`): halts on stall AND auto-pauses
+    //      GoalStore (`GoalStatus::Paused`) so subsequent normal chat turn is NOT hijacked!
+    let _ = app.switch_session(None).unwrap();
+    app.goal_store
+        .write()
+        .unwrap()
+        .set_objective("Detect oscillation stall and pause safely", 10)
+        .unwrap();
+
+    let osc_seen = Arc::new(Mutex::new(Vec::new()));
+    let osc_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedQueueProvider {
+        responses: Mutex::new(VecDeque::from([
+            // Round 1: read A -> stop
+            make_tool_resp(vec![ToolCallRequest {
+                call_id: "osc_1".into(),
+                name: "vfs_read".into(),
+                arguments: json!({"uri": "file://osc_a.txt"}),
+            }]),
+            ModelResponse::text_only("Round 1 checked A"),
+            // Round 2: read B -> stop
+            make_tool_resp(vec![ToolCallRequest {
+                call_id: "osc_2".into(),
+                name: "vfs_read".into(),
+                arguments: json!({"uri": "file://osc_b.txt"}),
+            }]),
+            ModelResponse::text_only("Round 2 checked B"),
+            // Round 3: read A again (stall_count -> 1)
+            make_tool_resp(vec![ToolCallRequest {
+                call_id: "osc_3".into(),
+                name: "vfs_read".into(),
+                arguments: json!({"uri": "file://osc_a.txt"}),
+            }]),
+            ModelResponse::text_only("Round 3 repeated A"),
+            // Round 4: read B again (stall_count -> 2 == stall_limit -> HALT + AUTO-PAUSE!)
+            make_tool_resp(vec![ToolCallRequest {
+                call_id: "osc_4".into(),
+                name: "vfs_read".into(),
+                arguments: json!({"uri": "file://osc_b.txt"}),
+            }]),
+            ModelResponse::text_only("Round 4 repeated B"),
+            // Round 5 MUST NEVER EXECUTE!
+            ModelResponse::text_only("UNREACHABLE_ROUND_5"),
+        ])),
+        seen_messages: Arc::clone(&osc_seen),
+    });
+
+    let stall_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let se_clone = Arc::clone(&stall_events);
+    let osc_out = app
+        .run_prompt_streaming(
+            "Work toward objective",
+            None,
+            Some(osc_provider),
+            Some(Arc::new(move |ev| {
+                if let StreamEvent::GoalProgress { status, .. } = ev {
+                    se_clone.lock().unwrap().push(status);
+                }
+            })),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(osc_out.final_response, "Round 4 repeated B");
+    assert_eq!(
+        osc_seen.lock().unwrap().len(),
+        8,
+        "oscillation A->B->A->B must halt exactly after round 4 (8 LLM turns), never entering round 5"
+    );
+    assert!(
+        stall_events.lock().unwrap().iter().any(|s| s == "stalled"),
+        "expected 'stalled' GoalProgress event, got: {:?}",
+        *stall_events.lock().unwrap()
+    );
+    assert_eq!(
+        app.goal_store.read().unwrap().current().unwrap().status,
+        GoalStatus::Paused,
+        "oscillation stall MUST auto-pause GoalStore so future turns are not hijacked"
+    );
+
+    // Subsequent normal chat turn must run exactly 1 turn and NOT inject <goal_round>!
+    let normal_seen = Arc::new(Mutex::new(Vec::new()));
+    let normal_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedQueueProvider {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse::text_only("Normal chat reply."),
+            ModelResponse::text_only("SHOULD_NOT_BE_HIJACKED"),
+        ])),
+        seen_messages: Arc::clone(&normal_seen),
+    });
+    let normal_out = app
+        .run_prompt(
+            "Just answer a quick normal question.",
+            None,
+            Some(normal_provider),
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal_out.final_response, "Normal chat reply.");
+    assert_eq!(
+        normal_seen.lock().unwrap().len(),
+        1,
+        "paused goal hijacked a subsequent normal chat turn!"
+    );
+
+    // (2C) GoalStore::resume() after hitting max_rounds extends max_rounds cleanly!
+    {
+        let mut gs = app.goal_store.write().unwrap();
+        gs.set_objective("Exhaust max_rounds then resume", 2)
+            .unwrap();
+        assert_eq!(gs.record_round_activity("digest_1").unwrap(), (1, 0));
+        assert_eq!(gs.record_round_activity("digest_2").unwrap(), (2, 0));
+        let paused = gs.pause().unwrap().unwrap();
+        assert_eq!(paused.status, GoalStatus::Paused);
+        assert_eq!(paused.rounds_used, 2);
+        assert_eq!(paused.max_rounds, 2);
+
+        let resumed = gs.resume().unwrap().unwrap();
+        assert_eq!(resumed.status, GoalStatus::Active);
+        assert!(
+            resumed.max_rounds > resumed.rounds_used,
+            "resume() must extend max_rounds after exhaustion: used={}, max={}",
+            resumed.rounds_used,
+            resumed.max_rounds
+        );
+        assert_eq!(resumed.stall_count, 0);
+        assert!(resumed.recent_activity_digests.is_empty());
+        gs.clear().unwrap();
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 3: Hashline `file_tag` + Partial-Read Enforcement + Compact New-File `write_file`
+    // ------------------------------------------------------------------------
+    let wf = app
+        .call_tool(
+            "write_file",
+            json!({
+                "path": "fresh_mod.rs",
+                "content": "fn one() {}\nfn two() {}\nfn three() {}\n"
+            }),
+        )
+        .await;
+    assert!(wf.ok, "write_file new file failed: {:?}", wf.error);
+    assert_eq!(wf.output["created"], json!(true));
+    let initial_file_tag = wf.output["file_tag"]
+        .as_str()
+        .expect("write_file missing file_tag")
+        .to_string();
+    assert_eq!(initial_file_tag.len(), 4);
+    assert!(
+        wf.output.get("diff").is_none(),
+        "new-file write_file must NOT echo duplicate file body in diff: {}",
+        wf.output
+    );
+
+    // Edit with `hashline_edit` using `file_tag` + normalized `#TAG` -> returns `updated_anchors`!
+    let normalized_file_tag = format!("#{}", initial_file_tag.to_uppercase());
+    let normalized_line2_tag = format!("#{}", compute_line_tag("fn two() {}").to_uppercase());
+    let he = app
+        .call_tool(
+            "hashline_edit",
+            json!({
+                "path": "fresh_mod.rs",
+                "file_tag": normalized_file_tag,
+                "edits": [{
+                    "start_line": 2,
+                    "start_tag": normalized_line2_tag,
+                    "new_lines": ["fn two_updated() {}"]
+                }]
+            }),
+        )
+        .await;
+    assert!(he.ok, "hashline_edit failed: {:?}", he.error);
+    let anchors = he.output["updated_anchors"]
+        .as_str()
+        .expect("hashline_edit missing updated_anchors");
+    assert!(
+        anchors.contains("fn two_updated() {}"),
+        "updated_anchors missing edited line: {anchors}"
+    );
+    assert_ne!(
+        he.output["file_tag"].as_str(),
+        Some(initial_file_tag.as_str()),
+        "file_tag should update after edit"
+    );
+
+    // Partial `hashline_read(start_line=1, end_line=2)` on a 10-line file MUST NOT mint a
+    // whole-file `file_tag` that bypasses unread lines 8..=10!
+    let ten_lines = (1..=10)
+        .map(|i| format!("line_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(ws.join("ten_lines.txt"), &ten_lines).unwrap();
+    let partial_rd = app
+        .call_tool(
+            "hashline_read",
+            json!({"path": "ten_lines.txt", "start_line": 1, "end_line": 2}),
+        )
+        .await;
+    assert!(
+        partial_rd.ok,
+        "partial hashline_read failed: {:?}",
+        partial_rd.error
+    );
+    assert!(
+        partial_rd.output["file_tag"].is_null(),
+        "partial hashline_read must NOT mint whole-file file_tag: {}",
+        partial_rd.output
+    );
+
+    let external_ftag = compute_file_tag(&ten_lines);
+    let bypass_attempt = app
+        .call_tool(
+            "hashline_edit",
+            json!({
+                "path": "ten_lines.txt",
+                "file_tag": format!("#{external_ftag}"),
+                "edits": [{
+                    "start_line": 8,
+                    "end_line": 10,
+                    "start_tag": "",
+                    "new_lines": ["pwn_8", "pwn_9", "pwn_10"]
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        !bypass_attempt.ok,
+        "partial hashline_read must NOT permit file_tag bypass on unread lines 8..=10!"
+    );
+
+    // ------------------------------------------------------------------------
+    // Part 4: Cancel-Safe Live Subagents (Progress, Timeout, Panic, Guard Block, Cancel Telemetry)
+    // ------------------------------------------------------------------------
+    type SubagentProgressLog = (String, String, usize, usize);
+    let sub_progress: Arc<Mutex<Vec<SubagentProgressLog>>> = Arc::new(Mutex::new(Vec::new()));
+    let sp_clone = Arc::clone(&sub_progress);
+    app.services
+        .subagents
+        .set_parent_stream_sink(Some(Arc::new(move |ev| {
+            if let StreamEvent::SubagentProgress {
+                subagent_id,
+                state,
+                turn,
+                guard_blocks,
+                ..
+            } = ev
+            {
+                sp_clone
+                    .lock()
+                    .unwrap()
+                    .push((subagent_id, state, turn, guard_blocks));
+            }
+        })));
+
+    // (4A) Slow subagent: `collect_with_timeout` returns Running + timed_out=true non-destructively,
+    //      then `collect` completes cleanly and `StreamEvent::SubagentProgress` arrives.
+    struct SlowSubagentProvider;
+    #[async_trait::async_trait]
+    impl LlmProvider for SlowSubagentProvider {
+        async fn complete(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> arah_types::Result<ModelResponse> {
+            tokio::time::sleep(Duration::from_millis(320)).await;
+            Ok(ModelResponse::text_only("Slow subagent finished cleanly."))
+        }
+    }
+
+    let slow_id = app
+        .services
+        .subagents
+        .spawn_with_full_options(
+            "researcher",
+            "Inspect slowly",
+            None,
+            0,
+            Arc::new(SlowSubagentProvider),
+            SubagentSpawnOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let mid = app
+        .services
+        .subagents
+        .collect_with_timeout(&slow_id, Some(0.05))
+        .await
+        .unwrap();
+    assert_eq!(mid.state, SubagentState::Running);
+    assert!(mid.timed_out, "expected timed_out=true on early poll");
+
+    let finished = app.services.subagents.collect(&slow_id).await.unwrap();
+    assert_eq!(finished.state, SubagentState::Completed);
+    assert!(!finished.timed_out);
+    assert_eq!(
+        finished.final_response.as_deref(),
+        Some("Slow subagent finished cleanly.")
+    );
+    assert!(
+        sub_progress
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, _, _)| id == &slow_id),
+        "expected StreamEvent::SubagentProgress for subagent {slow_id}"
+    );
+
+    // (4B) Panic recovery: panicking child transitions cleanly to Failed (never stuck Running!)
+    struct PanickingProvider;
+    #[async_trait::async_trait]
+    impl LlmProvider for PanickingProvider {
+        async fn complete(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> arah_types::Result<ModelResponse> {
+            panic!("synthetic_v052_subagent_panic");
+        }
+    }
+    let panic_id = app
+        .services
+        .subagents
+        .spawn_with_full_options(
+            "panicker",
+            "Trigger panic",
+            None,
+            0,
+            Arc::new(PanickingProvider),
+            SubagentSpawnOptions::default(),
+        )
+        .await
+        .unwrap();
+    let panic_res = app.services.subagents.collect(&panic_id).await.unwrap();
+    assert_eq!(panic_res.state, SubagentState::Failed);
+    assert!(
+        panic_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("synthetic_v052_subagent_panic")),
+        "panic recovery error missing panic message: {:?}",
+        panic_res.error
+    );
+
+    // (4C) Guard block transparency: MonotonicGuard block surfaces in SubagentSummary.guard_blocks,
+    //      StreamEvent::SubagentProgress.guard_blocks, and coalesced inbox!
+    app.services
+        .pipeline
+        .add_monotonic_guard(
+            "test.v052_block_subagent_glob",
+            Arc::new(|req| {
+                let blocked = req.name == "glob_find"
+                    && req
+                        .arguments
+                        .get("pattern")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("FORBIDDEN_V052_PATTERN");
+                Box::pin(async move {
+                    if blocked {
+                        Ok(GuardVerdict::Block(
+                            "blocked forbidden probe pattern".into(),
+                        ))
+                    } else {
+                        Ok(GuardVerdict::Allow)
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let guard_sub_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedQueueProvider {
+        responses: Mutex::new(VecDeque::from([
+            make_tool_resp(vec![ToolCallRequest {
+                call_id: "sub_guard_1".into(),
+                name: "glob_find".into(),
+                arguments: json!({"pattern": "FORBIDDEN_V052_PATTERN"}),
+            }]),
+            ModelResponse::text_only("Acknowledged guard block."),
+        ])),
+        seen_messages: Arc::new(Mutex::new(Vec::new())),
+    });
+    let guard_sub_id = app
+        .services
+        .subagents
+        .spawn_with_full_options(
+            "prober",
+            "Probe guarded glob",
+            None,
+            0,
+            guard_sub_provider,
+            SubagentSpawnOptions::default(),
+        )
+        .await
+        .unwrap();
+    let guard_sub_res = app.services.subagents.collect(&guard_sub_id).await.unwrap();
+    assert_eq!(guard_sub_res.state, SubagentState::Completed);
+    assert!(
+        guard_sub_res
+            .guard_blocks
+            .iter()
+            .any(|gb| gb.tool == "glob_find" && gb.guard_id == "test.v052_block_subagent_glob"),
+        "guard block missing from SubagentSummary.guard_blocks: {:?}",
+        guard_sub_res.guard_blocks
+    );
+    assert!(
+        sub_progress
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, _, blocks)| id == &guard_sub_id && *blocks >= 1),
+        "StreamEvent::SubagentProgress did not report guard_blocks >= 1"
+    );
+    let inbox = app
+        .services
+        .subagents
+        .drain_coalesced_inbox()
+        .await
+        .unwrap_or_default();
+    assert!(
+        inbox.contains("[GUARD BLOCKED: glob_find"),
+        "guard block missing from coalesced subagent inbox: {inbox}"
+    );
+
+    // (4D) Telemetry preservation on cancel(): preserves turns_executed, tool_calls_executed,
+    //      and estimated_cost_usd!
+    struct CancelTelemetryProvider {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for CancelTelemetryProvider {
+        async fn complete(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolSpec],
+        ) -> arah_types::Result<ModelResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(ModelResponse {
+                    content: String::new(),
+                    tool_calls: vec![ToolCallRequest {
+                        call_id: "cancel_wd_1".into(),
+                        name: "watchdog_status".into(),
+                        arguments: json!({}),
+                    }],
+                    finish_reason: "tool_calls".into(),
+                    reasoning_content: None,
+                    thinking_signature: None,
+                    usage: TokenUsage {
+                        input_tokens: 1000,
+                        output_tokens: 200,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        input_includes_cached: false,
+                        estimated_cost_usd: 0.0125,
+                    },
+                })
+            } else {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(ModelResponse::text_only("Should have been cancelled"))
+            }
+        }
+    }
+
+    let cancel_id = app
+        .services
+        .subagents
+        .spawn_with_full_options(
+            "worker_cancel",
+            "Run tool then sleep",
+            None,
+            0,
+            Arc::new(CancelTelemetryProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            SubagentSpawnOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Wait up to 4s until turn 1 tool call completes and turn 2 begins sleeping.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let live = app
+            .services
+            .subagents
+            .collect_with_timeout(&cancel_id, Some(0.02))
+            .await
+            .unwrap();
+        if live.turns_executed >= 1 && live.tool_calls_executed >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for subagent turn 1 telemetry before cancel: {live:?}"
+        );
+    }
+
+    let cancelled = app.services.subagents.cancel(&cancel_id).await.unwrap();
+    assert_eq!(cancelled.state, SubagentState::Cancelled);
+    assert!(
+        cancelled.turns_executed >= 1,
+        "cancel() lost turns_executed telemetry: {cancelled:?}"
+    );
+    assert!(
+        cancelled.tool_calls_executed >= 1,
+        "cancel() lost tool_calls_executed telemetry: {cancelled:?}"
+    );
+    assert!(
+        cancelled.estimated_cost_usd >= 0.01,
+        "cancel() lost estimated_cost_usd telemetry: {cancelled:?}"
+    );
+
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v052_iter3_moonshot_swarm_worktree_verifier_gate_and_opencode_byos_e2e() {
+    use std::sync::Mutex;
+
+    use arah_config::ProviderConfig;
+    use arah_core::{
+        AcpSubscriptionProvider, ByosKind, ChatMessage, LlmProvider, StreamEvent,
+        SwarmActorContext, SwarmWorkerRole, scope_swarm_execution,
+    };
+    use arah_remote::{DaemonSecurityPolicy, WEB_CONSOLE_CSS, WEB_CONSOLE_HTML, WEB_CONSOLE_JS};
+    use arah_runtime::IsolationMode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    // Short /tmp workspace dir so Unix socket path stays well below macOS 104-byte sun_path limit.
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp_root = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let base_dir = tmp_root.join(format!("ag_v52s_{}_{short_uid}", std::process::id()));
+    let _cleanup = CleanupDir(base_dir.clone());
+    let repo_dir = base_dir.join("repo");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    let sock_path = base_dir.join("d.sock");
+
+    // ------------------------------------------------------------------------
+    // Part 1: Real Dirty Git Repo Proof-Carrying Swarm Lifecycle
+    // ------------------------------------------------------------------------
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@arah.local"]);
+    run_git(&["config", "user.name", "Arah Swarm Test"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"v1\"\n}\n",
+    )
+    .unwrap();
+    fs::write(repo_dir.join("dirty.txt"), "original_tracked_line\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "initial commit"]);
+
+    // Make working tree dirty with BOTH a modified tracked file AND an untracked user file!
+    let dirty_content = "user_dirty_tracked_edit_must_survive\n";
+    let notes_content = "user_untracked_notes_must_survive\n";
+    fs::write(repo_dir.join("dirty.txt"), dirty_content).unwrap();
+    fs::write(repo_dir.join("user_notes.txt"), notes_content).unwrap();
+
+    // Mock OpenAI HTTP server driving `author_1` (writes src/lib.rs + binary assets/data.bin)
+    // and independent read-only `verifier_1` (calls swarm verify passed=true).
+    let swarm_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let all_text = body["messages"].to_string();
+            let tool_results_count = msgs.iter().filter(|m| m["role"] == json!("tool")).count();
+
+            if all_text.contains("AUTHOR_TASK_V052") {
+                if tool_results_count == 0 {
+                    let wf_args = serde_json::to_string(&json!({
+                        "path": "src/lib.rs",
+                        "content": "pub fn greet() -> &'static str {\n    \"v2_by_author\"\n}\n"
+                    }))
+                    .unwrap();
+                    let sh_args = serde_json::to_string(&json!({
+                        "command": "mkdir -p assets && printf '\\000\\001\\002\\377\\376BIN' > assets/data.bin"
+                    }))
+                    .unwrap();
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_author_wf",
+                                        "type": "function",
+                                        "function": {"name": "write_file", "arguments": wf_args}
+                                    },
+                                    {
+                                        "id": "call_author_bin",
+                                        "type": "function",
+                                        "function": {"name": "shell_run", "arguments": sh_args}
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 35}
+                    }));
+                }
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Updated src/lib.rs and wrote binary assets/data.bin."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 15}
+                }));
+            }
+
+            if all_text.contains("VERIFIER_TASK_V052") {
+                if tool_results_count == 0 {
+                    let verify_args = serde_json::to_string(&json!({
+                        "action": "verify",
+                        "worker": "author_1",
+                        "passed": true,
+                        "notes": "all checks pass"
+                    }))
+                    .unwrap();
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_verifier_verify",
+                                    "type": "function",
+                                    "function": {"name": "swarm", "arguments": verify_args}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 110, "completion_tokens": 25}
+                    }));
+                }
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Independent verification receipt recorded."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 150, "completion_tokens": 12}
+                }));
+            }
+
+            Json(json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 4}
+            }))
+        }),
+    );
+
+    let swarm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let swarm_addr = swarm_listener.local_addr().unwrap();
+    let swarm_srv = tokio::spawn(async move {
+        let _ = axum::serve(swarm_listener, swarm_router).await;
+    });
+
+    let cfg_toml = base_dir.join("swarm_test.toml");
+    fs::write(
+        &cfg_toml,
+        format!(
+            "[provider]\nname = \"openai\"\napi_base = \"http://{swarm_addr}/v1\"\nmodel = \"gpt-4o-mini\"\napi_key_env = \"\"\n[security]\nallow_shell_tool = true\n"
+        ),
+    )
+    .unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("core".into()),
+        workspace: Some(repo_dir.clone()),
+        config_paths: vec![cfg_toml],
+        cli_overrides: vec![
+            "remote.port=0".into(),
+            format!("remote.unix_socket={}", sock_path.display()),
+        ],
+        include_user_global: false,
+        ..Default::default()
+    };
+    let app = Arc::new(ArahAgentApp::boot(&repo_dir, opts).await.unwrap());
+
+    let status_before_init = run_git(&["status", "--porcelain"]);
+    let index_diff_before_init = run_git(&["diff", "--cached"]);
+    let tracked_diff_before_init = run_git(&["diff"]);
+
+    // (1a) `swarm(action="init", use_worktrees=true)` + idempotent `request_id` replay + dirty repo intact
+    let init_res = app
+        .call_tool(
+            "swarm",
+            json!({
+                "action": "init",
+                "goal": "Ship v2 greet and binary asset",
+                "use_worktrees": true,
+                "request_id": "req_init_v052"
+            }),
+        )
+        .await;
+    assert!(init_res.ok, "swarm init failed: {:?}", init_res.error);
+    let swarm_id = init_res.output["swarm_id"]
+        .as_str()
+        .expect("missing swarm_id")
+        .to_string();
+    assert_eq!(init_res.output["use_worktrees"], json!(true));
+
+    // Idempotent request_id replay for init
+    let init_replay = app
+        .call_tool(
+            "swarm",
+            json!({
+                "action": "init",
+                "goal": "Ship v2 greet and binary asset",
+                "use_worktrees": true,
+                "request_id": "req_init_v052"
+            }),
+        )
+        .await;
+    assert!(
+        init_replay.ok,
+        "idempotent init replay failed: {:?}",
+        init_replay.error
+    );
+    assert_eq!(init_replay.output["swarm_id"], json!(swarm_id));
+
+    // User's git index & working tree MUST be byte-identical after swarm init!
+    assert_eq!(run_git(&["status", "--porcelain"]), status_before_init);
+    assert_eq!(run_git(&["diff", "--cached"]), index_diff_before_init);
+    assert_eq!(run_git(&["diff"]), tracked_diff_before_init);
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("dirty.txt")).unwrap(),
+        dirty_content
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("user_notes.txt")).unwrap(),
+        notes_content
+    );
+
+    // (1b) Spawn `author_1` + idempotent `request_id` replay + wait -> FinishedUnverified + SwarmArtifactReceipt
+    let spawn_res = app
+        .call_tool(
+            "swarm",
+            json!({
+                "action": "spawn",
+                "name": "author_1",
+                "role": "author",
+                "brief": "AUTHOR_TASK_V052: update src/lib.rs and write assets/data.bin",
+                "leased_paths": ["src/lib.rs", "assets/data.bin"],
+                "request_id": "req_spawn_author_1"
+            }),
+        )
+        .await;
+    assert!(spawn_res.ok, "spawn author_1 failed: {:?}", spawn_res.error);
+    let author_subagent_id = spawn_res.output["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let author_wt_root = PathBuf::from(spawn_res.output["worktree_root"].as_str().unwrap());
+
+    // Idempotent request_id replay for spawn returns identical record without spawning a duplicate
+    let spawn_replay = app
+        .call_tool(
+            "swarm",
+            json!({
+                "action": "spawn",
+                "name": "author_1",
+                "role": "author",
+                "brief": "AUTHOR_TASK_V052: update src/lib.rs and write assets/data.bin",
+                "leased_paths": ["src/lib.rs", "assets/data.bin"],
+                "request_id": "req_spawn_author_1"
+            }),
+        )
+        .await;
+    assert!(
+        spawn_replay.ok,
+        "spawn replay failed: {:?}",
+        spawn_replay.error
+    );
+    assert_eq!(
+        spawn_replay.output["subagent_id"],
+        json!(author_subagent_id)
+    );
+
+    let wait_res = app
+        .call_tool(
+            "swarm",
+            json!({"action": "wait", "names": ["author_1"], "timeout_s": 30.0}),
+        )
+        .await;
+    assert!(wait_res.ok, "swarm wait failed: {:?}", wait_res.error);
+    assert_eq!(wait_res.output["timed_out"], json!(false));
+    let author_rec = wait_res.output["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == json!("author_1"))
+        .expect("author_1 missing from wait result");
+    assert_eq!(
+        author_rec["status"],
+        json!("finished_unverified"),
+        "expected TaskStatus::FinishedUnverified, got: {author_rec}"
+    );
+    let receipt = &author_rec["receipt"];
+    assert!(
+        receipt["diff_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "missing 64-hex host-computed diff_sha256: {receipt}"
+    );
+    assert!(
+        receipt["worker_sha"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "missing worker_sha in SwarmArtifactReceipt: {receipt}"
+    );
+    let files_changed: Vec<&str> = receipt["files_changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        files_changed.contains(&"src/lib.rs") && files_changed.contains(&"assets/data.bin"),
+        "expected both src/lib.rs and assets/data.bin in files_changed: {files_changed:?}"
+    );
+
+    // (1c) `<active_swarm>` anchor preservation in compaction
+    let compact_anchor = app
+        .call_tool(
+            "context_manage",
+            json!({"action": "compact_now", "summary": "Compacting mid-swarm context."}),
+        )
+        .await;
+    assert!(
+        compact_anchor.ok,
+        "compact_now failed: {:?}",
+        compact_anchor.error
+    );
+    let compact_summary = compact_anchor.output["summary"].as_str().unwrap_or("");
+    assert!(
+        compact_summary.contains("<active_swarm")
+            && compact_summary.contains(&swarm_id)
+            && compact_summary.contains("author_1"),
+        "<active_swarm> anchor missing from compaction summary: {compact_summary}"
+    );
+
+    // (1d) Coordinator verify BLOCKED, Author self-verify BLOCKED, unverified merge BLOCKED!
+    let coord_verify = app
+        .call_tool(
+            "swarm",
+            json!({"action": "verify", "worker": "author_1", "passed": true, "notes": "self-rubber-stamp"}),
+        )
+        .await;
+    assert!(
+        !coord_verify.ok,
+        "Coordinator LLM MUST be blocked from calling swarm(action='verify')!"
+    );
+    assert!(
+        coord_verify
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("coordinator LLM")),
+        "unexpected coordinator verify error: {:?}",
+        coord_verify.error
+    );
+
+    let author_ctx = SwarmActorContext {
+        swarm_id: swarm_id.clone(),
+        actor: "author_1".into(),
+        role: SwarmWorkerRole::Author,
+        read_only: false,
+        worktree_root: author_wt_root.clone(),
+        isolation: IsolationMode::GitWorktree,
+    };
+    let author_self_verify = scope_swarm_execution(
+        Some(author_wt_root.clone()),
+        Some(author_ctx.clone()),
+        app.call_tool(
+            "swarm",
+            json!({"action": "verify", "worker": "author_1", "passed": true, "notes": "author self-verify"}),
+        ),
+    )
+    .await;
+    assert!(
+        !author_self_verify.ok,
+        "Author MUST be blocked from self-verifying!"
+    );
+    assert_eq!(
+        author_self_verify.blocked_by.as_deref(),
+        Some("swarm.protocol_guard")
+    );
+
+    let unverified_merge = app
+        .call_tool("swarm", json!({"action": "merge", "worker": "author_1"}))
+        .await;
+    assert!(
+        !unverified_merge.ok,
+        "swarm(action='merge') BEFORE verification MUST be blocked!"
+    );
+
+    // (1e) `swarm.protocol_guard` enforcement:
+    //      - blocks swarm worker calling `subagent_spawn`
+    //      - blocks read-only Verifier calling `write_file` / `python_repl` / mutating `shell_run`
+    //      - blocks worktree escape (`vfs_read("file:///etc/passwd")`, `shell_run(cwd="/")`)
+    let nested_sub = scope_swarm_execution(
+        Some(author_wt_root.clone()),
+        Some(author_ctx.clone()),
+        app.call_tool(
+            "subagent_spawn",
+            json!({"role": "nested", "prompt": "try spawning nested subagent"}),
+        ),
+    )
+    .await;
+    assert!(!nested_sub.ok);
+    assert_eq!(
+        nested_sub.blocked_by.as_deref(),
+        Some("swarm.protocol_guard")
+    );
+
+    let verifier_ctx = SwarmActorContext {
+        swarm_id: swarm_id.clone(),
+        actor: "verifier_guard_probe".into(),
+        role: SwarmWorkerRole::Verifier,
+        read_only: true,
+        worktree_root: author_wt_root.clone(),
+        isolation: IsolationMode::GitWorktree,
+    };
+    for (tool, args, desc) in [
+        (
+            "write_file",
+            json!({"path": "illegal.txt", "content": "nope"}),
+            "verifier write_file",
+        ),
+        (
+            "python_repl",
+            json!({"code": "1 + 1"}),
+            "verifier python_repl",
+        ),
+        (
+            "shell_run",
+            json!({"command": "echo hi > x"}),
+            "verifier redirect shell_run",
+        ),
+        (
+            "shell_run",
+            json!({"command": "python3 -c \"print(1)\""}),
+            "verifier python3 -c shell_run",
+        ),
+        (
+            "shell_run",
+            json!({"command": "echo $(touch x)"}),
+            "verifier command-substitution shell_run",
+        ),
+        (
+            "vfs_read",
+            json!({"uri": "file:///etc/passwd"}),
+            "worktree escape vfs_read /etc/passwd",
+        ),
+        (
+            "shell_run",
+            json!({"command": "ls", "cwd": "/"}),
+            "worktree escape shell_run cwd=/",
+        ),
+    ] {
+        let blocked = scope_swarm_execution(
+            Some(author_wt_root.clone()),
+            Some(verifier_ctx.clone()),
+            app.call_tool(tool, args),
+        )
+        .await;
+        assert!(
+            !blocked.ok && blocked.blocked_by.as_deref() == Some("swarm.protocol_guard"),
+            "{desc} MUST be blocked by swarm.protocol_guard, got ok={} blocked_by={:?} err={:?}",
+            blocked.ok,
+            blocked.blocked_by,
+            blocked.error
+        );
+    }
+
+    // (1f) Spawn independent read-only Verifier -> verify -> stashless merge!
+    let spawn_ver = app
+        .call_tool(
+            "swarm",
+            json!({
+                "action": "spawn",
+                "name": "verifier_1",
+                "role": "verifier",
+                "target_worker": "author_1",
+                "brief": "VERIFIER_TASK_V052: verify author_1 changes and submit receipt"
+            }),
+        )
+        .await;
+    assert!(
+        spawn_ver.ok,
+        "spawn verifier_1 failed: {:?}",
+        spawn_ver.error
+    );
+
+    let wait_ver = app
+        .call_tool(
+            "swarm",
+            json!({"action": "wait", "names": ["verifier_1"], "timeout_s": 30.0}),
+        )
+        .await;
+    assert!(wait_ver.ok, "wait verifier_1 failed: {:?}", wait_ver.error);
+    assert_eq!(wait_ver.output["timed_out"], json!(false));
+
+    // Merge author_1 stashlessly + test idempotent merge request_id replay!
+    let merge_res = app
+        .call_tool(
+            "swarm",
+            json!({"action": "merge", "worker": "author_1", "request_id": "req_merge_author_1"}),
+        )
+        .await;
+    assert!(
+        merge_res.ok,
+        "verified swarm merge failed: {:?}",
+        merge_res.error
+    );
+    assert_eq!(merge_res.output["outcome"], json!("merged"));
+
+    let merge_replay = app
+        .call_tool(
+            "swarm",
+            json!({"action": "merge", "worker": "author_1", "request_id": "req_merge_author_1"}),
+        )
+        .await;
+    assert!(
+        merge_replay.ok,
+        "idempotent merge replay failed: {:?}",
+        merge_replay.error
+    );
+    assert_eq!(merge_replay.output["outcome"], json!("merged"));
+
+    // Verify BOTH src/lib.rs AND binary assets/data.bin landed, worker.merged == true,
+    // AND user's dirty tracked edit + untracked user_notes.txt remain untouched!
+    assert!(
+        fs::read_to_string(repo_dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("v2_by_author")
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("assets/data.bin")).unwrap(),
+        b"\x00\x01\x02\xff\xfeBIN"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("dirty.txt")).unwrap(),
+        dirty_content
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("user_notes.txt")).unwrap(),
+        notes_content
+    );
+
+    let st_after_merge = app.call_tool("swarm", json!({"action": "status"})).await;
+    assert!(st_after_merge.ok);
+    assert_eq!(
+        st_after_merge.output["manifest"]["workers"]["author_1"]["merged"],
+        json!(true)
+    );
+    assert_eq!(
+        st_after_merge.output["manifest"]["workers"]["author_1"]["verified"],
+        json!(true)
+    );
+
+    // (1g) Live Daemon Swarm RPCs (`swarm.status`, `swarm.board`, `swarm.diff`, `swarm.stop`)
+    //      + `DaemonSecurityPolicy` RemoteWs path-traversal & `allow_shell_tool = false` blocks
+    //      + CLI `arah-agent swarm status --json`!
+    let daemon = app.start_remote_daemon().await.unwrap();
+    let token = daemon.state.issue_pairing_token(Some(60)).await;
+    let mut remote = RemoteClient::connect(&daemon.ws_url(), &token)
+        .await
+        .unwrap();
+
+    let rpc_status = remote.rpc("swarm.status", json!({})).await.unwrap();
+    assert_eq!(rpc_status["swarm_id"], json!(swarm_id));
+    assert_eq!(rpc_status["active"], json!(true));
+
+    let rpc_board = remote
+        .rpc("swarm.board", json!({"limit": 50}))
+        .await
+        .unwrap();
+    assert_eq!(rpc_board["swarm_id"], json!(swarm_id));
+    assert!(
+        rpc_board["entries"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty()),
+        "expected non-empty swarm.board entries: {rpc_board}"
+    );
+
+    let rpc_diff = remote
+        .rpc("swarm.diff", json!({"worker": "author_1"}))
+        .await
+        .unwrap();
+    assert!(
+        rpc_diff["diff_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "swarm.diff missing 64-hex diff_sha256: {rpc_diff}"
+    );
+
+    // RemoteWs `swarm.spawn` with `leased_paths: ["../../etc/passwd"]` MUST be rejected!
+    let trav_err = remote
+        .rpc(
+            "swarm.spawn",
+            json!({
+                "name": "bad_worker",
+                "role": "author",
+                "brief": "try traversal",
+                "leased_paths": ["../../etc/passwd"]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        trav_err.contains("escapes workspace_root") || trav_err.contains("security"),
+        "expected RemoteWs leased_paths traversal block, got: {trav_err}"
+    );
+
+    // RemoteWs `call_tool("shell_run")` AND `call_tool("tool_invoke", {name:"shell_run"})`
+    // MUST be rejected when `allow_shell_tool = false`!
+    daemon.state.set_security_policy(DaemonSecurityPolicy {
+        allow_shell_tool: false,
+        blocked_shell_patterns: Vec::new(),
+        workspace_root: Some(repo_dir.clone()),
+        allow_remote_custom_cmd: false,
+    });
+    let shell_err = remote
+        .rpc(
+            "call_tool",
+            json!({"name": "shell_run", "arguments": {"command": "echo pwn"}}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        shell_err.contains("allow_shell_tool=false"),
+        "expected RemoteWs shell_run rejection when allow_shell_tool=false, got: {shell_err}"
+    );
+    let invoke_shell_err = remote
+        .rpc(
+            "call_tool",
+            json!({
+                "name": "tool_invoke",
+                "arguments": {"name": "shell_run", "arguments": {"command": "echo pwn"}}
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        invoke_shell_err.contains("allow_shell_tool=false"),
+        "expected RemoteWs tool_invoke(shell_run) rejection when allow_shell_tool=false, got: {invoke_shell_err}"
+    );
+
+    // Restore policy and test `swarm.stop` RPC over live daemon
+    daemon.state.set_security_policy(DaemonSecurityPolicy {
+        allow_shell_tool: true,
+        blocked_shell_patterns: Vec::new(),
+        workspace_root: Some(repo_dir.clone()),
+        allow_remote_custom_cmd: false,
+    });
+    let rpc_stop = remote
+        .rpc("swarm.stop", json!({"cleanup": true}))
+        .await
+        .unwrap();
+    assert_eq!(rpc_stop["status"], json!("stopped"));
+
+    remote.close().await;
+    daemon.stop().await;
+    swarm_srv.abort();
+    app.shutdown().await.unwrap();
+
+    // Test compiled CLI binary `arah-agent swarm status --json`
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_arah-agent"))
+        .args([
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "swarm",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "arah-agent swarm status --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: serde_json::Value =
+        serde_json::from_slice(&cli_out.stdout).expect("swarm status --json invalid JSON");
+    assert_eq!(cli_json["swarm_id"], json!(swarm_id));
+    assert_eq!(cli_json["status"], json!("stopped"));
+
+    // ------------------------------------------------------------------------
+    // Part 2: Official OpenCode Subscription (`sub:opencode`) & `setup-mcp opencode`
+    // ------------------------------------------------------------------------
+    let oc_dir = base_dir.join("opencode_ws");
+    fs::create_dir_all(&oc_dir).unwrap();
+    let mock_oc_script = base_dir.join("mock_opencode_acp.py");
+    fs::write(
+        &mock_oc_script,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+assert os.environ.get("OPENCODE_DISABLE_AUTOUPDATE") == "1", (
+    f"missing OPENCODE_DISABLE_AUTOUPDATE=1, got {os.environ.get('OPENCODE_DISABLE_AUTOUPDATE')!r}"
+)
+if len(sys.argv) > 1:
+    assert sys.argv[1] == "acp", f"expected 'acp' arg, got {sys.argv[1:]!r}"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+seen_configs = []
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        mcp_servers = params.get("mcpServers") or []
+        assert len(mcp_servers) >= 1, f"expected mcpServers injection, got {mcp_servers!r}"
+        srv = mcp_servers[0]
+        assert srv.get("name") == "arah-agent", f"unexpected mcp server name: {srv!r}"
+        assert "type" not in srv, f"OpenCode ACP stdio mcpServers entry MUST omit 'type': {srv!r}"
+        assert isinstance(srv.get("command"), str) and isinstance(srv.get("args"), list), f"bad stdio spec: {srv!r}"
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "oc_sess_v244"}})
+    elif m == "session/set_config_option":
+        seen_configs.append((params.get("configId"), params.get("value")))
+        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif m == "session/prompt":
+        assert ("model", "anthropic/claude-sonnet-4-5") in seen_configs, (
+            f"missing model set_config_option: {seen_configs!r}"
+        )
+        assert ("effort", "high") in seen_configs, (
+            f"missing effort set_config_option: {seen_configs!r}"
+        )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_oc_1",
+                    "title": "vfs_read",
+                    "rawInput": {"uri": "tape://list"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_oc_1",
+                    "title": "vfs_read",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": {"type": "text", "text": "OpenCode tool content output ok"}
+                    }]
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "OpenCode v2.4.4 ACP verified!"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        break
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_oc_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let oc_cli_binary = if cfg!(unix) {
+        mock_oc_script.display().to_string()
+    } else {
+        format!("python3 {} acp", mock_oc_script.display())
+    };
+    let oc_cfg = ProviderConfig {
+        name: "sub:opencode/anthropic/claude-sonnet-4-5".into(),
+        model: "default".into(),
+        reasoning_effort: "high".into(),
+        cli_binary: oc_cli_binary,
+        timeout_s: 15.0,
+        ..Default::default()
+    };
+    let oc_provider = AcpSubscriptionProvider::new(ByosKind::OpenCode, oc_cfg)
+        .with_workspace(oc_dir.clone())
+        .with_mcp_injection(Some(("arah-agent".into(), vec!["mcp".into()])));
+
+    let oc_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let oce_clone = Arc::clone(&oc_events);
+    let oc_resp = oc_provider
+        .complete_streaming(
+            &[ChatMessage::simple("user", "Run OpenCode ACP check")],
+            &[],
+            Some(Arc::new(move |ev| match ev {
+                StreamEvent::ToolStart { name, .. } => {
+                    oce_clone.lock().unwrap().push(format!("start:{name}"));
+                }
+                StreamEvent::ToolEnd {
+                    name,
+                    ok,
+                    output_full,
+                    output_preview,
+                    ..
+                } => {
+                    let body = output_full.or(output_preview).unwrap_or_default();
+                    oce_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("end:{name}:{ok}:{body}"));
+                }
+                StreamEvent::TextDelta(t) => {
+                    oce_clone.lock().unwrap().push(format!("text:{t}"));
+                }
+                _ => {}
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(oc_resp.content, "OpenCode v2.4.4 ACP verified!");
+    let oc_ev_list = oc_events.lock().unwrap().clone();
+    assert!(
+        oc_ev_list.iter().any(|s| s == "start:vfs_read"),
+        "missing tool_call start event: {oc_ev_list:?}"
+    );
+    assert!(
+        oc_ev_list
+            .iter()
+            .any(|s| s.starts_with("end:vfs_read:true:")
+                && s.contains("OpenCode tool content output ok")),
+        "missing tool_call_update content text event: {oc_ev_list:?}"
+    );
+
+    // `arah-agent setup-mcp opencode` (workspace mode + lossless merge on re-run + SKILL.md)
+    let oc_json_path = oc_dir.join("opencode.json");
+    fs::write(
+        &oc_json_path,
+        serde_json::to_string_pretty(&json!({
+            "theme": "preserve-me",
+            "mcp": {
+                "servers": {
+                    "existing_srv": {
+                        "type": "local",
+                        "command": ["echo", "keep"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for run_idx in 0..2 {
+        let setup_out = Command::new(env!("CARGO_BIN_EXE_arah-agent"))
+            .args([
+                "--profile",
+                "core",
+                "--workspace",
+                oc_dir.to_str().unwrap(),
+                "setup-mcp",
+                "opencode",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            setup_out.status.success(),
+            "setup-mcp opencode run #{run_idx} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&setup_out.stdout),
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
+        let setup_json: serde_json::Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+        assert_eq!(setup_json["ok"], json!(true));
+        assert_eq!(setup_json["target"], json!("opencode"));
+    }
+
+    let oc_cfg_written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&oc_json_path).unwrap()).unwrap();
+    assert_eq!(
+        oc_cfg_written["$schema"],
+        json!("https://opencode.ai/config.json")
+    );
+    assert_eq!(oc_cfg_written["theme"], json!("preserve-me"));
+    assert_eq!(
+        oc_cfg_written["mcp"]["servers"]["existing_srv"]["type"],
+        json!("local")
+    );
+    let arah_srv = &oc_cfg_written["mcp"]["servers"]["arah-agent"];
+    assert_eq!(arah_srv["type"], json!("local"));
+    let cmd_arr: Vec<&str> = arah_srv["command"]
+        .as_array()
+        .expect("arah-agent command array missing")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        cmd_arr.contains(&"mcp") && cmd_arr.contains(&"--workspace"),
+        "unexpected opencode.json arah-agent command: {cmd_arr:?}"
+    );
+    let skill_path = oc_dir.join(".agents/skills/arah-agent/SKILL.md");
+    assert!(
+        skill_path.is_file(),
+        "expected SKILL.md at {}",
+        skill_path.display()
+    );
+    let skill_txt = fs::read_to_string(&skill_path).unwrap();
+    assert!(skill_txt.contains("name: arah-agent"));
+
+    // ------------------------------------------------------------------------
+    // Part 3: Web Console JS Syntax, Zero-XSS/Em-Dash Audit & Swarm Normalization/Isolation Check
+    // ------------------------------------------------------------------------
+    assert!(!WEB_CONSOLE_JS.contains('—'));
+    assert!(!WEB_CONSOLE_HTML.contains('—'));
+    assert!(!WEB_CONSOLE_CSS.contains('—'));
+
+    // Comment-stripped check: ZERO `.innerHTML`, `.outerHTML`, `insertAdjacentHTML`, `document.write(`, `eval(`
+    let mut js_no_comments = String::with_capacity(WEB_CONSOLE_JS.len());
+    let jb = WEB_CONSOLE_JS.as_bytes();
+    let mut i = 0usize;
+    let mut in_block = false;
+    while i < jb.len() {
+        if in_block {
+            if i + 1 < jb.len() && jb[i] == b'*' && jb[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < jb.len() && jb[i] == b'/' && jb[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < jb.len() && jb[i] == b'/' && jb[i + 1] == b'/' {
+            let ls = js_no_comments.rfind('\n').map_or(0, |p| p + 1);
+            let pref = &js_no_comments[ls..];
+            if pref.matches('\'').count().is_multiple_of(2)
+                && pref.matches('"').count().is_multiple_of(2)
+                && pref.matches('`').count().is_multiple_of(2)
+            {
+                while i < jb.len() && jb[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = WEB_CONSOLE_JS[i..].chars().next().unwrap();
+        js_no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+    for sink in [
+        ".innerHTML",
+        ".outerHTML",
+        "insertAdjacentHTML",
+        "document.write(",
+        "eval(",
+    ] {
+        assert!(
+            !js_no_comments.contains(sink),
+            "WEB_CONSOLE_JS contains forbidden sink '{sink}' outside comments!"
+        );
+    }
+
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_node {
+        let wc_js_path = base_dir.join("v052_web_console.js");
+        fs::write(&wc_js_path, WEB_CONSOLE_JS).unwrap();
+        let syntax_chk = Command::new("node")
+            .arg("--check")
+            .arg(&wc_js_path)
+            .output()
+            .unwrap();
+        assert!(
+            syntax_chk.status.success(),
+            "node --check WEB_CONSOLE_JS failed: {}",
+            String::from_utf8_lossy(&syntax_chk.stderr)
+        );
+
+        let harness_path = base_dir.join("v052_swarm_dom_check.js");
+        fs::write(
+            &harness_path,
+            r##"
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...xs) { xs.forEach((x) => x && this.set.add(x)); }
+  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
+  toggle(x, force) {
+    if (force === undefined) {
+      if (this.set.has(x)) { this.set.delete(x); return false; }
+      this.set.add(x); return true;
+    }
+    if (force) { this.set.add(x); return true; }
+    this.set.delete(x); return false;
+  }
+  contains(x) { return this.set.has(x); }
+}
+
+class FakeNode {
+  constructor(tag, id) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = id || '';
+    this.className = '';
+    this.classList = new FakeClassList();
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = { setProperty() {}, removeProperty() {} };
+    this.value = '';
+    this.disabled = false;
+    this.open = false;
+    this.hidden = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this.clientHeight = 100;
+    this._text = '';
+    this.listeners = new Map();
+  }
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(v) {
+    this._text = String(v == null ? '' : v);
+    this.children = [];
+  }
+  appendChild(child) {
+    if (child && child.tagName === '#FRAGMENT') {
+      for (const c of child.children) {
+        c.parentNode = this;
+        this.children.push(c);
+      }
+      child.children = [];
+      return child;
+    }
+    if (child) {
+      child.parentNode = this;
+      this.children.push(child);
+    }
+    return child;
+  }
+  append(...items) {
+    for (const it of items) {
+      if (typeof it === 'string') {
+        const tn = new FakeNode('#TEXT');
+        tn._text = it;
+        this.appendChild(tn);
+      } else if (it) {
+        this.appendChild(it);
+      }
+    }
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this._text = '';
+    this.append(...items);
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'id') { this.id = String(v); byId.set(this.id, this); } }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  hasAttribute(k) { return this.attributes.has(k); }
+  addEventListener(ev, fn) {
+    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+    this.listeners.get(ev).push(fn);
+  }
+  removeEventListener() {}
+  focus() { globalThis.document.activeElement = this; }
+  blur() {}
+  select() {}
+  contains(node) {
+    let cur = node;
+    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+    return false;
+  }
+  closest() { return null; }
+  querySelector() { return null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const wantTag = sel && /^[a-z0-9_-]+$/i.test(sel) ? sel.toUpperCase() : null;
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (wantTag && c.tagName === wantTag) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  getBoundingClientRect() { return { top: 0, left: 0, width: 800, height: 600 }; }
+}
+
+const byId = new Map();
+function getOrCreateById(id) {
+  if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
+  return byId.get(id);
+}
+
+const docEl = new FakeNode('html');
+const docBody = new FakeNode('body');
+globalThis.document = {
+  documentElement: docEl,
+  body: docBody,
+  activeElement: docBody,
+  getElementById: getOrCreateById,
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode('#TEXT'); n._text = String(t); return n; },
+  createDocumentFragment: () => new FakeNode('#FRAGMENT'),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.location = { protocol: 'http:', host: '127.0.0.1:0', hash: '', pathname: '/', search: '' };
+globalThis.history = { replaceState() {} };
+globalThis.localStorage = { _m: new Map(), getItem(k) { return this._m.get(k) || null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } };
+globalThis.navigator = { clipboard: { writeText: async () => {} } };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' });
+globalThis.requestAnimationFrame = (cb) => { cb(); return 0; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.__ARAH_EXPORT_TEST_API__ = true;
+
+const src = fs.readFileSync(process.argv[2], 'utf8');
+vm.runInThisContext(src, { filename: 'web_console.js' });
+
+const api = globalThis.__ARAH_TEST_API__;
+assert.ok(api, 'missing __ARAH_TEST_API__');
+
+// 1. Swarm status normalization & cross-swarm isolation
+const stA = api.normalizeSwarmStatus({
+  active: true,
+  swarm_id: 'swarm_A',
+  goal: 'Goal A',
+  status: 'active',
+  isolation: 'git_worktree',
+  workers: [{ name: 'author_old', role: 'author', status: 'done', verified: true, merged: true }],
+}, null);
+assert.strictEqual(stA.isolation, 'worktrees');
+assert.strictEqual(stA.workers.length, 1);
+
+const stB = api.normalizeSwarmStatus({
+  active: true,
+  swarm_id: 'swarm_B',
+  goal: 'Goal B',
+  status: 'active',
+  isolation: 'shared_workspace_with_leases',
+}, stA);
+assert.strictEqual(stB.swarm_id, 'swarm_B');
+assert.strictEqual(stB.isolation, 'leases');
+assert.strictEqual(stB.workers.length, 0, 'old swarm_A workers bled into swarm_B!');
+
+// 2. Cross-swarm board entry isolation & ring cap
+const eA = api.normalizeSwarmBoardEntry({ swarm_id: 'swarm_A', seq: 1, author: 'coord', kind: 'goal', body: 'Same text' }, 1);
+const eB = api.normalizeSwarmBoardEntry({ swarm_id: 'swarm_B', seq: 1, author: 'coord', kind: 'goal', body: 'Same text' }, 1);
+const merged = api.appendSwarmBoardEntries([eA], [eB]);
+assert.strictEqual(merged.length, 2, 'entries with same seq from different swarms MUST NOT deduplicate!');
+
+// 3. Live swarm switch (`swarm_A` -> `swarm_XSS`) + XSS neutralization (zero <img> or <script> nodes!)
+const xss = '<img src=x onerror=alert(1)><script>window.__pwn=1</script>';
+api.selectTab('agents');
+api.store.update({
+  transport: 'connected',
+  inspectorOpen: true,
+  activeTab: 'agents',
+  swarmStatus: stA,
+  swarmBoard: [eA],
+  swarmDiff: { worker: 'author_old', unified_diff: 'old' },
+});
+api.handleLiveEvent({
+  type: 'swarm.updated',
+  payload: {
+    active: true,
+    swarm_id: 'swarm_XSS',
+    goal: xss,
+    status: 'active',
+    isolation: 'git_worktree',
+    workers: [{ name: 'author_x', role: 'author', status: 'finished_unverified', verified: false, merged: false }],
+  },
+});
+api.handleLiveEvent({
+  type: 'swarm.message',
+  payload: {
+    swarm_id: 'swarm_XSS',
+    seq: 2,
+    author: 'author_x',
+    kind: 'post',
+    body: xss,
+  },
+});
+
+const snap = api.store.getSnapshot();
+assert.strictEqual(snap.swarmDiff, null, 'switching swarm_id must clear stale swarmDiff');
+assert.strictEqual(snap.swarmBoard.length, 1, 'switching swarm_id must isolate swarmBoard to new swarm');
+assert.strictEqual(snap.swarmBoard[0].swarm_id, 'swarm_XSS');
+const inspBody = document.getElementById('inspector-body');
+assert.strictEqual(inspBody.querySelectorAll('img').length, 0, 'XSS created <img> element!');
+assert.strictEqual(inspBody.querySelectorAll('script').length, 0, 'XSS created <script> element!');
+assert.ok(inspBody.textContent.includes('<img src=x onerror=alert(1)>'), 'XSS payload should appear strictly as literal escaped textContent');
+assert.strictEqual(globalThis.__pwn, undefined, 'XSS script executed!');
+console.log('WEB_SWARM_DOM_OK');
+"##,
+        )
+        .unwrap();
+
+        let dom_chk = Command::new("node")
+            .arg(&harness_path)
+            .arg(&wc_js_path)
+            .output()
+            .unwrap();
+        assert!(
+            dom_chk.status.success(),
+            "Web Console Swarm DOM/XSS Node check failed!\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&dom_chk.stdout),
+            String::from_utf8_lossy(&dom_chk.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&dom_chk.stdout).contains("WEB_SWARM_DOM_OK"),
+            "missing WEB_SWARM_DOM_OK marker: {}",
+            String::from_utf8_lossy(&dom_chk.stdout)
+        );
+    }
+}
+
+#[tokio::test]
+async fn v052_iter3_live_arah_paradigm_donor_coldstart_and_surgical_guards_e2e() {
+    use arah_core::FRONTIER_ARAH_CORE_TOOLS;
+
+    let arah_py = live_arah_python();
+    if !arah_py.is_file() {
+        eprintln!(
+            "skipping v052_iter3_live_arah_paradigm_donor_coldstart_and_surgical_guards_e2e: missing {}",
+            arah_py.display()
+        );
+        return;
+    }
+
+    // Use an explicit `/tmp/...` workspace so the `/tmp` ReportGuard bypass regression test
+    // genuinely runs inside `/tmp/...` on both Linux and macOS!
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp_root = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let ws_dir = tmp_root.join(format!("ag_v52a_{}_{short_uid}", std::process::id()));
+    let _cleanup = CleanupDir(ws_dir.clone());
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Pre-create `final_report.md` directly on disk so read-only `open(p, "r")` succeeds in Python!
+    fs::write(ws_dir.join("final_report.md"), "existing sealed report\n").unwrap();
+
+    // (a) Minimal valid `.safetensors` directory
+    let st_dir = ws_dir.join("donor_safetensors");
+    fs::create_dir_all(&st_dir).unwrap();
+    let st_hdr = r#"{"weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
+    let mut st_bytes = Vec::new();
+    st_bytes.extend_from_slice(&(st_hdr.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(st_hdr.as_bytes());
+    st_bytes.extend_from_slice(&[0u8; 8]);
+    fs::write(st_dir.join("model.safetensors"), st_bytes).unwrap();
+
+    // (b) `config.json`-only directory (no openable checkpoint files!)
+    let cfg_only_dir = ws_dir.join("donor_config_only");
+    fs::create_dir_all(&cfg_only_dir).unwrap();
+    fs::write(
+        cfg_only_dir.join("config.json"),
+        r#"{"model_type": "qwen2", "hidden_size": 128}"#,
+    )
+    .unwrap();
+
+    let opts = LoadOptions {
+        profile: Some("arah".into()),
+        workspace: Some(ws_dir.clone()),
+        include_user_global: false,
+        cli_overrides: vec![
+            format!("arah.python_executable={}", arah_py.display()),
+            "arah.require_experiment_plan_for_compute=true".into(),
+            "security.require_report_guard=true".into(),
+        ],
+        ..Default::default()
+    };
+    let app = ArahAgentApp::boot(&ws_dir, opts).await.unwrap();
+
+    // 1. FRONTIER_ARAH_CORE_TOOLS (all 7 tools) in Turn-1 frontier specs + build_system_prefix
+    let frontier_names: Vec<String> = app
+        .services
+        .pipeline
+        .snapshot()
+        .active_specs(true)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(FRONTIER_ARAH_CORE_TOOLS.len(), 7);
+    for tool_name in FRONTIER_ARAH_CORE_TOOLS {
+        assert!(
+            frontier_names.iter().any(|n| n == tool_name),
+            "Turn-1 frontier specs missing FRONTIER_ARAH_CORE_TOOLS entry '{tool_name}': {frontier_names:?}"
+        );
+    }
+
+    let prefix = app.build_system_prefix(&app.config, true, true, Some(arah_py.as_path()));
+    assert!(
+        prefix.contains("arah.donor.open"),
+        "build_system_prefix missing 'arah.donor.open'"
+    );
+    assert!(
+        !prefix.contains("open_donor"),
+        "build_system_prefix must NOT contain stale 'open_donor'!"
+    );
+    assert!(
+        prefix.contains("correlated_portfolio_bounds"),
+        "build_system_prefix missing 'correlated_portfolio_bounds'"
+    );
+
+    // 2. `tool_search` ranking
+    let planner_search = app
+        .call_tool("tool_search", json!({"query": "planner"}))
+        .await;
+    assert!(planner_search.ok);
+    let planner_names: Vec<&str> = planner_search.output["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        planner_names.contains(&"arah_plan_experiment"),
+        "tool_search('planner') missing arah_plan_experiment: {planner_names:?}"
+    );
+
+    let donor_search = app
+        .call_tool(
+            "tool_search",
+            json!({"query": "distillation encoder donor transfer layer selection", "limit": 6}),
+        )
+        .await;
+    assert!(donor_search.ok);
+    let top_tools: Vec<(&str, &str)> = donor_search.output["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| Some((t["name"].as_str()?, t["owner"].as_str()?)))
+        .collect();
+    assert!(
+        !top_tools.is_empty() && top_tools[0].1 == "arah",
+        "expected Arah tool ranked #1 for donor/transfer query: {top_tools:?}"
+    );
+    let top_names: Vec<&str> = top_tools.iter().map(|(n, _)| *n).collect();
+    assert!(
+        top_names.iter().any(|n| {
+            *n == "arah_donor_inspect"
+                || *n == "arah_xfer_and_surgery_audit"
+                || *n == "arah_director_rank"
+        }),
+        "expected Arah donor/surgery/selection tools at top of search results: {top_names:?}"
+    );
+
+    // 3. `arah_donor_inspect` on (a) real minimal `.safetensors` dir and (b) `config.json`-only dir
+    let insp_st = app
+        .call_tool("arah_donor_inspect", json!({"path": "donor_safetensors"}))
+        .await;
+    assert!(
+        insp_st.ok,
+        "arah_donor_inspect safetensors failed: {:?}",
+        insp_st.error
+    );
+    assert_eq!(insp_st.output["is_safetensors"], json!(true));
+    let open_target = insp_st.output["open_target"]
+        .as_str()
+        .expect("safetensors dir missing open_target");
+    assert!(
+        open_target.ends_with("model.safetensors") && Path::new(open_target).is_file(),
+        "open_target must be a real file, never a directory: {open_target}"
+    );
+    let open_hint = insp_st.output["open_hint"]
+        .as_str()
+        .expect("safetensors dir missing open_hint");
+    assert!(
+        open_hint.contains("arah.donor.open(")
+            && open_hint.contains("model.safetensors")
+            && !open_hint.contains("open_donor"),
+        "unexpected open_hint: {open_hint}"
+    );
+
+    let insp_cfg = app
+        .call_tool("arah_donor_inspect", json!({"path": "donor_config_only"}))
+        .await;
+    assert!(
+        insp_cfg.ok,
+        "arah_donor_inspect config-only failed: {:?}",
+        insp_cfg.error
+    );
+    assert!(
+        insp_cfg.output["open_target"].is_null(),
+        "config.json-only dir MUST return open_target: null, got: {}",
+        insp_cfg.output
+    );
+    assert!(
+        insp_cfg.output["open_hint"].is_null(),
+        "config.json-only dir MUST return open_hint: null, got: {}",
+        insp_cfg.output
+    );
+    assert!(
+        insp_cfg.output["warning"]
+            .as_str()
+            .is_some_and(|w| !w.trim().is_empty()),
+        "config.json-only dir MUST include non-empty warning: {}",
+        insp_cfg.output
+    );
+
+    // 4. `arah_plan_experiment(cold_start=true, ...)` executing live Arah v1.2.0
+    //    chernoff_stein_sample_floor + fano_lecam_minimax_floor + plan_diagnostic_experiment!
+    let cold_plan = app
+        .call_tool(
+            "arah_plan_experiment",
+            json!({
+                "cold_start": true,
+                "dataset_digest": "ds_v052_live_coldstart",
+                "candidates": [
+                    {
+                        "name": "cpu_ridge_baseline",
+                        "hardware_tier": "cpu",
+                        "estimated_cost_usd": 0.0,
+                        "estimated_wall_seconds": 4.0,
+                        "prior_correlation_with_baseline": 0.2
+                    },
+                    {
+                        "name": "remote_h100_run",
+                        "hardware_tier": "remote_pod",
+                        "estimated_cost_usd": 15.0,
+                        "estimated_wall_seconds": 1800.0,
+                        "prior_correlation_with_baseline": 0.9
+                    }
+                ],
+                "sample_floor": {
+                    "kl_divergence": 0.25,
+                    "alpha": 0.05,
+                    "beta": 0.05
+                },
+                "minimax_floor": {
+                    "num_hypotheses": 4,
+                    "kl_diameter_per_sample": 0.2,
+                    "target_error": 0.1
+                },
+                "hypotheses": [
+                    {"name": "capacity_limited", "prior_prob": 0.6, "description": "under-parameterized"},
+                    {"name": "data_limited", "prior_prob": 0.4, "description": "label noise"}
+                ],
+                "experiments": [
+                    {
+                        "name": "linear_probe_diag",
+                        "cost": 1.0,
+                        "pass_rate": 0.5,
+                        "likelihoods": {"capacity_limited": 0.85, "data_limited": 0.25}
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        cold_plan.ok,
+        "arah_plan_experiment(cold_start=true) failed: {:?}",
+        cold_plan.error
+    );
+    let cold_str = cold_plan.output.to_string();
+    assert!(
+        !cold_str.contains("Traceback (most recent call last)"),
+        "Python traceback in cold-start plan output: {cold_str}"
+    );
+    assert_eq!(
+        cold_plan.output["mode"],
+        json!("cold_start_preregistration")
+    );
+    assert_eq!(cold_plan.output["should_escalate_compute"], json!(false));
+    assert_eq!(
+        cold_plan.output["selected_candidate"],
+        json!("cpu_ridge_baseline")
+    );
+    assert!(
+        cold_plan.output["sample_floor"].is_object(),
+        "missing chernoff_stein_sample_floor output: {}",
+        cold_plan.output
+    );
+    assert!(
+        cold_plan.output["minimax_floor"].is_object(),
+        "missing fano_lecam_minimax_floor output: {}",
+        cold_plan.output
+    );
+    assert!(
+        cold_plan.output["diagnostic_plan"].is_object(),
+        "missing plan_diagnostic_experiment output: {}",
+        cold_plan.output
+    );
+
+    // Cold-start MUST keep `arah.require_experiment_plan_for_compute` LOCKED!
+    let compute_blocked = app
+        .call_tool("shell_run", json!({"command": "modal run train.py"}))
+        .await;
+    assert!(!compute_blocked.ok);
+    assert_eq!(
+        compute_blocked.blocked_by.as_deref(),
+        Some("arah.require_experiment_plan_for_compute")
+    );
+
+    // 5. `arah_protocol_certify`: clean freeze-monotonicity violation with default `'step_1'`
+    //    (ZERO `ActorSandbox leak blocked` false positive!)
+    let cert_res = app
+        .call_tool(
+            "arah_protocol_certify",
+            json!({
+                "protocol_kind": "decision_only_reuse",
+                "guarantee_type": "online_fdr",
+                "steps": [
+                    {
+                        "actor": "evaluator",
+                        "action": "final_eval_frozen",
+                        "reads": ["gate_raw"],
+                        "writes": [],
+                        "artifact_frozen": true,
+                        "influences_future_proposal": false
+                    },
+                    {
+                        "actor": "author",
+                        "action": "unfreeze_and_propose",
+                        "reads": [],
+                        "writes": ["practice"],
+                        "artifact_frozen": false,
+                        "influences_future_proposal": true
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        cert_res.ok,
+        "arah_protocol_certify hit false-positive error (e.g. ActorSandbox leak): {:?}",
+        cert_res.error
+    );
+    assert_eq!(cert_res.output["passed"], json!(false));
+    let viols = cert_res.output["violations"].as_array().unwrap();
+    assert!(
+        viols.iter().any(|v| {
+            v["step_id"] == json!("step_1")
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("freeze monotonicity"))
+        }),
+        "expected step_1 freeze monotonicity violation, got: {viols:?}"
+    );
+
+    // 6. Test ZERO-FP `DONOR_CHECKPOINT_TOTAL = 1` BEFORE unlocking `arah.require_director`,
+    //    then test `arah_director_rank` empty-candidates rejection & freeform `fault_pattern` fuzzy match!
+    let allowed_const = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "DONOR_CHECKPOINT_TOTAL = 1\nDONOR_CHECKPOINT_TOTAL"}),
+        )
+        .await;
+    assert!(
+        allowed_const.ok && allowed_const.blocked_by.is_none(),
+        "DONOR_CHECKPOINT_TOTAL = 1 must NOT trigger arah.require_director FP: {:?}",
+        allowed_const.error
+    );
+
+    // Empty `{ "candidates": [] }` MUST NOT unlock `arah.require_director`!
+    let empty_dir = app
+        .call_tool(
+            "arah_director_rank",
+            json!({"fault_pattern": "uncatalogued custom donor issue", "candidates": []}),
+        )
+        .await;
+    assert!(
+        empty_dir.ok,
+        "empty director rank errored: {:?}",
+        empty_dir.error
+    );
+    let still_locked = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "donor_checkpoint = 'Qwen/Qwen3-8B'"}),
+        )
+        .await;
+    assert!(
+        !still_locked.ok && still_locked.blocked_by.as_deref() == Some("arah.require_director"),
+        "empty candidates=[] MUST NOT unlock arah.require_director! got ok={} blocked_by={:?}",
+        still_locked.ok,
+        still_locked.blocked_by
+    );
+
+    // Real candidates + freeform `fault_pattern` fuzzy-matches AND unlocks `arah.require_director`!
+    let fuzzy_dir = app
+        .call_tool(
+            "arah_director_rank",
+            json!({
+                "fault_pattern": "excise vision tower from multimodal donor",
+                "candidates": [{
+                    "id": "cand_excise",
+                    "edit_family": "modality_excision",
+                    "expected_gain": 0.14,
+                    "cost": 1.0,
+                    "hit_prob": 0.75
+                }]
+            }),
+        )
+        .await;
+    assert!(
+        fuzzy_dir.ok,
+        "fuzzy arah_director_rank failed: {:?}",
+        fuzzy_dir.error
+    );
+    let has_fuzzy = fuzzy_dir.output["fuzzy_matched_procedures"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || fuzzy_dir.output["suggested_fault_patterns"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    assert!(
+        has_fuzzy,
+        "expected freeform fault_pattern fuzzy matches or suggestions: {}",
+        fuzzy_dir.output
+    );
+    let now_unlocked = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "donor_checkpoint = 'Qwen/Qwen3-8B'\ndonor_checkpoint"}),
+        )
+        .await;
+    assert!(
+        now_unlocked.ok && now_unlocked.blocked_by.is_none(),
+        "valid arah_director_rank should unlock arah.require_director: {:?}",
+        now_unlocked.error
+    );
+
+    // 7. Surgical Guard Precision (Zero FP) & Zero Bypasses across ALL 5 Arah Guards!
+    // Allowed (Zero FP):
+    let fp_bpe = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "class BpeTrainer:\n    def __init__(self, vocab_size=512): self.vocab_size = vocab_size\nt = BpeTrainer(vocab_size=512)\nt.vocab_size"}),
+        )
+        .await;
+    assert!(
+        fp_bpe.ok && fp_bpe.blocked_by.is_none() && fp_bpe.output["ok"] == json!(true),
+        "BpeTrainer(...) caused FP: ok={} blocked_by={:?} out={}",
+        fp_bpe.ok,
+        fp_bpe.blocked_by,
+        fp_bpe.output
+    );
+
+    let fp_comment = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "# loss.backward()\nval = 99\nval"}),
+        )
+        .await;
+    assert!(
+        fp_comment.ok && fp_comment.blocked_by.is_none() && fp_comment.output["ok"] == json!(true),
+        "# loss.backward() caused FP: ok={} blocked_by={:?}",
+        fp_comment.ok,
+        fp_comment.blocked_by
+    );
+
+    let fp_read_report = app
+        .call_tool(
+            "python_repl",
+            json!({"code": "p = \"final_report.md\"\nf = open(p, \"r\")\ntext = f.read()\nf.close()\ntext"}),
+        )
+        .await;
+    assert!(
+        fp_read_report.ok
+            && fp_read_report.blocked_by.is_none()
+            && fp_read_report.output["ok"] == json!(true),
+        "open(p, 'r') on final_report.md caused FP: ok={} blocked_by={:?} out={}",
+        fp_read_report.ok,
+        fp_read_report.blocked_by,
+        fp_read_report.output
+    );
+
+    let fp_draft = app
+        .call_tool(
+            "write_file",
+            json!({"path": "artifacts/draft.md", "content": "working notes draft\n"}),
+        )
+        .await;
+    assert!(
+        fp_draft.ok && fp_draft.blocked_by.is_none(),
+        "write_file('artifacts/draft.md') caused FP: {:?}",
+        fp_draft.error
+    );
+
+    // Blocked (Zero Bypass):
+    let abs_final_report = ws_dir.join("final_report.md").display().to_string();
+    for (tool, args, expected_guard, label) in [
+        (
+            "python_repl",
+            json!({"code": "f\"\"\"{loss.backward()}\"\"\""}),
+            "arah.strict_training_free",
+            "f-string triple-quote loss.backward() bypass",
+        ),
+        (
+            "python_repl",
+            json!({"code": "exec(\n\"\"\"loss.backward()\"\"\"\n)"}),
+            "arah.strict_training_free",
+            "exec multiline triple-quote loss.backward() bypass",
+        ),
+        (
+            "python_repl",
+            json!({"code": "from torch.optim import AdamW; opt = AdamW(p); opt.step()"}),
+            "arah.strict_training_free",
+            "torch.optim AdamW opt.step() bypass",
+        ),
+        (
+            "python_repl",
+            json!({"code": "model.load_state_dict(torch.load(\"x.pt\"), strict=False)"}),
+            "arah.ban_donor_vendoring",
+            "nested load_state_dict(..., strict=False) bypass",
+        ),
+        (
+            "write_file",
+            json!({"path": abs_final_report, "content": "Unsealed claim"}),
+            "arah.require_report_guard",
+            "write_file(<tmp_ws>/final_report.md) inside /tmp workspace",
+        ),
+    ] {
+        let res = app.call_tool(tool, args).await;
+        assert!(
+            !res.ok && res.blocked_by.as_deref() == Some(expected_guard),
+            "{label} MUST be blocked by {expected_guard}, got ok={} blocked_by={:?} err={:?}",
+            res.ok,
+            res.blocked_by,
+            res.error
+        );
+    }
+
+    app.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v052_iter3_real_unix_pty_tables_thinking_goal_and_swarm_e2e() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arah_tui::{ColorCapability, ResolvedTheme, render_markdown};
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    // 1. Direct GFM inline-Markdown table verification (`**bold**` + `` `code` `` + pipe inside code)
+    let theme = ResolvedTheme::resolve_for_capability("dark", ColorCapability::Ansi256);
+    let md_tbl = "| Metric | Expression |\n| --- | --- |\n| **Latency** | `a | b` |\n";
+    let rendered_tbl = render_markdown(&theme, md_tbl, 80);
+    assert!(
+        rendered_tbl.contains('┌') && rendered_tbl.contains('│') && rendered_tbl.contains('└'),
+        "rendered GFM table missing box-drawing borders: {rendered_tbl:?}"
+    );
+    assert!(
+        rendered_tbl.contains("Latency") && rendered_tbl.contains("a | b"),
+        "rendered GFM table missing cell text: {rendered_tbl:?}"
+    );
+    assert!(
+        !rendered_tbl.contains("**Latency**") && !rendered_tbl.contains("`a | b`"),
+        "rendered GFM table left raw markdown delimiters unparsed: {rendered_tbl:?}"
+    );
+
+    // 2. Real Unix PTY driving `arah-agent-bare` against a portable local OpenAI SSE server
+    //    (Note: interactive TUI requires a ready provider; `--set provider.name=openai` with a
+    //    local loopback SSE server is 100% portable on Linux + macOS with zero external creds.)
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = tmp.path().join("ws");
+    let home_dir = tmp.path().join("home");
+    let xdg_dir = tmp.path().join("xdg");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&xdg_dir).unwrap();
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(turns): State<Arc<AtomicUsize>>, Json(_body): Json<serde_json::Value>| async move {
+                    let n = turns.fetch_add(1, Ordering::SeqCst);
+                    let sse = if n == 0 {
+                        // Turn 1: thinking delta FIRST, then GFM inline-Markdown table + marker
+                        let c1 = json!({
+                            "choices": [{
+                                "delta": {
+                                    "reasoning_content": "Step 1: measure baseline.\nStep 2: render inline markdown table."
+                                }
+                            }]
+                        });
+                        let c2 = json!({
+                            "choices": [{
+                                "delta": {
+                                    "content": "| Metric | Value |\n| --- | --- |\n| **Latency** | `12ms` |\n\nTable rendered cleanly."
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        });
+                        format!(
+                            "data: {c1}\n\ndata: {c2}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":60,\"completion_tokens\":28}}}}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        // Turn 2+ (from `/swarm Verify table output`): quick ack
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Swarm coordinator turn complete.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string()
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&turns));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let bin = env!("CARGO_BIN_EXE_arah-agent-bare").to_string();
+    let ws_arg = ws_dir.clone();
+    let home_arg = home_dir.clone();
+    let xdg_arg = xdg_dir.clone();
+    let api_base = format!("http://{addr}/v1");
+
+    let py_script = r##"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+bin_path, ws_path, home_path, xdg_path, api_base = sys.argv[1:6]
+
+ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+env = os.environ.copy()
+env["HOME"] = home_path
+env["XDG_CONFIG_HOME"] = xdg_path
+env["TERM"] = "xterm-256color"
+env["OPENAI_API_KEY"] = "sk-v052-pty-dummy"
+env.pop("NO_COLOR", None)
+for k in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "KIMI_API_KEY", "TMUX", "STY"):
+    env.pop(k, None)
+
+proc = subprocess.Popen(
+    [
+        bin_path,
+        "--workspace", ws_path,
+        "--set", "provider.name=openai",
+        "--set", f"provider.api_base={api_base}",
+        "--set", "provider.model=gpt-4o-mini",
+        "--set", "provider.api_key_env=OPENAI_API_KEY",
+    ],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+def read_until(needle=None, timeout=10.0, raw_needle=None):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if raw_needle is not None and raw_needle in buf:
+                    return bytes(buf)
+                if needle is not None and needle in strip_ansi(buf.decode("utf-8", "replace")):
+                    return bytes(buf)
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            break
+    return bytes(buf)
+
+def drain(wait_s=0.15):
+    buf = bytearray()
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+    return bytes(buf)
+
+def wait_exit_draining(timeout=8.0):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if chunk:
+                    buf.extend(chunk)
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            buf.extend(drain(0.15))
+            return proc.returncode, bytes(buf)
+    return proc.poll(), bytes(buf)
+
+def send_line(text):
+    os.write(master, text.encode("utf-8"))
+    drain(0.08)
+    os.write(master, b"\r")
+
+try:
+    # (a) Wait for TUI boot
+    boot = strip_ansi(read_until("arah-agent v", 10.0).decode("utf-8", "replace"))
+    assert "arah-agent v" in boot, f"TUI did not boot cleanly: {boot!r}"
+    drain(0.20)
+
+    # (b) Turn 1: thinking summary appears chronologically BEFORE GFM inline-Markdown table!
+    send_line("Render latency summary")
+    turn1_plain = strip_ansi(read_until("Table rendered cleanly.", 12.0).decode("utf-8", "replace"))
+    turn1_plain += strip_ansi(drain(0.20).decode("utf-8", "replace"))
+    thought_idx = turn1_plain.find("thought (2 lines")
+    latency_idx = turn1_plain.find("Latency")
+    val_idx = turn1_plain.find("12ms")
+    done_idx = turn1_plain.find("Table rendered cleanly.")
+    assert thought_idx >= 0, f"missing thinking summary line: {turn1_plain!r}"
+    assert latency_idx > thought_idx, f"thinking summary not chronologically before table: {turn1_plain!r}"
+    assert val_idx > thought_idx and done_idx > latency_idx, f"unexpected table ordering: {turn1_plain!r}"
+    assert "┌" in turn1_plain and "│" in turn1_plain, f"missing GFM table borders: {turn1_plain!r}"
+    assert "**Latency**" not in turn1_plain and "`12ms`" not in turn1_plain, (
+        f"raw inline markdown delimiters leaked in table: {turn1_plain!r}"
+    )
+
+    # (c) /goal status
+    send_line("/goal status")
+    goal_st = strip_ansi(read_until("No active goal", 6.0).decode("utf-8", "replace"))
+    assert "No active goal" in goal_st, f"/goal status failed: {goal_st!r}"
+    drain(0.12)
+
+    # (d) /swarm status (empty), then /swarm <goal>, /swarm status, /swarm board, /swarm stop
+    send_line("/swarm status")
+    sw_empty = strip_ansi(read_until("No active swarm", 6.0).decode("utf-8", "replace"))
+    assert "No active swarm" in sw_empty, f"/swarm status (empty) failed: {sw_empty!r}"
+    drain(0.12)
+
+    send_line("/swarm Verify table output")
+    sw_init = strip_ansi(read_until("Swarm coordinator turn complete.", 12.0).decode("utf-8", "replace"))
+    assert "Initialized swarm" in sw_init, f"/swarm init failed: {sw_init!r}"
+    drain(0.20)
+
+    send_line("/swarm status")
+    sw_st = strip_ansi(read_until("active", 6.0).decode("utf-8", "replace"))
+    assert "Swarm" in sw_st and "active" in sw_st, f"/swarm status (active) failed: {sw_st!r}"
+    drain(0.12)
+
+    send_line("/swarm board")
+    sw_board = strip_ansi(read_until("Swarm Board", 6.0).decode("utf-8", "replace"))
+    assert "Swarm Board" in sw_board, f"/swarm board failed: {sw_board!r}"
+    drain(0.12)
+
+    send_line("/swarm stop")
+    sw_stop = strip_ansi(read_until("Stopped swarm", 6.0).decode("utf-8", "replace"))
+    assert "Stopped swarm" in sw_stop, f"/swarm stop failed: {sw_stop!r}"
+    drain(0.12)
+
+    # (e) /help must mention opencode and /swarm!
+    send_line("/help")
+    help_plain = strip_ansi(read_until("Shortcuts:", 6.0).decode("utf-8", "replace"))
+    help_plain += strip_ansi(drain(0.15).decode("utf-8", "replace"))
+    assert "arah-agent Commands" in help_plain, f"/help missing header: {help_plain!r}"
+    assert "opencode" in help_plain.lower(), f"/help missing opencode: {help_plain!r}"
+    assert "/swarm" in help_plain, f"/help missing /swarm: {help_plain!r}"
+
+    # (f) Ctrl+O Alt-Screen Inspector open -> `f` filter cycle (Thinking -> SWARM -> all) -> Esc close!
+    os.write(master, b"\x0f")
+    insp_raw = read_until(None, 5.0, raw_needle=b"\x1b[?1049h")
+    insp_raw += drain(0.20)
+    assert b"\x1b[?1049h" in insp_raw, f"Ctrl+O did not enter alt-screen: {insp_raw[-800:]!r}"
+
+    seen_filters = []
+    for _ in range(6):
+        os.write(master, b"f")
+        f_plain = strip_ansi(read_until("filter:", 3.0).decode("utf-8", "replace"))
+        f_plain += strip_ansi(drain(0.10).decode("utf-8", "replace"))
+        seen_filters.append(f_plain)
+        if "filter: all" in f_plain:
+            break
+    joined_filters = "\n".join(seen_filters)
+    assert "filter: Thinking" in joined_filters, f"`f` cycle missing Thinking filter: {joined_filters!r}"
+    assert "filter: SWARM" in joined_filters, f"`f` cycle missing SWARM filter: {joined_filters!r}"
+    assert "filter: all" in joined_filters, f"`f` cycle did not wrap back to all: {joined_filters!r}"
+
+    # Close inspector via Esc (\x1b) and verify clean alt-screen exit (\x1b[?1049l) + zero leaked ANSI garbage!
+    os.write(master, b"\x1b")
+    leave_raw = read_until(None, 4.0, raw_needle=b"\x1b[?1049l")
+    leave_raw += drain(0.20)
+    assert b"\x1b[?1049l" in leave_raw, f"Esc did not leave alt-screen: {leave_raw[-800:]!r}"
+    leave_plain = strip_ansi(leave_raw.decode("utf-8", "replace"))
+    assert "\x1b" not in leave_plain, f"leaked incomplete ANSI escape after Esc close: {leave_plain!r}"
+
+    # (g) Clean /quit + termios ICANON|ECHO restored!
+    send_line("/quit")
+    rc, _ = wait_exit_draining(8.0)
+    attrs = termios.tcgetattr(master)
+    os.close(master)
+    assert rc == 0, f"expected clean exit 0 after /quit, got {rc}"
+    assert (attrs[3] & termios.ICANON) != 0 and (attrs[3] & termios.ECHO) != 0, (
+        "termios ICANON|ECHO not restored after /quit!"
+    )
+    print("PTY_V052_OK")
+except Exception:
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        os.close(master)
+    except Exception:
+        pass
+    raise
+"##;
+
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("python3")
+            .args(["-c", py_script, &bin])
+            .arg(&ws_arg)
+            .arg(&home_arg)
+            .arg(&xdg_arg)
+            .arg(&api_base)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    srv.abort();
+
+    assert!(
+        out.status.success(),
+        "v0.5.2 real Unix PTY E2E failed!\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PTY_V052_OK"),
+        "missing PTY_V052_OK marker: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

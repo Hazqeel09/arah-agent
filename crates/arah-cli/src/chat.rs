@@ -2057,10 +2057,8 @@ fn process_stream_event(ev: StreamEvent, st: &mut StreamTurnState, ctx: &mut Str
             name,
             args_preview,
         } => {
-            if !st.thinking_buf.is_empty() {
-                flush_thinking_buf(st, ctx, true);
-            }
             flush_markdown_buffers(st, ctx);
+            flush_thinking_buf(st, ctx, true);
             if !args_preview.trim().is_empty() {
                 st.tool_args_map.insert(call_id, args_preview.clone());
             }
@@ -9867,6 +9865,39 @@ mod tests {
         flush_markdown_buffers(&mut st, &mut ctx);
         assert!(!ctx.pending_commit.contains("[AUTO_REFINE_OK]"));
         assert!(ctx.pending_commit.trim().is_empty());
+
+        // ToolStart must flush buffered markdown BEFORE trailing thinking_buf so chronological
+        // text -> thinking -> tool order never reverses.
+        ctx.pending_commit.clear();
+        process_stream_event(
+            StreamEvent::TextDelta("Leading text before reasoning".into()),
+            &mut st,
+            &mut ctx,
+        );
+        process_stream_event(
+            StreamEvent::ThinkingDelta("trailing thought before tool".into()),
+            &mut st,
+            &mut ctx,
+        );
+        process_stream_event(
+            StreamEvent::ToolStart {
+                call_id: "c_order".into(),
+                name: "read_file".into(),
+                args_preview: "path=foo.rs".into(),
+            },
+            &mut st,
+            &mut ctx,
+        );
+        let text_pos = ctx
+            .pending_commit
+            .find("Leading text before reasoning")
+            .unwrap_or(usize::MAX);
+        let trailing_think_pos = ctx.pending_commit.find("thought").unwrap_or(usize::MAX);
+        assert!(
+            text_pos < trailing_think_pos && trailing_think_pos < usize::MAX,
+            "ToolStart must commit buffered text BEFORE trailing thinking: {}",
+            ctx.pending_commit
+        );
     }
 
     #[test]

@@ -2543,6 +2543,10 @@ impl AgentLoop {
                         continue;
                     }
                 }
+            } else if self.goal_store.is_some()
+                && (self.is_externally_aborted() || !within_cost_budget || turn >= max_turns)
+            {
+                self.auto_pause_active_goal();
             }
 
             if self.config.loop_cfg.auto_refine_turn_verification && !self.is_externally_aborted() {
@@ -3152,5 +3156,154 @@ impl AgentLoop {
             goal_status: self.current_goal_status(),
             final_prompt_anchor,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{MockProvider, ModelResponse};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn text_only_max_turns_cost_budget_and_late_abort_auto_pause_active_goal() {
+        let tmp = TempDir::new().unwrap();
+        let goal_store = Arc::new(RwLock::new(GoalStore::open(tmp.path())));
+        goal_store
+            .write()
+            .unwrap()
+            .set_objective("Complete long task", 5)
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.loop_cfg.max_turns = 1;
+        cfg.loop_cfg.auto_refine_turn_verification = false;
+        cfg.loop_cfg.enable_continual_refine = false;
+
+        let provider = Arc::new(MockProvider::new(vec![ModelResponse::text_only(
+            "Working on step 1.",
+        )]));
+        let pipeline = Arc::new(ToolExecutionPipeline::new(None));
+        let session = Arc::new(RwLock::new(
+            SessionStore::open_or_create(tmp.path(), Some("s1"), "goal test").unwrap(),
+        ));
+        let tape = Arc::new(RwLock::new(TapeStore::new(
+            tmp.path().join("blobs"),
+            64 * 1024,
+        )));
+        let ctx_mgr = ContextManager::new("system", 128_000, 0.85);
+        let ttsr = Arc::new(RwLock::new(TtsrEngine::new()));
+
+        let mut loop_eng = AgentLoop::new(
+            cfg.clone(),
+            provider,
+            Arc::clone(&pipeline),
+            Arc::clone(&session),
+            Arc::clone(&tape),
+            ctx_mgr,
+            Arc::clone(&ttsr),
+            None,
+        )
+        .with_goal_store(Arc::clone(&goal_store));
+        loop_eng.workspace = tmp.path().to_path_buf();
+
+        let outcome = loop_eng
+            .run_turn("Continue the goal", Some("Complete long task"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.turns_executed, 1);
+        assert_eq!(outcome.goal_status.as_deref(), Some("paused"));
+        assert_eq!(
+            goal_store.read().unwrap().current().unwrap().status,
+            GoalStatus::Paused
+        );
+
+        // Also verify max_cost_usd exhaustion on a text-only response auto-pauses an active goal!
+        goal_store.write().unwrap().resume().unwrap();
+        assert_eq!(
+            goal_store.read().unwrap().current().unwrap().status,
+            GoalStatus::Active
+        );
+        let mut cost_cfg = cfg.clone();
+        cost_cfg.loop_cfg.max_turns = 4;
+        cost_cfg.loop_cfg.max_cost_usd = 0.0001;
+        let pricey_provider = Arc::new(MockProvider::new(vec![ModelResponse {
+            content: "Partial text before cost cap.".into(),
+            tool_calls: vec![],
+            finish_reason: "stop".into(),
+            reasoning_content: None,
+            thinking_signature: None,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                estimated_cost_usd: 0.05,
+                ..Default::default()
+            },
+        }]));
+        let mut cost_loop = AgentLoop::new(
+            cost_cfg,
+            pricey_provider,
+            Arc::clone(&pipeline),
+            Arc::clone(&session),
+            Arc::clone(&tape),
+            ContextManager::new("system", 128_000, 0.85),
+            Arc::clone(&ttsr),
+            None,
+        )
+        .with_goal_store(Arc::clone(&goal_store));
+        cost_loop.workspace = tmp.path().to_path_buf();
+
+        let cost_out = cost_loop
+            .run_turn("Keep going", Some("Complete long task"))
+            .await
+            .unwrap();
+        assert_eq!(cost_out.goal_status.as_deref(), Some("paused"));
+        assert_eq!(
+            goal_store.read().unwrap().current().unwrap().status,
+            GoalStatus::Paused
+        );
+
+        // Also verify late external_abort triggered right as a text-only response returns auto-pauses!
+        struct LateAbortProvider {
+            abort_tx: watch::Sender<bool>,
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for LateAbortProvider {
+            async fn complete(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[crate::pipeline::ToolSpec],
+            ) -> Result<ModelResponse> {
+                let _ = self.abort_tx.send(true);
+                Ok(ModelResponse::text_only("Late abort partial text."))
+            }
+        }
+        goal_store.write().unwrap().resume().unwrap();
+        let (abort_tx, abort_rx) = watch::channel(false);
+        let mut abort_cfg = cfg;
+        abort_cfg.loop_cfg.max_turns = 4;
+        let mut abort_loop = AgentLoop::new(
+            abort_cfg,
+            Arc::new(LateAbortProvider { abort_tx }),
+            pipeline,
+            session,
+            tape,
+            ContextManager::new("system", 128_000, 0.85),
+            ttsr,
+            None,
+        )
+        .with_abort_signal(abort_rx)
+        .with_goal_store(Arc::clone(&goal_store));
+        abort_loop.workspace = tmp.path().to_path_buf();
+
+        let abort_out = abort_loop
+            .run_turn("Keep going again", Some("Complete long task"))
+            .await
+            .unwrap();
+        assert_eq!(abort_out.goal_status.as_deref(), Some("paused"));
+        assert_eq!(
+            goal_store.read().unwrap().current().unwrap().status,
+            GoalStatus::Paused
+        );
     }
 }

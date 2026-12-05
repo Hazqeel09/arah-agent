@@ -64,6 +64,9 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas v05_iter3_herdr_unix_socket_cli_agent_dag_and_web_console_e2e
           cargo test --package arah-cli --test e2e_all_personas v051_iter3_real_unix_pty_streaming_slash_shift_enter_user_box_and_ctrl_o_e2e
           cargo test --package arah-cli --test e2e_all_personas v051_iter3_auto_refine_guards_remote_security_and_web_ui_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_context_compaction_goal_loop_subagent_and_hashline_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_moonshot_swarm_worktree_verifier_gate_and_opencode_byos_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_real_unix_pty_tables_thinking_goal_and_swarm_e2e
       - name: Verify installer POSIX syntax, rollback, and uninstall
         run: |
           set -euo pipefail
@@ -114,5 +117,8 @@ jobs:
           cargo test --package arah-cli --test e2e_all_personas v05_iter3_herdr_unix_socket_cli_agent_dag_and_web_console_e2e
           cargo test --package arah-cli --test e2e_all_personas v051_iter3_real_unix_pty_streaming_slash_shift_enter_user_box_and_ctrl_o_e2e
           cargo test --package arah-cli --test e2e_all_personas v051_iter3_auto_refine_guards_remote_security_and_web_ui_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_context_compaction_goal_loop_subagent_and_hashline_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_moonshot_swarm_worktree_verifier_gate_and_opencode_byos_e2e
+          cargo test --package arah-cli --test e2e_all_personas v052_iter3_real_unix_pty_tables_thinking_goal_and_swarm_e2e
       - name: Check installer POSIX shell syntax on BSD sh
         run: sh -n scripts/install.sh
